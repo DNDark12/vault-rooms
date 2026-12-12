@@ -957,9 +957,11 @@ export class RoomReplica {
     // as held in another. Anyone else's can't tell it from an edit sealed under a key a record still behind here doesn't
     // back yet, which must stay.
     for (const env of [...updates, ...snapshots]) {
-      if (remove.has(env) || open(env) !== null || !this.backed(env.n, this.keys.get(env.n)!)) continue;
-      const covers = (s: SnapshotEnvelope) => s !== env && s.author === env.author && this.writes(s.author) && open(s) instanceof Uint8Array && (env.k === "u" ? env.clock <= (s.covers[env.author] ?? 0) : vvDominates(s.covers, env.covers));
-      if (snapshots.some(covers)) remove.add(env);
+      if (remove.has(env)) continue;
+      const covers = (s: SnapshotEnvelope) => s !== env && s.author === env.author && this.writes(s.author) && (env.k === "u" ? env.clock <= (s.covers[env.author] ?? 0) : vvDominates(s.covers, env.covers));
+      // Opened only then (the new snapshot is rarely covered, and opening a large one takes a while).
+      if (!snapshots.some(covers) || open(env) !== null || !this.backed(env.n, this.keys.get(env.n)!)) continue;
+      if (snapshots.some((s) => covers(s) && open(s) instanceof Uint8Array)) remove.add(env);
     }
     // A mark says every update up to it is in a snapshot (a later one is refused as a duplicate, and never asked for
     // again). So per author it only covers the updates taken out up to the first one kept, and of the run held without a
