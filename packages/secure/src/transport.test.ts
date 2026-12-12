@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import * as net from "node:net";
 import * as tls from "node:tls";
@@ -51,6 +51,26 @@ async function peer(chain: WorkspaceChain, device: { id: string; sign: ReturnTyp
 }
 
 describe("frames", () => {
+  it("keeps time by a monotonic clock: the computer's time put back stops neither pings nor the silence check", () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "Date", "performance"] });
+    try {
+      const written: unknown[] = [];
+      class QuietSocket extends EventEmitter { writableLength = 0; write(frame: Buffer) { written.push(frame); return true; } destroy() {} }
+      const wire = new Wire(new QuietSocket() as unknown as tls.TLSSocket);
+      const reasons: string[] = [];
+      wire.onClose((reason) => reasons.push(reason));
+      wire.promote();
+      // The clock ran an hour fast and is put right.
+      vi.setSystemTime(Date.now() - 3_600_000);
+      vi.advanceTimersByTime(20_000);
+      expect(written).toHaveLength(1);
+      vi.advanceTimersByTime(30_000);
+      expect(reasons).toEqual(["timeout"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("waits for socket drain after write(false), and releases the wait on close", async () => {
     class SlowSocket extends EventEmitter { writableLength = 0; write() { return false; } destroy() {} }
     const socket = new SlowSocket();
@@ -276,6 +296,22 @@ describe("TLS transport", () => {
     expect(reasons).toEqual(expect.arrayContaining(["auth_malformed", "bad_frame"]));
     expect(reasons).not.toContain("accepted!");
   });
+
+  it("closes a connection that never finishes its handshake, so the server can stop", async () => {
+    const w = await world();
+    const config: TransportConfig = { workspaceId: w.ws, deviceId: w.ana.id, deviceKey: w.ana.sign, tls: w.tlsA, membership: () => w.chain.state };
+    const server = new PeerServer(config, () => {});
+    const port = await server.listen(0, "127.0.0.1");
+    // Something on the network opens the port and says nothing (a port scan, a computer gone to sleep mid-handshake).
+    const silent = net.connect({ host: "127.0.0.1", port });
+    let closed = false;
+    silent.on("close", () => (closed = true));
+    silent.on("error", () => {});
+    await until(() => closed, 15_000);
+    let stopped = false;
+    void server.close().then(() => (stopped = true));
+    await until(() => stopped, 3_000);
+  }, 25_000);
 
   it("lets a new device join over TLS with an invite link, then sync", async () => {
     const w = await world();

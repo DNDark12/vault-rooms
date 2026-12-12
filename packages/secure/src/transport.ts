@@ -91,15 +91,18 @@ export class Wire {
   private closeHandlers: Array<(reason: string) => void> = [];
   private closed = false;
   private promoted = false;
-  private lastHeard = Date.now();
-  private lastSent = Date.now();
+  // A monotonic clock: a change of the computer's time never makes a live peer look silent, or a dead one alive.
+  private lastHeard = performance.now();
+  private lastSent = performance.now();
   private timer: ReturnType<typeof setInterval> | null = null;
   private blocked = false;
   private drains = new Set<() => void>();
 
   constructor(readonly socket: tls.TLSSocket) {
+    // Each small message (a keystroke, a cursor) goes at once, not held for the last one's acknowledgement.
+    socket.setNoDelay?.(true);
     socket.on("data", (chunk: Buffer) => {
-      this.lastHeard = Date.now();
+      this.lastHeard = performance.now();
       try {
         for (const message of this.reader.push(chunk)) {
           if (this.closed) return;
@@ -126,7 +129,7 @@ export class Wire {
     this.promoted = true;
     this.reader.setLimit(MAX_FRAME);
     this.timer = setInterval(() => {
-      const now = Date.now();
+      const now = performance.now();
       if (now - this.lastHeard > SILENCE_LIMIT_MS) return this.close("timeout");
       if (now - this.lastSent > PING_EVERY_MS) this.write({ t: "ping" });
     }, 5_000);
@@ -148,7 +151,7 @@ export class Wire {
   write(message: unknown): void {
     if (this.closed) return;
     if (this.socket.writableLength > MAX_BUFFERED) return this.close("peer_not_reading");
-    this.lastSent = Date.now();
+    this.lastSent = performance.now();
     if (!this.socket.write(encodeFrame(message))) this.blocked = true;
   }
 
@@ -214,7 +217,9 @@ export class PeerServer {
     private readonly onReject: (reason: string, address: string) => void = () => {}
   ) {
     this.server = tls.createServer({ key: config.tls.keyPem, cert: config.tls.certPem, minVersion: "TLSv1.3", requestCert: false, handshakeTimeout: AUTH_TIMEOUT_MS }, (socket) => this.accept(socket));
-    this.server.on("tlsClientError", () => {});
+    // A handshake that fails or times out only reports here: the connection is ours to close, or it stays open (and
+    // closing the server waits for it) for as long as the other side keeps quiet.
+    this.server.on("tlsClientError", (_error, socket) => socket.destroy());
   }
 
   listen(port: number, host = "0.0.0.0"): Promise<number> {
