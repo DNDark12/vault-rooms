@@ -1182,12 +1182,17 @@ describe("room replica", () => {
     s.wrapFor(s.cy, 2, ka);
     s.net.pump();
     expect(a.replica.noteText(fileId)).toBe("Start by Cy");
-    // What Cy sealed under her lost key holds nothing anyone can read now: the note doesn't wait for a key for it, and
-    // it doesn't keep her later edits from being compacted.
+    // What Cy sealed under her lost key holds nothing anyone can read now: the note doesn't wait for a key for it. Only
+    // her own snapshot lets it go (to anyone else it looks like an edit under a key their record doesn't back yet).
     for (let i = 0; i < 5; i++) c.replica.noteDoc(fileId).getText("content").insert(0, "x");
     s.net.pump();
     a.replica.noteText(fileId);
     expect(a.replica.snapshot(fileId, true)).not.toBeNull();
+    s.net.pump();
+    // (and her later updates there with it, held from the first one kept: at most until her next snapshot)
+    expect(a.node.store.envelopesOf(s.roomId, fileId).updates.filter((u) => u.author === s.cy.id)).not.toEqual([]);
+    c.replica.noteText(fileId);
+    expect(c.replica.snapshot(fileId, true)).not.toBeNull();
     s.net.pump();
     for (const m of [a, c]) {
       expect(m.node.store.envelopesOf(s.roomId, fileId).updates.filter((u) => u.author === s.cy.id)).toEqual([]);
@@ -1223,6 +1228,54 @@ describe("room replica", () => {
     // They meet and Ana types at once: her edit, sealed under her key, reaches Cy before the record that backs that key.
     s.net.link(a.node, c.node);
     a.replica.noteDoc(fileId).getText("content").insert(5, " now");
+    s.net.pump();
+    c.replica.refreshKeys();
+    s.wrapFor(s.cy, 2, ka);
+    s.net.pump();
+    a.replica.noteDoc(fileId).getText("content").insert(9, " and later");
+    s.net.pump();
+    expect(c.replica.noteText(fileId)).toBe("Start now and later");
+  });
+
+  it("keeps an edit sealed under the winning key that arrived before the record backing it through a compaction meanwhile", () => {
+    const s = setup();
+    const a = s.member(s.ana);
+    const c = s.member(s.cy);
+    s.wrapFor(s.ana);
+    s.wrapFor(s.cy);
+    a.replica.refreshKeys();
+    c.replica.refreshKeys();
+    const link = s.net.link(a.node, c.node);
+    s.net.pump();
+    const fileId = addNote(a.replica, "Plan.md", "Start");
+    s.net.pump();
+    expect(c.replica.noteText(fileId)).toBe("Start");
+    link.cut();
+    const kc = newRoomKey();
+    const ka = newRoomKey();
+    c.node.offerVersions([nextVersion(s.ws, c.node.chain.head, s.cy.sign, (state) => void state.rooms[s.roomId]!.epochs.push({ n: 2, commit: keyCommitment(s.ws, s.roomId, 2, kc) }))]);
+    c.replica.addOwnKey(2, kc);
+    a.node.offerVersions([nextVersion(s.ws, a.node.chain.head, s.ana.sign, (state) => void state.rooms[s.roomId]!.epochs.push({ n: 2, commit: keyCommitment(s.ws, s.roomId, 2, ka) }))]);
+    a.replica.addOwnKey(2, ka);
+    s.net.link(a.node, c.node);
+    a.replica.noteDoc(fileId).getText("content").insert(5, " now");
+    // Cy compacts while Ana's edit is in and the record backing Ana's key isn't yet: that edit can't be opened here, but it isn't nothing.
+    const cysKeyBacked = () => c.node.effective().rooms[s.roomId]!.epochs[1]?.commit === keyCommitment(s.ws, s.roomId, 2, kc);
+    const anasEdit = () => c.node.store.envelopesOf(s.roomId, fileId).updates.some((u) => u.author === s.ana.id && u.n === 2);
+    let compacted = false;
+    for (let i = 0; i < 500 && !compacted; i++) {
+      try {
+        s.net.pump(1);
+      } catch {
+        // more to deliver
+      }
+      if (anasEdit() && cysKeyBacked()) {
+        c.replica.noteText(fileId);
+        expect(c.replica.snapshot(fileId, true)).not.toBeNull();
+        compacted = true;
+      }
+    }
+    expect(compacted).toBe(true);
     s.net.pump();
     c.replica.refreshKeys();
     s.wrapFor(s.cy, 2, ka);

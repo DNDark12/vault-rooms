@@ -937,9 +937,8 @@ export class RoomReplica {
       if (!contents) continue;
       const contains = (env: StoredEnvelope): boolean => {
         const bytes = open(env);
-        if (bytes === undefined) return false;
-        // What the record's key can't open holds nothing (see applyEnvelope): it never blocks compaction, and goes.
-        if (bytes === null) return this.backed(env.n, this.keys.get(env.n)!);
+        // Not opened here (no key for it, or one the record's key can't open): see below.
+        if (!bytes) return false;
         try {
           return Y.snapshotContainsUpdate(contents, bytes);
         } catch {
@@ -952,6 +951,15 @@ export class RoomReplica {
         if (contains(update)) remove.add(update);
       }
       for (const other of snapshots) if (other !== snapshot && !remove.has(other) && vvDominates(snapshot.covers, other.covers) && contains(other)) remove.add(other);
+    }
+    // What the record's key can't open holds nothing (see applyEnvelope), and goes with a snapshot of its own author's
+    // that covers it, made after that author sealed what it held again (see rescue): any held now, even one let go above
+    // as held in another. Anyone else's can't tell it from an edit sealed under a key a record still behind here doesn't
+    // back yet, which must stay.
+    for (const env of [...updates, ...snapshots]) {
+      if (remove.has(env) || open(env) !== null || !this.backed(env.n, this.keys.get(env.n)!)) continue;
+      const covers = (s: SnapshotEnvelope) => s !== env && s.author === env.author && this.writes(s.author) && open(s) instanceof Uint8Array && (env.k === "u" ? env.clock <= (s.covers[env.author] ?? 0) : vvDominates(s.covers, env.covers));
+      if (snapshots.some(covers)) remove.add(env);
     }
     // A mark says every update up to it is in a snapshot (a later one is refused as a duplicate, and never asked for
     // again). So per author it only covers the updates taken out up to the first one kept, and of the run held without a
