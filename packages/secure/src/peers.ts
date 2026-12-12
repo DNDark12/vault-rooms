@@ -223,14 +223,14 @@ export class PeerManager {
     link.onMessage((message) => session.receive(message));
     const opened = this.now();
     link.onClose((reason) => {
-      // Gone from the connections first: should what closing the session tells the owner throw, the device is still dialled
-      // again, not taken for connected for good.
+      // Gone from the connections, and its session closed, before the owner hears of anything: should what the owner is
+      // told throw, the device is still dialled again, not taken for connected for good.
       const current = this.links.get(link.remoteDevice) === entry;
       if (current) this.links.delete(link.remoteDevice);
+      session.close(reason);
       // Ended right after it was made (refused by the other side, say): dialled again after a while, not at every tick.
       // One of two connections at once giving way to the other is no refusal.
       if (dialled && !this.stopped && reason !== "duplicate") this.now() - opened < STEADY_LINK_MS ? this.failed(dialled, reason) : this.backoff.delete(dialled);
-      session.close(reason);
       if (current) this.events.disconnected?.(link.remoteDevice, reason);
     });
     this.events.connected?.(link.remoteDevice, link);

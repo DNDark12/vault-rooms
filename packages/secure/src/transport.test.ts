@@ -255,6 +255,38 @@ describe("TLS transport", () => {
     await until(() => accepted === 2);
   });
 
+  it("waits before dialling an address whose connection ended at once, not after one that lasted nor one that gave way to another", async () => {
+    const w = await world();
+    let clock = 0;
+    const managerFor = (events = {}) => {
+      const node = new MeshNode(WorkspaceChain.load(w.chain.all()), w.cy.id);
+      const manager = new PeerManager(node, { workspaceId: w.ws, deviceId: w.cy.id, deviceKey: w.cy.sign, tls: w.tlsC, membership: () => node.effective() }, () => [], events, () => clock);
+      cleanups.push(() => manager.stop());
+      const attach = (dialled: string) => {
+        let closed: (reason: string) => void = () => {};
+        const link = { remoteDevice: w.ana.id, remoteAddress: "127.0.0.1", direction: "out", joining: false, channel: { send() {}, close: (reason: string) => closed(reason) }, onMessage() {}, onClose(handler: (reason: string) => void) { closed = handler; } };
+        (manager as unknown as { attach(link: unknown, dialled: string): void }).attach(link, dialled);
+        return (reason: string) => closed(reason);
+      };
+      return { node, manager, attach, waits: () => [...(manager as unknown as { backoff: Map<string, unknown> }).backoff.keys()] };
+    };
+    const m = managerFor();
+    m.attach("a@1")("not_a_member");
+    expect(m.waits()).toEqual(["a@1"]);
+    clock += 60_000;
+    const lasting = m.attach("a@1");
+    clock += 31_000;
+    lasting("timeout");
+    expect(m.waits()).toEqual([]);
+    m.attach("a@2")("duplicate");
+    expect(m.waits()).toEqual([]);
+    // What the owner is told throws: the connection is gone all the same, its session closed.
+    const t = managerFor({ dialFailed: () => { throw new Error("listener"); } });
+    expect(() => t.attach("a@3")("not_a_member")).toThrow("listener");
+    expect(t.manager.connected()).toEqual([]);
+    expect(t.node.connectedDevices()).toEqual([]);
+  });
+
   it("refuses a server whose certificate isn't the pinned one", async () => {
     const w = await world();
     const a = await peer(w.chain, w.ana, w.tlsA);
