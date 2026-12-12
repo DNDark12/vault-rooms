@@ -71,6 +71,12 @@ interface Known extends FileStat {
    * same and the file untouched, the note isn't loaded at all: after a restart too.
    */
   content?: string;
+  /**
+   * For notes: the hash of the shared text an editor showed as it let go (see RoomFolder.editorLetGo). Obsidian may save
+   * that text after the binding went, even after a restart: the file found so is no change made here. Gone once the
+   * file is remembered again.
+   */
+  echo?: string;
 }
 
 export interface RoomFolderState {
@@ -425,6 +431,11 @@ export class RoomFolder {
   private noteWrites = new Map<string, number>();
   /** The text of a note as last synced here, by file id, for the last KEPT_TEXTS notes synced (see mergeBoth). */
   private texts = new Map<string, string>();
+  /**
+   * Notes a reader has open: the hashes of what the shared note held as each change came in, newest last. Their editor
+   * can't be typed in, so a save of one of these is no change made here (see localWrite).
+   */
+  private shown = new Map<string, string[]>();
   /** Copies kept here of clashes (see keepAside), by pathKey: what they hold as written. */
   private madeCopies = new Map<string, string>();
   /** Notes whose writing waits for NOTE_WRITE_GAP_MS, and the pass that writes them. */
@@ -551,6 +562,32 @@ export class RoomFolder {
   /** Remembered in an earlier session before what was made here got stored: settled by the next pass, not by an editor. */
   private doubtful(id: string): boolean {
     return this.known.get(id)?.unstored !== undefined && !this.unstoredNow.has(id);
+  }
+
+  /**
+   * An editor let go of a note (closed, switched to reading view, Obsidian stopping) while Obsidian may still save what
+   * it showed: the shared text, so that save is no change made here (see Known.echo). Not while the note's own edits
+   * aren't all out (held back, or waiting for a key): those still count as changed here.
+   */
+  editorLetGo(id: string): void {
+    this.shown.delete(id);
+    const known = this.known.get(id);
+    const replica = this.o.replica;
+    if (this.stopped || !known || this.heldBack.has(id) || replica.entry(id)?.kind !== "md" || replica.hasUnsent(id) || !replica.isComplete(id)) return;
+    const hash = this.sharedHash(id);
+    if (hash === known.hash || hash === known.echo) return;
+    this.setKnown(id, { ...known, echo: hash });
+    this.saveSoon();
+  }
+
+  /** A change came in for a note a reader has open: what its editor shows now (see shown). Called as it is taken in. */
+  private noteShown(id: string): void {
+    const replica = this.o.replica;
+    if (this.stopped || !this.o.isBound(id) || replica.canWrite() || !replica.isComplete(id)) return;
+    const list = this.shown.get(id) ?? [];
+    list.push(this.sharedHash(id));
+    if (list.length > 16) list.shift();
+    this.shown.set(id, list);
   }
 
   /** Whether a file's content (by hash) came from the shared state: what was last synced, or what is being written now. */
@@ -695,6 +732,7 @@ export class RoomFolder {
 
   stop(): Promise<void> {
     this.stopped = true;
+    this.shown.clear();
     for (const timer of [this.materializeTimer, this.saveTimer, this.deleteTimer, this.retryTimer, this.laterTimer]) if (timer) clearTimeout(timer);
     this.materializeTimer = this.saveTimer = this.deleteTimer = this.retryTimer = this.laterTimer = null;
     return this.run(async () => {
@@ -744,6 +782,7 @@ export class RoomFolder {
 
   /** Call when the room index or a note (`docId`: only that one) changed remotely, or a key arrived. */
   remoteChanged(docId?: string): void {
+    if (docId !== undefined && docId !== INDEX_DOC) this.noteShown(docId);
     if (docId === INDEX_DOC) this.indexChanged = true;
     else if (docId !== undefined) this.dirty.add(docId);
     else this.everything = true;
@@ -1571,9 +1610,10 @@ export class RoomFolder {
       if (!out ? local.length > 0 : localHash !== base) await this.keepAside(entry.path, local);
       return this.write(id, entry, remote, remoteHash, localHash, content);
     }
-    if (!known || (localHash === known.hash && !doubtful)) {
-      // Nothing changed here since the last sync (or a file we never tracked sits at this path): the shared copy wins,
-      // but an untracked file with content is kept aside first.
+    if (!known || ((localHash === known.hash || localHash === known.echo) && !doubtful)) {
+      // Nothing changed here since the last sync, or only an editor's save of what it showed as it let go (see
+      // Known.echo), or a file we never tracked sits at this path: the shared copy wins, but an untracked file with
+      // content is kept aside first.
       if (!known && local.length > 0) await this.keepAside(entry.path, local);
       return this.write(id, entry, remote, remoteHash, localHash, content);
     }
@@ -1986,12 +2026,25 @@ export class RoomFolder {
       return;
     }
     if (hash === known.hash) return this.remember(id, relative, hash, known.blob ? { id: known.blob, by: known.mine ? this.o.replica.deviceId : "" } : undefined);
+    // What an editor showed as it let go, saved by Obsidian after the binding went (see Known.echo): the shared text
+    // then, so no change made here. The pass after it writes what the note holds now.
+    if (hash === known.echo) {
+      if (typeof content === "string") this.keepText(id, content);
+      this.remember(id, relative, hash);
+      return this.remoteChanged(id);
+    }
     // An editor owns the note while bound (its edits already went into the shared text): remember what is on disk. Not
     // while its edits wait for the room's newest key (held in memory only, and maybe refused then): they still count as
     // changed here, should Obsidian stop before they are shared.
     if (entry.kind === "md" && this.o.isBound(id) && this.o.replica.canWrite()) {
       if (!this.o.replica.hasUnsent(id)) this.remember(id, relative, hash);
       return;
+    }
+    // A reader's open editor can't be typed in: a save of what it showed a moment ago (someone typing meanwhile) is no
+    // change made here, and the pass after it writes what the note holds now. Another program's change is put back.
+    if (entry.kind === "md" && this.o.isBound(id) && this.shown.get(id)?.includes(hash)) {
+      this.remember(id, relative, hash);
+      return this.remoteChanged(id);
     }
     // The shared version moved on since the last sync and isn't here yet: taking this change in now would undo it, so
     // the next pass settles it like any change made on both sides (keeping a copy).

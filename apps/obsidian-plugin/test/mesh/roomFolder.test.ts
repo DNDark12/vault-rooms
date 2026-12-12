@@ -5840,3 +5840,94 @@ describe("room folder, round 55", () => {
     expect(a.vault.text("Team/A.md")).toBe("for everyone, edited\n");
   }, 40_000);
 });
+
+describe("room folder, an editor letting go", () => {
+  const copies = (vault: MemoryVault) => [...vault.files.keys()].filter((path) => path.includes("(conflict") || path.includes("(your copy"));
+  for (const quit of [false, true]) it(`takes the save Obsidian makes after ${quit ? "quitting" : "a tab closed"} while someone types for no change made here`, async () => {
+    const { s, a, c } = await pair({ "Plan.md": "base\n" });
+    const [id] = [...c.replica.files().keys()];
+    // Cy has the note open while Ana types: the editor shows each edit, and Obsidian saves it now and then.
+    c.bound.add(id!);
+    a.replica.edit(id!, (doc) => doc.getText("content").insert(5, "Ana 1\n"));
+    await s.settle();
+    await c.vault.writeText("Team/Plan.md", "base\nAna 1\n");
+    await s.settle();
+    a.replica.edit(id!, (doc) => doc.getText("content").insert(11, "Ana 2\n"));
+    await s.settle();
+    // The editor lets go (closed, or Obsidian quitting) with "Ana 2" shown but not saved yet.
+    c.bound.delete(id!);
+    c.folder.editorLetGo(id!);
+    if (quit) await s.hide(c);
+    // Obsidian's last save of what it showed, made after the binding went (and before anything newer is written here:
+    // views with unsaved edits save first, see the plugin's saveViews). Ana types on meanwhile.
+    await c.vault.writeText("Team/Plan.md", "base\nAna 1\nAna 2\n");
+    a.replica.edit(id!, (doc) => doc.getText("content").insert(17, "Ana 3\n"));
+    if (quit) {
+      s.net.pump();
+      await s.show(c);
+    }
+    await s.settle();
+    for (const pc of [a, c]) {
+      expect(copies(pc.vault)).toEqual([]);
+      expect(text(pc.vault, "Team/Plan.md")).toBe("base\nAna 1\nAna 2\nAna 3\n");
+    }
+  });
+
+  it("still keeps a change made after the editor let go, and doesn't take a save that never came for one", async () => {
+    const { s, a, c } = await pair({ "Plan.md": "base\n" });
+    const [id] = [...c.replica.files().keys()];
+    c.bound.add(id!);
+    a.replica.edit(id!, (doc) => doc.getText("content").insert(5, "Ana 1\n"));
+    await s.settle();
+    c.bound.delete(id!);
+    c.folder.editorLetGo(id!);
+    // No save came of what the editor showed; Cy changes the file another way, and Ana edits on.
+    await c.vault.writeText("Team/Plan.md", "base\nCy's own line\n");
+    a.replica.edit(id!, (doc) => doc.getText("content").insert(11, "Ana 2\n"));
+    await s.settle();
+    expect(a.replica.noteText(id!)).toContain("Cy's own line");
+    expect(a.replica.noteText(id!)).toContain("Ana 2");
+  });
+});
+
+describe("room folder, a reader's open note", () => {
+  it("takes a save of what the reader's editor showed a moment ago for no change, and still puts back another program's", async () => {
+    const s = setup();
+    const a = s.make(s.ana, "Team");
+    await a.vault.writeText("Team/Plan.md", "base\n");
+    const r = s.make(s.rae, "Team");
+    s.giveKey(a, s.ana);
+    s.giveKey(a, s.rae);
+    a.replica.refreshKeys();
+    await a.folder.start();
+    s.net.link(a.node, r.node);
+    await s.settle();
+    r.replica.refreshKeys();
+    await r.folder.start();
+    await s.settle();
+    const [id] = [...r.replica.files().keys()];
+    const copies = () => [...r.vault.files.keys()].filter((path) => path.includes("(your copy"));
+    const putBack = () => r.notices.filter((notice) => notice.includes("only read"));
+    // Rae has the note open (her editor can't be typed in) while Ana types. Obsidian saves what the editor showed, and
+    // Ana's next keystroke comes in before that save is looked at.
+    r.bound.add(id!);
+    a.replica.edit(id!, (doc) => doc.getText("content").insert(5, "Ana 1\n"));
+    s.net.pump();
+    a.replica.edit(id!, (doc) => doc.getText("content").insert(11, "Ana 2\n"));
+    s.net.pump();
+    await r.vault.writeText("Team/Plan.md", "base\nAna 1\n");
+    await s.settle();
+    expect(copies()).toEqual([]);
+    expect(putBack()).toEqual([]);
+    // The open editor's next save brings the file up to date (a pass leaves a note open in an editor to it).
+    await r.vault.writeText("Team/Plan.md", "base\nAna 1\nAna 2\n");
+    await s.settle();
+    expect(copies()).toEqual([]);
+    // Another program changing the open note is still put back, with Rae's version kept beside it.
+    await r.vault.writeText("Team/Plan.md", "base\nAna 1\nAna 2\nRae's line\n");
+    await s.settle();
+    expect(copies()).toHaveLength(1);
+    expect(putBack()).toHaveLength(1);
+    expect(text(r.vault, "Team/Plan.md")).toBe("base\nAna 1\nAna 2\n");
+  });
+});

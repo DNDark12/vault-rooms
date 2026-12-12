@@ -119,7 +119,9 @@ export class EditorBinding {
   constructor(
     private readonly resolve: (vaultPath: string) => BindTarget | null,
     /** Ask the owner to call sync() soon (with the editors open then). */
-    private readonly requestSync: (delayMs?: number) => void
+    private readonly requestSync: (delayMs?: number) => void,
+    /** An editor stopped co-editing a note: Obsidian may still save the shared text it showed. */
+    private readonly letGo: (roomId: string, fileId: string) => void = () => {}
   ) {}
 
   /**
@@ -214,6 +216,7 @@ export class EditorBinding {
     this.bound.delete(view);
     bound.facade.destroy();
     bound.undo.destroy();
+    this.letGo(bound.roomId, bound.fileId);
   }
 
   private unbind(view: EditorView): void {

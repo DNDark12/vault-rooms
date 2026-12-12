@@ -19,7 +19,8 @@ describe("binding an editor", () => {
     const doc = new Y.Doc();
     doc.getText("content").insert(0, "OLD");
     const target = { roomId: "r", fileId: "f", ytext: doc.getText("content"), readOnly: false, complete: false, fromShared: () => true, presence: { facade: () => ({ destroy() {} }) } } as unknown as BindTarget;
-    const bindings = new EditorBinding(() => target, () => {});
+    const letGo: string[] = [];
+    const bindings = new EditorBinding(() => target, () => {}, (roomId, fileId) => letGo.push(`${roomId}/${fileId}`));
     const view = {
       state: EditorState.create({ doc: "OLD", extensions: [bindings.extension()] }),
       dispatch(spec: TransactionSpec) { this.state = this.state.update(spec).state; }
@@ -33,7 +34,10 @@ describe("binding an editor", () => {
     target.complete = false; sync();
     expect(bindings.isBound("r", "f")).toBe(true);
     expect(bindings.compartment.get(view.state)).toBe(extension);
+    expect(letGo).toEqual([]);
+    // Letting go is told, so Obsidian's later save of what the editor showed isn't taken for a change made here.
     bindings.unbindAll(); doc.destroy();
+    expect(letGo).toEqual(["r/f"]);
   });
 
   it("replaces what the editor shows only when nothing in it can be lost", () => {

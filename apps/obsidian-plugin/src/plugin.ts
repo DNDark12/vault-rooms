@@ -72,7 +72,8 @@ export default class VaultRoomsPlugin extends Plugin {
     await this.loadSettings();
     this.editors = new EditorBinding(
       (path) => this.bindTarget(path),
-      (delayMs) => this.syncEditorsSoon(delayMs)
+      (delayMs) => this.syncEditorsSoon(delayMs),
+      (roomId, fileId) => this.folders.get(roomId)?.editorLetGo(fileId)
     );
     this.registerEditorExtension(this.editors.extension());
     this.registerView(ROOMS_VIEW, (leaf) => new RoomsView(leaf, this));
