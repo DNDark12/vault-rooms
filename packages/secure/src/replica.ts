@@ -677,8 +677,17 @@ export class RoomReplica {
           if (checks) checks.push([item.env, item.bytes]);
           else quietly(() => this.clashes.check(docId, item.env, item.bytes, Y.decodeStateVector(before)));
         }
-        // A snapshot's "covers" is only its author's claim: it never counts as applied updates here.
         if (item.env.k === "u") this.markApplied(state, item.env.author, item.env.clock);
+        // A writer's snapshot: what it says it covers is in this document now, on its word. Taken into this device's own
+        // snapshots' claims (never into what the store holds), or a device that joined after a note's first compaction
+        // never covers the authors before it, whose later updates then stay everywhere. Nothing goes on a claim alone:
+        // members check each update is in a snapshot, relays take a snapshot's word only for its own author (so never
+        // this device's own, from another's word). Devices of the record only: made-up ones would push this device's
+        // snapshots past the number of authors peers take.
+        else if (this.writes(item.env.author)) {
+          const devices = this.node.effective().devices;
+          for (const [author, clock] of Object.entries(item.env.covers)) if (author !== this.node.deviceId && devices[author]) this.markApplied(state, author, clock, true);
+        }
       }
       const after = Y.encodeStateVector(state.doc);
       const changed = before.length !== after.length || before.some((byte, i) => byte !== after[i]);

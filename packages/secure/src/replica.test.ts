@@ -533,6 +533,36 @@ describe("room replica", () => {
     other.destroy();
   });
 
+  it("covers in its snapshots the authors a note had before it joined, so their later edits can go everywhere", () => {
+    const s = setup();
+    const a = s.member(s.ana);
+    s.wrapFor(s.ana); s.wrapFor(s.cy); a.replica.refreshKeys();
+    // Ana writes and takes a snapshot before Cy's computer is there: her first updates are folded into it.
+    const fileId = addNote(a.replica, "Plan.md", "start\n");
+    for (let i = 0; i < 5; i++) a.replica.noteDoc(fileId).getText("content").insert(0, `a${i}\n`);
+    a.replica.snapshot(fileId, true);
+    expect(a.node.store.marksOf(s.roomId, fileId).marks[s.ana.id]).toBeGreaterThan(0);
+    const c = s.member(s.cy);
+    s.net.link(a.node, c.node); s.net.pump(); c.replica.refreshKeys(); s.net.pump();
+    // Ana types on; Cy's computer takes a snapshot, which covers all of Ana's, as Ana's snapshot did hers.
+    for (let i = 0; i < 3; i++) a.replica.noteDoc(fileId).getText("content").insert(0, `b${i}\n`);
+    s.net.pump();
+    c.replica.noteDoc(fileId).getText("content").insert(0, "cy\n");
+    const anaClock = a.node.store.maxClock(s.roomId, fileId, s.ana.id);
+    expect(c.replica.snapshot(fileId, true)!.covers[s.ana.id]).toBe(anaClock);
+    // A writer's word is taken for devices of the record only, and never for this device's own edits.
+    const cyClock = c.node.store.maxClock(s.roomId, fileId, s.cy.id);
+    const word = { [s.ana.id]: anaClock, [s.cy.id]: cyClock + 50, [randomId("d")]: 7 };
+    expect(a.node.publish(sealSnapshot({ ws: s.ws, room: s.roomId, n: 1, key: s.key, author: s.ana.sign }, fileId, 99, word, Y.encodeStateAsUpdate(a.replica.noteDoc(fileId))))).toBe(true);
+    s.net.pump();
+    c.replica.noteDoc(fileId).getText("content").insert(0, "cy 2\n");
+    const covers = c.replica.snapshot(fileId, true)!.covers;
+    expect(Object.keys(covers).sort()).toEqual([s.ana.id, s.cy.id].sort());
+    // Cy's own count goes on from Cy's last edit, whatever another says it covers.
+    expect(c.node.store.maxClock(s.roomId, fileId, s.cy.id)).toBe(cyClock + 1);
+    expect(covers[s.cy.id]).toBe(cyClock + 1);
+  });
+
   it("a snapshot that lies about what it covers takes nothing away from members and freezes nothing", () => {
     const s = setup();
     const a = s.member(s.ana);
