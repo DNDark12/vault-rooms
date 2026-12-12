@@ -128,6 +128,28 @@ describe("envelope store", () => {
     expect(vvDominates({ a: 2 }, { a: 1 })).toBe(true);
   });
 
+  it("in a room it only relays, keeps dropping an author's updates after missing some that were compacted away elsewhere", () => {
+    const { ctx, writer, roomId } = setup();
+    const store = new EnvelopeStore();
+    store.isMember = () => false;
+    const doc = randomId("f");
+    const update = (clock: number) => store.add(sealUpdate(ctx(writer), doc, clock, utf8(`w${clock}`)));
+    for (let clock = 1; clock <= 5; clock++) update(clock);
+    // Off while the writer typed 6..200 and snapshotted them: those updates are gone everywhere, this snapshot covers them.
+    store.add(sealSnapshot(ctx(writer), doc, 1, { [writer.id]: 200 }, utf8("state200")));
+    for (let clock = 201; clock <= 210; clock++) update(clock);
+    expect(store.add(sealSnapshot(ctx(writer), doc, 2, { [writer.id]: 210 }, utf8("state210")))).toBe("added");
+    expect(store.envelopesOf(roomId, doc).updates).toEqual([]);
+    expect(store.envelopesOf(roomId, doc).snapshots.map((s) => s.seq)).toEqual([2]);
+    expect(store.vv(roomId, doc)).toEqual({ [writer.id]: 210 });
+    expect(update(150)).toBe("duplicate");
+    expect(update(211)).toBe("added");
+    // Never past an update held here: a claim beyond what arrived moves the mark only as far as what did.
+    store.add(sealSnapshot(ctx(writer), doc, 3, { [writer.id]: 1000 }, utf8("ahead")));
+    expect(store.vv(roomId, doc)).toEqual({ [writer.id]: 211 });
+    expect(update(212)).toBe("added");
+  });
+
   it("in a room it is in, drops nothing on a snapshot's word", () => {
     const { ctx, writer, admin, roomId } = setup();
     const store = new EnvelopeStore();

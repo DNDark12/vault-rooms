@@ -118,7 +118,7 @@ export const STORE_LIMITS = {
  * is in, nothing is dropped on a claim: the replica checks that a snapshot really contains an envelope before it
  * asks to drop it (`compact`). In a room it only relays (it can't decrypt), it takes the claim, but only for the
  * snapshot's own author and only for updates it holds: a lying snapshot can cost the relayed copy of its author's own
- * content, never another member's, never a member's own history, and can't push any counter up.
+ * content, never another member's, never a member's own history, and can't push a counter past an update held here.
  */
 export class EnvelopeStore {
   private docsByRoom = new Map<string, Map<DocId, DocEntry>>();
@@ -210,7 +210,11 @@ export class EnvelopeStore {
    */
   private compactOnClaim(room: string, doc: DocId, entry: DocEntry, snapshot: SnapshotEnvelope): void {
     const author = snapshot.author;
-    const limit = Math.min(snapshot.covers[author] ?? 0, this.vvOf(entry)[author] ?? 0);
+    // Up to the newest of its author's updates held here that it covers, past any gap: updates this device missed
+    // while off were compacted away everywhere else, so stopping at a gap would keep all that author's later ones.
+    const covers = snapshot.covers[author] ?? 0;
+    let limit = 0;
+    for (const clock of entry.updates.get(author)?.keys() ?? []) if (clock <= covers && clock > limit) limit = clock;
     const remove: StoredEnvelope[] = [];
     const raised = limit > (entry.claimed[author] ?? 0);
     if (raised) {
