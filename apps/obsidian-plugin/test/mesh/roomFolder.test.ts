@@ -2505,6 +2505,35 @@ describe("room folder", () => {
     expect(a.notices.some((message) => message.includes("couldn't be shared"))).toBe(false);
   });
 
+  it("doesn't undo an edit that came in while its own edit waited for the room's new key, when the file is saved again", async () => {
+    const { s, a, c, link } = await pair({ "Team/Plan.md": "a\nb\nc\nd\n" });
+    const [id] = [...a.replica.files().keys()];
+    link.cut();
+    // Apart, Ana changes the first line under the room's key as it was, then starts a new key.
+    await a.vault.writeText("Team/Plan.md", "A\nb\nc\nd\n");
+    await s.settle();
+    const k2 = newRoomKey();
+    const version = nextVersion(s.ws, a.node.chain.head, s.ana.sign, (state) => void state.rooms[s.roomId]!.epochs.push({ n: 2, commit: keyCommitment(s.ws, s.roomId, 2, k2) }));
+    a.node.offerVersions([version]);
+    a.replica.addOwnKey(2, k2);
+    // Cy's computer hears of the new key, not having it yet: Cy's change to the last line waits for it.
+    c.node.offerVersions([version]);
+    await c.vault.writeText("Team/Plan.md", "a\nb\nc\nD\n");
+    await s.settle();
+    expect(c.replica.hasUnsent(id!)).toBe(true);
+    // They meet: Ana's edit comes in (not written to the file while Cy's waits). Another program saves the file again.
+    s.net.link(a.node, c.node);
+    await s.settle();
+    await c.vault.writeText("Team/Plan.md", "a\nb\nc\nD\nE\n");
+    await s.settle();
+    a.node.addWrap(wrapRoomKey(s.ws, s.roomId, 2, k2, { id: s.cy.id, agree: s.cy.agree.publicKey }, s.ana.sign));
+    await s.settle();
+    // Ana's line stays on both computers; nothing of Cy's is lost either (in the note, or kept next to it).
+    for (const pc of [a, c]) expect(text(pc.vault, "Team/Plan.md")).toMatch(/^A\n/);
+    const cy = [...c.vault.files.keys()].map((path) => text(c.vault, path)).join("");
+    expect(cy).toContain("D\nE\n");
+  });
+
   it("writes an edit that reached it before the record backing the edit's key, once that key comes", async () => {
     const { s, a, c, link } = await pair({ "Team/Plan.md": "Start\n" });
     const [id] = [...a.replica.files().keys()];

@@ -1908,10 +1908,14 @@ export class RoomFolder {
     else if (result === "refused") this.holdBack(id, entry.path, localHash);
   }
 
-  /** Whether the shared version of a file differs from what was last synced here (our own unsent edits aside). */
+  /**
+   * Whether the shared version of a file differs from what was last synced here. While our own edits wait for the room's
+   * newest key, from what the file held as it was last taken in: an edit someone made meanwhile isn't in the file (the
+   * folder doesn't write it while ours wait), and taking the file in again would undo it.
+   */
   private async sharedMovedOn(id: string, entry: FileEntry, known: Known): Promise<boolean> {
     const replica = this.o.replica;
-    if (entry.kind === "md") return !replica.hasUnsent(id) && (!replica.isComplete(id) || this.sharedHash(id) !== known.hash);
+    if (entry.kind === "md") return replica.hasUnsent(id) ? this.sharedHash(id) !== this.queuedHashes.get(id) : !replica.isComplete(id) || this.sharedHash(id) !== known.hash;
     if (!entry.blob || entry.blob.id === known.blob) return false;
     const remote = await replica.readBlob(entry.blob);
     return remote === null || sha(remote) !== known.hash;
