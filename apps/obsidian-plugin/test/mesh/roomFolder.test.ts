@@ -2534,6 +2534,15 @@ describe("room folder", () => {
     expect(cy).toContain("D\nE\n");
   });
 
+  it("takes a deletion made here later for one, when a file it was to trash was gone already", async () => {
+    const { c } = await pair({ "Team/Plan.md": "x\n" });
+    // As Obsidian does: a file that isn't there isn't trashed, and no deletion event comes.
+    const trash = c.vault.trash.bind(c.vault);
+    c.vault.trash = async (path: string) => (c.vault.files.has(path) ? trash(path) : undefined);
+    await (c.folder as unknown as { trash(relative: string): Promise<void> }).trash("Moved away.md");
+    expect((c.folder as unknown as { expected: Map<string, string> }).expected.has("Team/Moved away.md")).toBe(false);
+  });
+
   it("doesn't write what it last synced again at start when nothing changed", async () => {
     const { s, c } = await pair({ "Team/Plan.md": "x\n", "Team/Other.md": "y\n" });
     await c.folder.stop();

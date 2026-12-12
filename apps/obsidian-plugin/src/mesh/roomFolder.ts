@@ -1137,6 +1137,9 @@ export class RoomFolder {
 
   private trash(relative: string): Promise<void> {
     const path = this.vaultPath(relative);
+    // Gone already (renamed away meanwhile, say): Obsidian then trashes nothing and no deletion comes, so none is expected
+    // (a deletion of another file at that name later would be taken for this one).
+    if (!this.o.vault.stat(path)) return Promise.resolve();
     return this.expecting(path, DELETED, () => this.o.vault.trash(path));
   }
 
