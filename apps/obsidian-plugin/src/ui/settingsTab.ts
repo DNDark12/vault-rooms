@@ -5,12 +5,14 @@ import type VaultRoomsPlugin from "../plugin.js";
 import { confirmAction, CreateWorkspaceModal, JoinModal } from "./modals.js";
 import { pendingAction } from "./actions.js";
 
-/** What leaving means, with a warning when this is the only computer of the only admin. */
-function leaveWarning(svc: MeshService | null): string {
+/** What leaving means, with a warning when this is the only computer of the only admin, or of a room's managers. */
+export function leaveWarning(svc: MeshService | null): string {
   const base = "Leave on this computer? Others keep working; this computer stops syncing, and its workspace data and keys are deleted. Your files stay.";
-  return svc?.isLastAdminDevice()
-    ? `${base}\n\nYou are the workspace's only admin, and this is your only computer in it: after you leave, nobody can invite people, remove anyone or change the workspace's settings. Make someone else an admin first.`
-    : base;
+  const warnings: string[] = [];
+  if (svc?.isLastAdminDevice()) warnings.push("You are the workspace's only admin, and this is your only computer in it: after you leave, nobody can invite people, remove anyone or change the workspace's settings. Make someone else an admin first.");
+  const orphaned = svc ? svc.roomsLeftUnmanaged(svc.me.deviceId).map((roomId) => `"${svc.roomName(roomId) ?? roomId}"`) : [];
+  if (orphaned.length) warnings.push(`This is the last computer of the managers of ${orphaned.join(", ")}: after you leave, no one can change their members any more (an admin could only delete them). Make someone else a manager there first.`);
+  return [base, ...warnings].join("\n\n");
 }
 
 export class RoomsSettingTab extends PluginSettingTab {

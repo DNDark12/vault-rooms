@@ -97,7 +97,8 @@ export class JoinModal extends Modal {
       .setName("Computer address (optional)")
       .setDesc("Only if joining fails: the address of a computer in the workspace, e.g. 192.168.1.20:47880 (shown in its Vault Rooms panel).")
       .addText((text) => text.onChange((v) => (values.address = v.trim())));
-    const status = this.contentEl.createEl("p", { cls: "vault-rooms-status" });
+    // Read out as it changes (a join that fails says why here).
+    const status = this.contentEl.createEl("p", { cls: "vault-rooms-status", attr: { role: "status" } });
     new Setting(this.contentEl).addButton((button) =>
       button
         .setButtonText("Join")
@@ -326,6 +327,7 @@ export class MembersModal extends Modal {
         row.addDropdown((dropdown) => {
           for (const option of ROLES) dropdown.addOption(option, ROLE_LABEL[option]);
           dropdown.selectEl.dataset.focusKey = `member:${userId}`;
+          dropdown.selectEl.setAttribute("aria-label", `Role of ${personLabel(state, userId)}`);
           dropdown.setValue(role).onChange(async (value) => {
             // Giving up managing can't be undone by oneself: asked first (redrawn as it was if not).
             if (userId === svc.me.userId && role === "manage" && !(await confirmAction(this.app, "Stop managing this room", "You'll no longer manage this room, and can't change that back yourself (being an admin doesn't let you either): another manager would have to.", "Change"))) return this.render();
@@ -335,6 +337,7 @@ export class MembersModal extends Modal {
         if (userId !== svc.me.userId)
           row.addButton((button) => {
             button.buttonEl.dataset.focusKey = `remove:${userId}`;
+            button.buttonEl.setAttribute("aria-label", `Remove ${personLabel(state, userId)} from this room`);
             button.setButtonText("Remove").onClick(async () => {
               if (await confirmAction(this.app, "Remove from room", `${personLabel(state, userId)} loses access to this room. A new room key is made, so they can't read anything added from now on (they keep what they already have).`, "Remove")) await this.run(() => svc.setMember(this.roomId, userId, null));
             });

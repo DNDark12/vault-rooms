@@ -15,6 +15,7 @@ vi.mock("obsidian", async (original) => {
 import { FuzzySuggestModal, TFolder } from "obsidian";
 import { LinkModal, MembersModal, NewRoomModal } from "../../src/ui/modals.js";
 import { RoomsView } from "../../src/ui/roomsView.js";
+import { leaveWarning } from "../../src/ui/settingsTab.js";
 import { errorText, pendingAction } from "../../src/ui/actions.js";
 import { refusalText } from "../../src/mesh/meshService.js";
 import { SecureError } from "@vault-rooms/secure";
@@ -33,6 +34,32 @@ function fixture(size = 2) {
   const plugin: any = { app: {}, service: svc, onChange(fn: () => void) { listeners.add(fn); return () => listeners.delete(fn); }, hiddenRooms: () => [], folderOf: () => "Team", roomHealth: () => null };
   return { plugin, svc, state, listeners, updateRoom(value: any) { room = value; for (const listener of listeners) listener(); }, changed() { for (const listener of listeners) listener(); } };
 }
+
+describe("the panel and leaving", () => {
+  it("says the workspace is opening while it starts, rather than offering to make or join one", () => {
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", globalThis);
+    const f = fixture();
+    f.plugin.service = null;
+    f.plugin.serviceError = null;
+    f.plugin.settings = { mesh: { workspace: { id: "ws", rooms: {} } } };
+    const view = new RoomsView({} as any, f.plugin);
+    const root = view.contentEl as unknown as UiElement;
+    (view as any).render();
+    expect(root.textContent).toContain("Opening the workspace…");
+    expect(root.querySelectorAll("button").map((button) => button.textContent)).not.toContain("Create a workspace");
+    f.plugin.settings.mesh.workspace = undefined;
+    (view as any).render();
+    expect(root.querySelectorAll("button").map((button) => button.textContent)).toContain("Create a workspace");
+  });
+
+  it("warns before leaving on the last computer of a room's managers, naming the rooms", () => {
+    const svc: any = { isLastAdminDevice: () => false, roomsLeftUnmanaged: (deviceId: string) => (deviceId === "d0" ? ["r1"] : []), roomName: (roomId: string) => (roomId === "r1" ? "Plans" : null), me: { deviceId: "d0" } };
+    expect(leaveWarning(svc)).toContain('the last computer of the managers of "Plans"');
+    expect(leaveWarning({ ...svc, roomsLeftUnmanaged: () => [] })).not.toContain("managers of");
+    expect(leaveWarning(null)).not.toContain("managers of");
+  });
+});
 
 describe("reported UI and folder-lifecycle regressions", () => {
   it("refreshes an open members dialog, keeps its name draft/caret, and unsubscribes on disappearance", () => {

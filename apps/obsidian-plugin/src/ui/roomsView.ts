@@ -101,6 +101,11 @@ export class RoomsView extends ItemView {
         return;
       }
     }
+    // This computer is in a workspace that is still being opened (its history read): not offered to make or join one.
+    if (!svc && this.plugin.settings.mesh.workspace) {
+      root.createEl("p", { text: "Opening the workspace…", cls: "vault-rooms-status" });
+      return;
+    }
     if (!svc) {
       root.createEl("h4", { text: "Share folders on this network" });
       root.createEl("p", { text: "Work on notes together with people on the same local network, live, without any server or cloud. Everything is end-to-end encrypted: a computer only holds readable copies of the rooms its user belongs to." });
@@ -170,7 +175,7 @@ export class RoomsView extends ItemView {
           new Notice(details.slice(0, 20).join("\n") || (health.stopped ?? ""), 15000);
         };
       }
-      if (room.role) actions.createEl("button", { text: "Members" }).onclick = () => new MembersModal(this.plugin, room.id).open();
+      if (room.role) actions.createEl("button", { text: "Members", attr: { "aria-label": `Members of ${room.name ?? "this room"}` } }).onclick = () => new MembersModal(this.plugin, room.id).open();
       else actions.createEl("button", { text: "Delete room" }).onclick = () => deleteRoom(this.plugin, room.id, () => this.render());
       if (hidden.has(room.id)) actions.createEl("button", { text: "Show in this vault" }).onclick = (event) => this.act(() => this.plugin.showRoom(room.id), event.currentTarget as HTMLButtonElement);
       if (folder)
@@ -236,7 +241,7 @@ It is the last computer of the managers of ${orphaned.join(", ")}: no one could 
         row.createSpan({ text: `${invite.forUser ? "Another computer" : "New person"} · by ${by} · ${hours <= 0 ? "expired" : `expires in ${hours < 48 ? `${hours} h` : `${Math.round(hours / 24)} days`}`}` });
         const granted = Object.keys(invite.rooms);
         const managesGranted = granted.length > 0 && granted.every((roomId) => roleIn(state, roomId, svc.me.userId) === "manage");
-        if (svc.isAdmin() || invite.by === svc.me.userId || managesGranted) row.createEl("button", { text: "Withdraw", cls: "vault-rooms-small" }).onclick = () => this.act(() => svc.withdrawInvite(inviteId));
+        if (svc.isAdmin() || invite.by === svc.me.userId || managesGranted) row.createEl("button", { text: "Withdraw", cls: "vault-rooms-small", attr: { "aria-label": `Withdraw the invite by ${by}` } }).onclick = () => this.act(() => svc.withdrawInvite(inviteId));
       }
     }
 

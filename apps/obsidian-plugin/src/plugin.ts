@@ -265,7 +265,8 @@ export default class VaultRoomsPlugin extends Plugin {
     }
     for (const room of svc.rooms()) {
       const replica = svc.replica(room.id);
-      if (replica) await this.onReplica(room.id, replica);
+      // One room that can't be shown doesn't keep the others from showing.
+      if (replica) await this.onReplica(room.id, replica).catch((error: Error) => console.debug(`Vault Rooms: room ${room.id}: ${error.message}`));
       if (this.unloaded) return;
     }
     this.syncEditors();
@@ -325,8 +326,15 @@ export default class VaultRoomsPlugin extends Plugin {
     await this.stopFolders();
     this.service = null;
     // Also when the workspace couldn't be opened at all (keys missing, record damaged).
-    if (service) await service.forget();
-    else await MeshService.forgetUnopened(this.deps());
+    try {
+      if (service) await service.forget();
+      else await MeshService.forgetUnopened(this.deps());
+    } catch (error) {
+      // Part of it may be left (a file in use): said, with Try again and Leave, not shown as no workspace at all.
+      this.serviceError = `Couldn't finish leaving the workspace: ${(error as Error).message}`;
+      this.changed();
+      throw error;
+    }
     this.serviceError = null;
     this.changed();
   }
@@ -612,7 +620,16 @@ export default class VaultRoomsPlugin extends Plugin {
       ws.rooms[roomId] = { folder: free };
       // Its folder is made below: another call meanwhile mustn't take it for one that went (see folderGone).
       this.placing.add(roomId);
-      await this.saveSettings();
+      try {
+        await this.saveSettings();
+      } catch (error) {
+        // Not placed after all (the settings file in use a moment, say): placed again with the room's next news.
+        delete ws.rooms[roomId];
+        this.placing.delete(roomId);
+        this.pendingMounts.add(roomId);
+        console.debug(`Vault Rooms: settings: ${(error as Error).message}`);
+        return;
+      }
     }
     let folderPath = ws.rooms[roomId]!.folder;
     const problem = this.folderProblem(folderPath, [roomId]);

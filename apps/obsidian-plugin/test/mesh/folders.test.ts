@@ -86,6 +86,26 @@ describe("a room's folder on this computer", () => {
     cleanup(plugin);
   });
 
+  it("places a room again later when its settings couldn't be saved the first time, not left half placed", async () => {
+    const { plugin, replica, created } = setup("unused", []);
+    delete plugin.settings.mesh.workspace.rooms.r1;
+    let busy = true;
+    plugin.saveSettings = async () => {
+      if (busy) throw new Error("EBUSY: data.json in use");
+    };
+    await plugin.onReplica("r1", replica);
+    expect(plugin.settings.mesh.workspace.rooms.r1).toBeUndefined();
+    expect(plugin.folders.has("r1")).toBe(false);
+    expect(plugin.pendingMounts.has("r1")).toBe(true);
+    // The room's next news places it.
+    busy = false;
+    plugin.retryPendingMounts();
+    await vi.waitFor(() => expect(plugin.folders.has("r1")).toBe(true));
+    expect(plugin.settings.mesh.workspace.rooms.r1.folder).toBe("Rooms/Plans");
+    expect(created).toContain("Rooms/Plans");
+    cleanup(plugin);
+  });
+
   it("follows a folder renamed only by case outside Obsidian", async () => {
     const { plugin, replica, created, room } = setup("Team", ["team"]);
     await plugin.onReplica("r1", replica);

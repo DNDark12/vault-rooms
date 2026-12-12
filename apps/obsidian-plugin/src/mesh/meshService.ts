@@ -922,6 +922,8 @@ export class MeshService {
   }
 
   async setAdmin(userId: string, admin: boolean): Promise<void> {
+    // Someone who joined a moment ago, not recorded yet: recorded first, or the change would find no one to make admin.
+    await this.recordFirst((join) => join.body.user.id === userId);
     await this.commit((state) => {
       const user = state.users[userId];
       if (user) user.admin = admin;
