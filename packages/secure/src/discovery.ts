@@ -118,7 +118,8 @@ export class Discovery {
   }
 
   private onPacket(packet: Buffer, address: string): void {
-    const now = Date.now();
+    // A steady clock: by the computer's time, put back, the second would never end and every source would stay cut off.
+    const now = performance.now();
     if (now - this.windowStart > 1000) {
       this.windowStart = now;
       this.windowCount = 0;
@@ -127,7 +128,7 @@ export class Discovery {
     const fromSource = (this.perSource.get(address) ?? 0) + 1;
     if (this.perSource.size < 1000) this.perSource.set(address, fromSource);
     if (fromSource > MAX_PACKETS_PER_SOURCE || ++this.windowCount > MAX_PACKETS_PER_SECOND) return;
-    const found = readAnnouncement(packet, this.options.workspaceId, this.options.membership(), now);
+    const found = readAnnouncement(packet, this.options.workspaceId, this.options.membership(), Date.now());
     if (found && found.device !== this.options.deviceId) this.options.onPeer(found.device, address, found.port);
   }
 
