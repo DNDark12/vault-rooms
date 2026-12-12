@@ -228,6 +228,33 @@ describe("TLS transport", () => {
     await until(() => c.node.store.envelopesOf(w.roomId, INDEX_DOC).updates.length === 1);
   }, 30_000);
 
+  it("dials a computer that ends each session as soon as it is made again after a while, not at every tick", async () => {
+    const w = await world();
+    const anaNode = new MeshNode(WorkspaceChain.load(w.chain.all()), w.ana.id);
+    let accepted = 0;
+    // As a computer whose record is far behind ends the session of a member it doesn't know yet.
+    const server = new PeerServer({ workspaceId: w.ws, deviceId: w.ana.id, deviceKey: w.ana.sign, tls: w.tlsA, membership: () => anaNode.effective() }, (link) => {
+      accepted++;
+      link.channel.close("not_a_member");
+    });
+    const port = await server.listen(0, "127.0.0.1");
+    let clock = 0;
+    const node = new MeshNode(WorkspaceChain.load(w.chain.all()), w.cy.id);
+    const manager = new PeerManager(node, { workspaceId: w.ws, deviceId: w.cy.id, deviceKey: w.cy.sign, tls: w.tlsC, membership: () => node.effective() }, () => [{ host: "127.0.0.1", port }], {}, () => clock);
+    cleanups.push(() => server.close(), () => manager.stop());
+    const tick = async (ms: number) => {
+      clock += ms;
+      (manager as unknown as { tick(): void }).tick();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    };
+    await tick(0);
+    await until(() => accepted === 1 && manager.connected().length === 0);
+    for (let i = 0; i < 3; i++) await tick(500);
+    expect(accepted).toBe(1);
+    await tick(2_000);
+    await until(() => accepted === 2);
+  });
+
   it("refuses a server whose certificate isn't the pinned one", async () => {
     const w = await world();
     const a = await peer(w.chain, w.ana, w.tlsA);

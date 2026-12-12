@@ -45,6 +45,8 @@ interface Candidate {
 const WAIT_FOR_DIAL_MS = 8_000;
 const MIN_BACKOFF_MS = 2_000;
 const MAX_BACKOFF_MS = 60_000;
+/** A connection this device made that closes sooner counts as a failed dial (the other side ended the session, say). */
+const STEADY_LINK_MS = 30_000;
 const ADDRESSES_PER_DEVICE = 4;
 const formatAddress = ({ host, port }: Address) => `${host.includes(":") ? `[${host}]` : host}:${port}`;
 
@@ -175,8 +177,7 @@ export class PeerManager {
     dial(this.config, address.host, address.port, { device, fingerprint: record.tls })
       .then((link) => {
         candidate.good = key;
-        this.backoff.delete(`${device}@${key}`);
-        this.attach(link);
+        this.attach(link, `${device}@${key}`);
       })
       .catch((error: Error) => this.failed(`${device}@${key}`, error.message))
       .finally(() => this.dialing.delete(device));
@@ -199,13 +200,14 @@ export class PeerManager {
         this.addressOwners.set(key, link.remoteDevice);
         if (link.remoteDevice === this.config.deviceId) return link.channel.close("duplicate");
         // A connection there already (both dialled at once) is settled as both ends settle it: see attach.
-        this.attach(link);
+        this.attach(link, key);
       })
       .catch((error: Error) => this.failed(key, error.message))
       .finally(() => this.dialing.delete(key));
   }
 
-  private attach(link: PeerLink): void {
+  /** `dialled`: the backoff key of the address this device dialled for it. */
+  private attach(link: PeerLink, dialled?: string): void {
     if (this.stopped) return link.channel.close("stopping");
     const existing = this.links.get(link.remoteDevice);
     if (existing) {
@@ -219,8 +221,11 @@ export class PeerManager {
     const entry = { link, session };
     this.links.set(link.remoteDevice, entry);
     link.onMessage((message) => session.receive(message));
+    const opened = this.now();
     link.onClose((reason) => {
       session.close(reason);
+      // Ended right after it was made (refused by the other side, say): dialled again after a while, not at every tick.
+      if (dialled && !this.stopped) this.now() - opened < STEADY_LINK_MS ? this.failed(dialled, reason) : this.backoff.delete(dialled);
       if (this.links.get(link.remoteDevice) === entry) {
         this.links.delete(link.remoteDevice);
         this.events.disconnected?.(link.remoteDevice, reason);
