@@ -99,33 +99,33 @@ function hashOf(purpose: string, value: unknown): string {
   return b64u(hashTagged(purpose, utf8(canonicalJson(value))));
 }
 
-/** `items` in runs of at most `size`. */
-function chunks<T>(items: T[], size: number): T[][] {
+/** `items` in runs of at most `maxItems`, and of at most `maxBytes` by `size` (an item larger on its own goes alone). */
+function batches<T>(items: readonly T[], maxItems: number, maxBytes = Infinity, size: (item: T) => number = () => 0): T[][] {
   const out: T[][] = [];
-  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  let batch: T[] = [];
+  let bytes = 0;
+  for (const item of items) {
+    const n = size(item);
+    if (batch.length > 0 && (batch.length >= maxItems || bytes + n > maxBytes)) {
+      out.push(batch);
+      batch = [];
+      bytes = 0;
+    }
+    batch.push(item);
+    bytes += n;
+  }
+  if (batch.length > 0) out.push(batch);
   return out;
 }
+
+const versionBytes = (version: SignedVersion) => Buffer.byteLength(JSON.stringify(version), "utf8");
 
 /**
  * Record versions in runs of at most about `maxBytes` (a version is at most LIMITS.versionBytes, so one always fits the
  * frame limits that apply): all of them in one when they fit.
  */
 export function versionBatches(versions: SignedVersion[], maxBytes: number): SignedVersion[][] {
-  const out: SignedVersion[][] = [];
-  let batch: SignedVersion[] = [];
-  let bytes = 0;
-  for (const version of versions) {
-    const size = Buffer.byteLength(JSON.stringify(version), "utf8");
-    if (batch.length > 0 && bytes + size > maxBytes) {
-      out.push(batch);
-      batch = [];
-      bytes = 0;
-    }
-    batch.push(version);
-    bytes += size;
-  }
-  if (batch.length > 0) out.push(batch);
-  return out;
+  return batches(versions, Infinity, maxBytes, versionBytes);
 }
 
 /** Add `by` to a count, dropped at zero: the count after. */
@@ -153,6 +153,16 @@ export class Budget {
   ) {
     this.tokens = burst;
     this.last = now;
+  }
+
+  /** The budget kept in `budgets` under `key` (a full one at first; once there are `max`, all start again), taken from. */
+  static take(budgets: Map<string, Budget>, key: string, max: number, burst: number, everyMs: number, now: number): boolean {
+    let budget = budgets.get(key);
+    if (!budget) {
+      if (budgets.size >= max) budgets.clear();
+      budgets.set(key, (budget = new Budget(burst, everyMs, now)));
+    }
+    return budget.take(now);
   }
 
   take(now: number): boolean {
@@ -537,7 +547,7 @@ export class MeshNode {
     if (out.size === 0) return;
     this.events.wraps?.();
     if (this.stopped) return;
-    for (const [from, wraps] of out) for (const chunk of chunks(wraps, MAX_ITEMS)) this.broadcast({ t: "wraps", wraps: chunk }, from);
+    for (const [from, wraps] of out) for (const chunk of batches(wraps, MAX_ITEMS)) this.broadcast({ t: "wraps", wraps: chunk }, from);
   }
 
   /** Store and pass on a room envelope (presence is only passed on). False if invalid, already known or refused. */
@@ -632,12 +642,7 @@ export class MeshNode {
     const now = this.now();
     if (Math.abs(now - env.at) > PRESENCE_WINDOW_MS) return false;
     const key = `${env.room}/${env.author}/${env.at}/${env.sig}`;
-    let budget = this.presenceBudgets.get(env.author);
-    if (!budget) {
-      if (this.presenceBudgets.size >= PRESENCE_MEMORY) this.presenceBudgets.clear();
-      this.presenceBudgets.set(env.author, (budget = new Budget(60, 40, now)));
-    }
-    if (!budget.take(now)) return false;
+    if (!Budget.take(this.presenceBudgets, env.author, PRESENCE_MEMORY, 60, 40, now)) return false;
     // Two generations, so a message seen just before a turnover still isn't passed on twice.
     if (this.seenPresence.size >= PRESENCE_MEMORY) {
       this.olderPresence = this.seenPresence;
@@ -787,11 +792,11 @@ export class PeerSession {
     if (message.t === "versions" && message.versions.length > 0 && message.end === undefined) {
       const versions = message.versions as SignedVersion[];
       const last = versions[versions.length - 1]!;
-      const batches = chunks(versions, MAX_ITEMS).flatMap((chunk) => versionBatches(chunk, PROVEN_MAX_FRAME - (1 << 20)));
+      const parts = batches(versions, MAX_ITEMS, PROVEN_MAX_FRAME - (1 << 20), versionBytes);
       // `end` and `hash` only to a side that said it reads them: 0.3.6 drops a message with keys it doesn't know.
       const whole = this.fragments ? { end: last.body.v, hash: versionHash(last) } : {};
       return this.enqueue(async () => {
-        for (const batch of batches) {
+        for (const batch of parts) {
           if (this.closed) return;
           this.channel.send({ t: "versions", versions: batch, ...whole });
           if (this.channel.drained) await this.channel.drained();
@@ -844,12 +849,7 @@ export class PeerSession {
 
   /** Requests that make this side send a lot are rationed per session; honest peers stay well within it. */
   private allow(kind: string, burst: number, everyMs: number): boolean {
-    let budget = this.budgets.get(kind);
-    if (!budget) {
-      if (this.budgets.size >= 5000) this.budgets.clear();
-      this.budgets.set(kind, (budget = new Budget(burst, everyMs, this.node.now())));
-    }
-    if (budget.take(this.node.now())) return true;
+    if (Budget.take(this.budgets, kind, 5000, burst, everyMs, this.node.now())) return true;
     this.reject(`rate:${kind}`);
     return false;
   }
@@ -1019,7 +1019,7 @@ export class PeerSession {
     // Unless its hello shows it holds the same wraps already (thousands of them in a large workspace).
     if (!(Array.isArray(message.items) && message.items.includes(`wraps:${this.node.wrapsDigest()}`))) {
       const wraps = this.node.allWraps();
-      for (const chunk of chunks(wraps, MAX_ITEMS)) this.send({ t: "wraps", wraps: chunk });
+      for (const chunk of batches(wraps, MAX_ITEMS)) this.send({ t: "wraps", wraps: chunk });
     }
     this.sendDigests();
   }
@@ -1191,20 +1191,8 @@ export class PeerSession {
 
   /** Keep at most one bounded batch in the socket, then wait for drain before sending another. */
   private async sendBatched(envs: StoredEnvelope[]): Promise<void> {
-    let batch: StoredEnvelope[] = [];
-    let bytes = 0;
-    for (const env of envs) {
+    for (const batch of batches(envs, MAX_ITEMS, MAX_BATCH_BYTES, (env) => env.ct.length)) {
       if (this.closed) return;
-      batch.push(env);
-      bytes += env.ct.length;
-      if (batch.length >= MAX_ITEMS || bytes > MAX_BATCH_BYTES) {
-        this.channel.send({ t: "envelopes", items: batch });
-        batch = [];
-        bytes = 0;
-        if (this.channel.drained) await this.channel.drained();
-      }
-    }
-    if (batch.length > 0 && !this.closed) {
       this.channel.send({ t: "envelopes", items: batch });
       if (this.channel.drained) await this.channel.drained();
     }

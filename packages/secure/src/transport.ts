@@ -341,14 +341,11 @@ export function dial(config: TransportConfig, host: string, port: number, expect
           if (expect) {
             const device = activeDevice(config.membership(), acceptor);
             if (acceptor !== expect.device || !device || !verify(device.sign, "peer-auth-ok", authBytes("ok", ekm, config.deviceId, acceptor, tag), sig)) return fail("auth_signature");
-            settled = true;
-            clearTimeout(deadline);
-            resolve({ ...wire.link(acceptor, "out", false), endpoint: { host, port } });
-          } else {
-            settled = true;
-            clearTimeout(deadline);
-            resolve({ ...wire.link(acceptor, "out", false, { device: acceptor, fingerprint, ekm, sig }), endpoint: { host, port } });
           }
+          settled = true;
+          clearTimeout(deadline);
+          // Dialled by address only: who answered is checked by the caller, against the record (see unverifiedAcceptor).
+          resolve({ ...wire.link(acceptor, "out", false, expect ? undefined : { device: acceptor, fingerprint, ekm, sig }), endpoint: { host, port } });
         } catch {
           fail("auth_malformed");
         }
