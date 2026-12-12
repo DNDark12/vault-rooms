@@ -156,6 +156,66 @@ describe("a room's folder on this computer", () => {
     expect(plugin.presences.has("r1")).toBe(false);
   });
 
+  it("shows a room the service before a Try again was placing, with the new service", async () => {
+    const { plugin, replica } = setup("unused", []);
+    delete plugin.settings.mesh.workspace.rooms.r1;
+    plugin.editors.unbindAll = () => {};
+    let release: (() => void) | undefined;
+    plugin.saveSettings = () => new Promise<void>((resolve) => (release = resolve));
+    const old = plugin.service;
+    const placing = plugin.onReplica("r1", replica);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    // Try again: the folders stop, the old service stops (letting go of its replicas), a new one starts.
+    await plugin.stopFolders();
+    old.replica = () => null;
+    plugin.service = null;
+    const replica2 = {};
+    const none = () => () => {};
+    const svc2 = { ...old, replica: () => replica2, onChange: none, onReplica: none, onRoomActivity: none, onPresence: none, onLocalRefused: none, onLostRoom: none, onClash: none, start: async () => {} };
+    plugin.saveSettings = async () => {};
+    await plugin.startNow(svc2);
+    release!();
+    await placing;
+    await vi.waitFor(() => expect(plugin.folders.get("r1")?.o.replica).toBe(replica2));
+    cleanup(plugin);
+  });
+
+  it("starts the workspace again on the Try again whose stop failed", async () => {
+    const { plugin } = setup("Team", ["Team"]);
+    plugin.editors.unbindAll = () => {};
+    plugin.service.stop = async () => {
+      throw new Error("EPERM: rename chain.json");
+    };
+    const started = vi.fn(async () => {});
+    plugin.startNow = started;
+    await plugin.restartService();
+    expect(plugin.service).toBeNull();
+    expect(started).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves the settings again until they are saved, after a leave whose last save failed", async () => {
+    const timers: Array<() => void> = [];
+    vi.stubGlobal("window", { setTimeout: (run: () => void) => (timers.push(run), timers.length), clearTimeout: () => {} });
+    const { plugin } = setup("Team", ["Team"]);
+    plugin.editors.unbindAll = () => {};
+    let busy = true;
+    let saved = 0;
+    plugin.saveSettings = async () => {
+      if (busy) throw new Error("EBUSY: data.json in use");
+      saved++;
+    };
+    // As MeshService.forget ends: the workspace forgotten, then its settings saved.
+    plugin.service.forget = async () => {
+      plugin.settings.mesh.workspace = null;
+      await plugin.saveSettings();
+    };
+    await plugin.leaveWorkspace();
+    expect(plugin.serviceError).toBeNull();
+    busy = false;
+    for (const run of timers.splice(0)) run();
+    await vi.waitFor(() => expect(saved).toBe(1));
+  });
+
   it("lets go of a service whose stop failed, so that Try again starts a new one", async () => {
     const { plugin } = setup("Team", ["Team"]);
     plugin.editors.unbindAll = () => {};
@@ -349,6 +409,23 @@ describe("the plugin's settings", () => {
     timers.shift()!();
     await vi.waitFor(() => expect(written).toHaveLength(1));
     expect(JSON.parse(written[0]!)).toEqual(plugin.settings);
+  });
+
+  it("are saved once more as the plugin is turned off, when a save failed and waits for its next try", async () => {
+    vi.stubGlobal("window", { setTimeout: () => 0, clearTimeout: () => {} });
+    let busy = true;
+    const write = vi.fn(async () => {
+      if (busy) throw new Error("EBUSY: data.json in use");
+    });
+    const app: any = { vault: { adapter: { exists: async () => true, write } } };
+    const plugin: any = new VaultRoomsPlugin(app, { dir: ".obsidian/plugins/vault-rooms" } as any);
+    plugin.settings = { mountRoot: "Rooms", mesh: { scope: "testscope0000000", workspace: { id: "ws", rooms: { r1: { folder: "Moved/Team" } } } } };
+    // A followed folder move, say, whose save failed.
+    await plugin.persist();
+    busy = false;
+    plugin.stopService = async () => {};
+    await plugin.onunload();
+    expect(write).toHaveBeenCalledTimes(2);
   });
 
   it("registers nothing when the plugin is turned off while it reads them", async () => {

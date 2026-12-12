@@ -98,7 +98,7 @@ export default class VaultRoomsPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on("layout-change", () => this.syncEditorsSoon()));
     // Obsidian quitting (best effort, it says): the room folders stop first and save what they know, so the next start
     // tells an open note's last save, made as Obsidian went, from a change made here.
-    this.registerEvent(this.app.workspace.on("quit", (tasks) => tasks.add(() => this.stopFolders())));
+    this.registerEvent(this.app.workspace.on("quit", (tasks) => tasks.add(() => this.stopFolders().finally(() => this.saveWhatWaits()))));
 
     // A file dropped or pasted into a room's note (or onto a card of a room's board) goes into the room, so the others
     // get it too (Obsidian's default puts attachments in the vault's root folder).
@@ -125,7 +125,7 @@ export default class VaultRoomsPlugin extends Plugin {
     // Obsidian doesn't wait for this: the next instance waits for it instead (see onload). A start under way gives up
     // first, so nothing of this instance goes (or stays) online after it.
     this.unloaded = true;
-    const done = Promise.all([shared[STOPPING], within(this.starting, 10_000).then(() => this.stopService())]).then(
+    const done = Promise.all([shared[STOPPING], within(this.starting, 10_000).then(() => this.stopService()).finally(() => this.saveWhatWaits())]).then(
       () => {},
       (error: Error) => console.debug(`Vault Rooms: stopping: ${error.message}`)
     );
@@ -168,12 +168,21 @@ export default class VaultRoomsPlugin extends Plugin {
     // The file and text saveData writes, but saveData says nothing when the write fails (data.json held by another
     // program a moment): written here, a failure reaches the caller.
     await this.app.vault.adapter.write(normalizePath(`${this.manifest.dir}/data.json`), JSON.stringify(this.settings, null, 2));
+    this.settingsPending = false;
+  }
+
+  /** A save that failed waits for its next try (see persist): made once more as the plugin stops or Obsidian quits. */
+  private settingsPending = false;
+
+  private saveWhatWaits(): Promise<void> {
+    return this.settingsPending ? this.saveSettings().catch((error: Error) => console.debug(`Vault Rooms: settings: ${error.message}`)) : Promise.resolve();
   }
 
   /** Save the settings, and should that fail, again later until saved: for changes that stand meanwhile. */
   persist(): Promise<void> {
     return this.saveSettings().catch((error: Error) => {
       console.debug(`Vault Rooms: settings: ${error.message}`);
+      this.settingsPending = true;
       this.saveSettingsLater();
     });
   }
@@ -317,7 +326,11 @@ export default class VaultRoomsPlugin extends Plugin {
    */
   restartService(): Promise<void> {
     if (!this.restarting) {
-      const run = this.lifecycle(async () => { await this.stopService(); await this.startNow(); });
+      // A stop whose last save failed has let go of the service all the same: started anew at once.
+      const run = this.lifecycle(async () => {
+        await this.stopService().catch((error: Error) => console.debug(`Vault Rooms: stopping: ${error.message}`));
+        await this.startNow();
+      });
       this.restarting = run.finally(() => (this.restarting = null));
     }
     return this.restarting;
@@ -351,10 +364,14 @@ export default class VaultRoomsPlugin extends Plugin {
       if (service) await service.forget();
       else await MeshService.forgetUnopened(this.deps());
     } catch (error) {
-      // Part of it may be left (a file in use): said, with Try again and Leave, not shown as no workspace at all.
-      this.serviceError = `Couldn't finish leaving the workspace: ${(error as Error).message}`;
-      this.changed();
-      throw error;
+      // Left, all but the settings saying so (data.json held a moment, say): they are saved again until they are.
+      if (!this.settings.mesh.workspace) await this.persist();
+      else {
+        // Part of it may be left (a file in use): said, with Try again and Leave, not shown as no workspace at all.
+        this.serviceError = `Couldn't finish leaving the workspace: ${(error as Error).message}`;
+        this.changed();
+        throw error;
+      }
     }
     this.serviceError = null;
     this.changed();
@@ -676,8 +693,9 @@ export default class VaultRoomsPlugin extends Plugin {
     this.placing.delete(roomId);
     // Shown meanwhile (by another call), or the folders are stopping (the service with them).
     if (this.folders.has(roomId) || this.closing) return;
-    // This replica was let go of meanwhile: the room's new one, kept out while this call placed the room, is shown.
-    const current = svc.replica(roomId);
+    // This replica was let go of meanwhile: the room's new one, kept out while this call placed the room, is shown (by the
+    // service running now, which a Try again meanwhile has replaced).
+    const current = this.service?.replica(roomId) ?? null;
     if (current !== replica) return current ? this.onReplica(roomId, current) : undefined;
     const presence = new RoomPresence({
       workspaceId: ws.id,
