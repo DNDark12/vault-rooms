@@ -15,7 +15,7 @@ vi.mock("obsidian", async (original) => {
 import { FuzzySuggestModal, TFolder } from "obsidian";
 import { LinkModal, MembersModal, NewRoomModal } from "../../src/ui/modals.js";
 import { RoomsView } from "../../src/ui/roomsView.js";
-import { leaveWarning } from "../../src/ui/settingsTab.js";
+import { leaveWarning, RoomsSettingTab } from "../../src/ui/settingsTab.js";
 import { errorText, pendingAction } from "../../src/ui/actions.js";
 import { refusalText } from "../../src/mesh/meshService.js";
 import { SecureError } from "@vault-rooms/secure";
@@ -51,6 +51,35 @@ describe("the panel and leaving", () => {
     f.plugin.settings.mesh.workspace = undefined;
     (view as any).render();
     expect(root.querySelectorAll("button").map((button) => button.textContent)).toContain("Create a workspace");
+  });
+
+  it("offers no new workspace while the settings can't be read, which would be saved over the one they name, and says why", () => {
+    vi.stubGlobal("document", doc);
+    const plugin: any = { service: null, serviceError: "Vault Rooms' settings (data.json in its plugin folder) are there but can't be read", settingsUnreadable: true, settings: { mesh: { workspace: null } } };
+    const tab = new RoomsSettingTab({} as any, plugin);
+    const root = new UiElement("div");
+    (tab as any).containerEl = root;
+    tab.display();
+    expect(root.textContent).toContain("can't be read");
+    expect(root.querySelectorAll("button").map((button) => button.textContent)).toEqual(["Try again"]);
+  });
+
+  it("makes a change of the members dialog once when its button is clicked twice", async () => {
+    const f = fixture();
+    let renamed!: () => void;
+    f.svc.renameRoom = vi.fn(() => new Promise<void>((resolve) => (renamed = resolve)));
+    const modal = new MembersModal(f.plugin, "r1");
+    modal.onOpen();
+    const root = modal.contentEl as unknown as UiElement;
+    const name = root.querySelectorAll("input")[0]!;
+    name.value = "Plans 2027";
+    name.oninput?.();
+    const rename = root.querySelectorAll("button").find((element) => element.textContent === "Rename")!;
+    const clicks = [rename.click(), rename.click()];
+    expect(f.svc.renameRoom).toHaveBeenCalledTimes(1);
+    renamed();
+    await Promise.all(clicks);
+    expect(f.svc.renameRoom).toHaveBeenCalledWith("r1", "Plans 2027");
   });
 
   it("warns before leaving on the last computer of a room's managers, naming the rooms", () => {

@@ -28,7 +28,23 @@ export class RoomsSettingTab extends PluginSettingTab {
     containerEl.empty();
     const svc = this.plugin.service;
     const ws = this.plugin.settings.mesh.workspace;
+    // Whatever stopped the workspace, or sharing, from starting: shown until it starts.
+    const notSyncing = () => {
+      if (this.plugin.serviceError)
+        new Setting(containerEl)
+          .setName("Not syncing")
+          .setDesc(this.plugin.serviceError)
+          .addButton((button) =>
+            button.setButtonText("Try again").onClick(async () => {
+              button.setDisabled(true);
+              await this.plugin.restartService();
+              this.display();
+            })
+          );
+    };
     if (!ws) {
+      // Settings that can't be read may well name a workspace: nothing is offered that would be saved over them.
+      if (this.plugin.settingsUnreadable) return notSyncing();
       new Setting(containerEl)
         .setName("Workspace")
         .setDesc("This vault doesn't belong to a workspace yet.")
@@ -38,18 +54,7 @@ export class RoomsSettingTab extends PluginSettingTab {
     }
     const state = svc?.state;
     new Setting(containerEl).setName("Workspace").setDesc(state ? `${state.name} · you are ${state.users[ws.userId]?.name ?? "?"} on ${state.devices[ws.deviceId]?.name ?? "this computer"}` : "Not running.");
-    // Whatever stopped the workspace, or sharing, from starting: shown until it starts.
-    if (this.plugin.serviceError)
-      new Setting(containerEl)
-        .setName("Not syncing")
-        .setDesc(this.plugin.serviceError)
-        .addButton((button) =>
-          button.setButtonText("Try again").onClick(async () => {
-            button.setDisabled(true);
-            await this.plugin.restartService();
-            this.display();
-          })
-        );
+    notSyncing();
 
     if (svc && svc.isMember()) {
       new Setting(containerEl).setName("Your name").addText((text) => {
@@ -85,7 +90,7 @@ export class RoomsSettingTab extends PluginSettingTab {
             return;
           }
           this.plugin.settings.mountRoot = value;
-          await this.plugin.saveSettings();
+          await this.plugin.persist();
           this.plugin.retryUnplaced();
         });
       });
@@ -104,7 +109,7 @@ export class RoomsSettingTab extends PluginSettingTab {
           if (port === null || port === ws.port) return;
           ws.port = port;
           delete ws.boundPort;
-          await this.plugin.saveSettings();
+          await this.plugin.persist();
         });
         text.inputEl.addEventListener("change", () => {
           if (valid(text.getValue()) !== null) return;
@@ -121,7 +126,7 @@ export class RoomsSettingTab extends PluginSettingTab {
         // Saved as typed, addresses only; what isn't one is said once the field is left.
         text.setValue(ws.peers.join("\n")).onChange(async (value) => {
           ws.peers = lines(value).filter((line) => parseAddress(line) !== null);
-          await this.plugin.saveSettings();
+          await this.plugin.persist();
         });
         text.inputEl.addEventListener("change", () => {
           const wrong = lines(text.getValue()).filter((line) => parseAddress(line) === null);

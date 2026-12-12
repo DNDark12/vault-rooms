@@ -70,6 +70,8 @@ export default class VaultRoomsPlugin extends Plugin {
     await within(shared[STOPPING], 15_000);
     if (this.unloaded) return;
     await this.loadSettings();
+    // Turned off while reading them: nothing is registered, as it would never be unregistered.
+    if (this.unloaded) return;
     this.editors = new EditorBinding(
       (path) => this.bindTarget(path),
       (delayMs) => this.syncEditorsSoon(delayMs),
@@ -147,7 +149,7 @@ export default class VaultRoomsPlugin extends Plugin {
     const mesh: MeshSettings = { scope: isScope(raw.mesh?.scope) ? raw.mesh!.scope : randomScope(), workspace: raw.mesh?.workspace ?? null };
     this.settings = { mesh, mountRoot: typeof raw.mountRoot === "string" && raw.mountRoot ? raw.mountRoot : "Rooms" };
     // Written only when that changed them (the first start, say): not at every start of Obsidian.
-    if (JSON.stringify(this.settings) !== JSON.stringify(data)) await this.saveSettings();
+    if (JSON.stringify(this.settings) !== JSON.stringify(data)) await this.persist();
   }
 
   /** Save the settings again soon, and again less often until it works (never once unloaded, or while unreadable). */
@@ -163,7 +165,17 @@ export default class VaultRoomsPlugin extends Plugin {
 
   async saveSettings(): Promise<void> {
     if (this.settingsUnreadable) throw new Error(SETTINGS_UNREADABLE);
-    await this.saveData(this.settings);
+    // The file and text saveData writes, but saveData says nothing when the write fails (data.json held by another
+    // program a moment): written here, a failure reaches the caller.
+    await this.app.vault.adapter.write(normalizePath(`${this.manifest.dir}/data.json`), JSON.stringify(this.settings, null, 2));
+  }
+
+  /** Save the settings, and should that fail, again later until saved: for changes that stand meanwhile. */
+  persist(): Promise<void> {
+    return this.saveSettings().catch((error: Error) => {
+      console.debug(`Vault Rooms: settings: ${error.message}`);
+      this.saveSettingsLater();
+    });
   }
 
   /** data.json is there but couldn't be read (see loadSettings). */
@@ -238,6 +250,7 @@ export default class VaultRoomsPlugin extends Plugin {
     // Unloaded meanwhile: this instance doesn't go online (the next one opens the workspace instead).
     if (svc && this.unloaded) return svc.discard();
     this.service = svc;
+    this.closing = false;
     if (!svc) return this.changed();
     this.unsubscribers.push(
       svc.onChange(() => {
@@ -277,6 +290,7 @@ export default class VaultRoomsPlugin extends Plugin {
   }
 
   private async stopFolders(): Promise<void> {
+    this.closing = true;
     for (const unsubscribe of this.unsubscribers.splice(0)) unsubscribe();
     this.editors?.unbindAll();
     await Promise.all([...this.folders.values()].map((folder) => folder.stop()));
@@ -289,8 +303,12 @@ export default class VaultRoomsPlugin extends Plugin {
 
   async stopService(): Promise<void> {
     await this.stopFolders();
-    await this.service?.stop();
-    this.service = null;
+    try {
+      await this.service?.stop();
+    } finally {
+      // Stopped even when its last save failed: never kept as the running service.
+      this.service = null;
+    }
   }
 
   /**
@@ -542,7 +560,7 @@ export default class VaultRoomsPlugin extends Plugin {
     const existing = this.app.vault.getAbstractFileByPath(room.folder);
     if (this.folderProblem(room.folder, [roomId]) !== null || (existing && !(existing instanceof TFolder))) delete ws.rooms[roomId];
     else if (!existing) await this.app.vault.createFolder(room.folder).catch(() => {});
-    await this.saveSettings();
+    await this.persist();
     await this.onReplica(roomId, replica);
   }
 
@@ -566,13 +584,15 @@ export default class VaultRoomsPlugin extends Plugin {
       return await svc.createRoom(cleanName(name), members, roomId);
     } catch (error) {
       delete ws.rooms[roomId];
-      await this.saveSettings();
+      await this.persist();
       throw error;
     }
   }
 
   /** Rooms whose new folder is being made (see onReplica). */
   private placing = new Set<string>();
+  /** The room folders are stopping (see stopFolders): no folder is shown until the service starts again. */
+  private closing = false;
 
   private async onReplica(roomId: string, replica: RoomReplica | null): Promise<void> {
     const svc = this.service;
@@ -597,14 +617,15 @@ export default class VaultRoomsPlugin extends Plugin {
       // A deleted room never comes back: its folder is free to be shared again.
       if (svc.state.rooms[roomId]?.deleted && ws.rooms[roomId]) {
         delete ws.rooms[roomId];
-        await this.saveSettings().catch((error: Error) => console.debug(`Vault Rooms: settings: ${error.message}`));
+        await this.persist();
       }
       this.changed();
       return;
     }
     // The room's old folder, if it is still stopping, saves its state before the new one reads it.
     await this.stopping.get(roomId);
-    if (this.folders.has(roomId) || ws.rooms[roomId]?.hidden) return;
+    // Being placed by another call: that call shows it, once its place is saved.
+    if (this.folders.has(roomId) || this.placing.has(roomId) || ws.rooms[roomId]?.hidden) return;
     const assigned = !ws.rooms[roomId];
     if (assigned) {
       // Name the folder after the room, which needs the room key: wait for it rather than invent a name.
@@ -621,7 +642,8 @@ export default class VaultRoomsPlugin extends Plugin {
         return;
       }
       ws.rooms[roomId] = { folder: free };
-      // Its folder is made below: another call meanwhile mustn't take it for one that went (see folderGone).
+      // Another call meanwhile mustn't show it before its place is saved, nor take its folder (made below) for one that
+      // went (see folderGone).
       this.placing.add(roomId);
       try {
         await this.saveSettings();
@@ -647,13 +669,16 @@ export default class VaultRoomsPlugin extends Plugin {
       const spelled = assigned ? undefined : this.app.vault.getAllLoadedFiles().find((file) => file instanceof TFolder && pathKey(file.path) === pathKey(folderPath));
       if (spelled) {
         folderPath = ws.rooms[roomId]!.folder = spelled.path;
-        await this.saveSettings();
-      } else if (!assigned && !this.placing.has(roomId)) return this.folderGone(roomId);
+        await this.persist();
+      } else if (!assigned) return this.folderGone(roomId);
       else await this.app.vault.createFolder(folderPath).catch(() => {});
     }
     this.placing.delete(roomId);
-    // Shown meanwhile (by another call), or this replica was let go meanwhile.
-    if (this.folders.has(roomId) || svc.replica(roomId) !== replica) return;
+    // Shown meanwhile (by another call), or the folders are stopping (the service with them).
+    if (this.folders.has(roomId) || this.closing) return;
+    // This replica was let go of meanwhile: the room's new one, kept out while this call placed the room, is shown.
+    const current = svc.replica(roomId);
+    if (current !== replica) return current ? this.onReplica(roomId, current) : undefined;
     const presence = new RoomPresence({
       workspaceId: ws.id,
       roomId,
@@ -747,7 +772,7 @@ export default class VaultRoomsPlugin extends Plugin {
     if (!room || room.hidden) return;
     await this.unmount(roomId);
     room.hidden = true;
-    await this.saveSettings();
+    await this.persist();
     const name = this.service?.roomName(roomId) ?? room.folder;
     new Notice(`The folder of "${name}" is gone from this vault (deleted, or renamed outside Obsidian). The room stays shared with the others; it just isn't shown in this vault any more. You can show it again from the Vault Rooms panel.`, 12000);
     this.changed();
@@ -759,7 +784,7 @@ export default class VaultRoomsPlugin extends Plugin {
     if (!ws?.rooms[roomId] || this.service?.state.rooms[roomId]) return;
     await this.unmount(roomId);
     delete ws.rooms[roomId];
-    await this.saveSettings();
+    await this.persist();
     this.changed();
   }
 
@@ -825,7 +850,7 @@ export default class VaultRoomsPlugin extends Plugin {
       room.folder = newPath + room.folder.slice(oldPath.length);
     }
     // Held a moment by another program: the move still goes on (the settings here have it), saved again until saved.
-    await this.saveSettings().catch(() => this.saveSettingsLater());
+    await this.persist();
     for (const [roomId] of moved) {
       const replica = this.service?.replica(roomId);
       await this.unmount(roomId);

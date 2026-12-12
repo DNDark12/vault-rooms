@@ -339,7 +339,7 @@ export class MembersModal extends Modal {
             button.buttonEl.dataset.focusKey = `remove:${userId}`;
             button.buttonEl.setAttribute("aria-label", `Remove ${personLabel(state, userId)} from this room`);
             button.setButtonText("Remove").onClick(async () => {
-              if (await confirmAction(this.app, "Remove from room", `${personLabel(state, userId)} loses access to this room. A new room key is made, so they can't read anything added from now on (they keep what they already have).`, "Remove")) await this.run(() => svc.setMember(this.roomId, userId, null));
+              if (await confirmAction(this.app, "Remove from room", `${personLabel(state, userId)} loses access to this room. A new room key is made, so they can't read anything added from now on (they keep what they already have).`, "Remove")) await this.run(() => svc.setMember(this.roomId, userId, null), button);
             });
           });
       } else row.setDesc(ROLE_LABEL[role]);
@@ -365,7 +365,7 @@ export class MembersModal extends Modal {
             button.setButtonText("Add").onClick(async () => {
               const chosen = this.chosen!;
               const role = this.addRole;
-              if (await confirmAction(this.app, "Add to room", `${personLabel(state, chosen)} is added to this room (${ROLE_LABEL[role].toLowerCase()}), and gets everything already in it.`, "Add")) await this.run(() => svc.setMember(this.roomId, chosen, role));
+              if (await confirmAction(this.app, "Add to room", `${personLabel(state, chosen)} is added to this room (${ROLE_LABEL[role].toLowerCase()}), and gets everything already in it.`, "Add")) await this.run(() => svc.setMember(this.roomId, chosen, role), button);
             });
           });
       }
@@ -379,7 +379,7 @@ export class MembersModal extends Modal {
           button.buttonEl.dataset.focusKey = "rename";
           button.setButtonText("Rename").onClick(() => {
             const name = cleanName(this.nameDraft ?? room.name ?? "");
-            return name ? this.run(async () => { await svc.renameRoom(this.roomId, name); this.nameDraft = undefined; }) : undefined;
+            return name ? this.run(async () => { await svc.renameRoom(this.roomId, name); this.nameDraft = undefined; }, button) : undefined;
           });
         });
     }
@@ -391,7 +391,7 @@ export class MembersModal extends Modal {
       actions.addButton((button) => {
         button.buttonEl.dataset.focusKey = "leave";
         button.setButtonText("Leave this room").onClick(async () => {
-          if (await confirmAction(this.app, "Leave room", "You stop receiving this room. Its folder stays on this computer but no longer syncs.", "Leave")) await this.run(() => svc.leaveRoom(this.roomId));
+          if (await confirmAction(this.app, "Leave room", "You stop receiving this room. Its folder stays on this computer but no longer syncs.", "Leave")) await this.run(() => svc.leaveRoom(this.roomId), button);
         });
       });
     if (iManage || svc.isAdmin()) actions.addButton((button) => {
@@ -405,8 +405,9 @@ export class MembersModal extends Modal {
     }
   }
 
-  private async run(action: () => Promise<void>): Promise<void> {
-    await pendingAction(action);
+  /** With its button: clicked again while the change is being made, nothing more happens. */
+  private async run(action: () => Promise<void>, button?: Parameters<typeof pendingAction>[1]): Promise<void> {
+    await pendingAction(action, button);
     this.render();
   }
 }

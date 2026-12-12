@@ -106,6 +106,66 @@ describe("a room's folder on this computer", () => {
     cleanup(plugin);
   });
 
+  it("starts syncing a room shared with you only once its place is saved, also when it is looked at twice meanwhile", async () => {
+    const { plugin, replica } = setup("unused", []);
+    delete plugin.settings.mesh.workspace.rooms.r1;
+    const order: string[] = [];
+    vi.mocked(RoomFolder.prototype.start).mockImplementation(async () => void order.push("started"));
+    let busy = true;
+    plugin.saveSettings = () => new Promise<void>((resolve, reject) => setTimeout(() => (order.push(busy ? "not saved" : "saved"), busy ? reject(new Error("EBUSY: data.json in use")) : resolve()), 10));
+    await Promise.all([plugin.onReplica("r1", replica), plugin.onReplica("r1", replica)]);
+    // Shown in a folder its settings don't name, its files wouldn't be shared from there.
+    expect(order).toEqual(["not saved"]);
+    expect(plugin.folders.has("r1")).toBe(false);
+    expect(plugin.pendingMounts.has("r1")).toBe(true);
+    busy = false;
+    plugin.retryPendingMounts();
+    plugin.retryPendingMounts();
+    await vi.waitFor(() => expect(plugin.folders.has("r1")).toBe(true));
+    expect(order).toEqual(["not saved", "saved", "started"]);
+    cleanup(plugin);
+  });
+
+  it("shows a room with its new replica when the one it was being placed for was let go of meanwhile", async () => {
+    const { plugin, replica } = setup("unused", []);
+    delete plugin.settings.mesh.workspace.rooms.r1;
+    let current: object = replica;
+    plugin.service.replica = () => current;
+    plugin.saveSettings = () => new Promise((resolve) => setTimeout(resolve, 10));
+    const placing = plugin.onReplica("r1", replica);
+    current = {};
+    await plugin.onReplica("r1", current);
+    await placing;
+    expect(plugin.folders.get("r1")?.o.replica).toBe(current);
+    cleanup(plugin);
+  });
+
+  it("shows no room whose folder was being made as the folders stopped", async () => {
+    const { plugin, replica } = setup("unused", []);
+    delete plugin.settings.mesh.workspace.rooms.r1;
+    plugin.editors.unbindAll = () => {};
+    let saved: (() => void) | undefined;
+    plugin.saveSettings = () => new Promise<void>((resolve) => (saved = resolve));
+    const placing = plugin.onReplica("r1", replica);
+    await vi.waitFor(() => expect(saved).toBeDefined());
+    await plugin.stopFolders();
+    saved!();
+    await placing;
+    // Nothing would ever stop it, or save what it knows.
+    expect(plugin.folders.has("r1")).toBe(false);
+    expect(plugin.presences.has("r1")).toBe(false);
+  });
+
+  it("lets go of a service whose stop failed, so that Try again starts a new one", async () => {
+    const { plugin } = setup("Team", ["Team"]);
+    plugin.editors.unbindAll = () => {};
+    plugin.service.stop = async () => {
+      throw new Error("EPERM: rename chain.json");
+    };
+    await expect(plugin.stopService()).rejects.toThrow("EPERM");
+    expect(plugin.service).toBeNull();
+  });
+
   it("follows a folder renamed only by case outside Obsidian", async () => {
     const { plugin, replica, created, room } = setup("Team", ["team"]);
     await plugin.onReplica("r1", replica);
@@ -252,17 +312,16 @@ describe("whether another plugin may change a file", () => {
 
 describe("the plugin's settings", () => {
   it("are never saved over when data.json is there but can't be read, and nothing starts", async () => {
-    const app: any = { vault: { adapter: { exists: async () => true } } };
+    const app: any = { vault: { adapter: { exists: async () => true, write: vi.fn() } } };
     const plugin: any = new VaultRoomsPlugin(app, { dir: ".obsidian/plugins/vault-rooms" } as any);
     plugin.loadData = async () => null;
-    plugin.saveData = vi.fn();
     await plugin.loadSettings();
     expect(plugin.settingsUnreadable).toBe(true);
     await expect(plugin.saveSettings()).rejects.toThrow("can't be read");
     await expect(plugin.leaveWorkspace()).rejects.toThrow("can't be read");
     await expect(plugin.createWorkspace({ workspaceName: "Team", userName: "Ana", deviceName: "PC" })).rejects.toThrow("can't be read");
     await expect(plugin.joinWorkspace({ link: "x", userName: "Ana", deviceName: "PC" })).rejects.toThrow("can't be read");
-    expect(plugin.saveData).not.toHaveBeenCalled();
+    expect(app.vault.adapter.write).not.toHaveBeenCalled();
     // Readable again (the other program let go): read as usual on the next try.
     plugin.loadData = async () => ({ mountRoot: "Shared", mesh: { scope: "testscope0000000", workspace: null } });
     await plugin.loadSettings();
@@ -270,23 +329,57 @@ describe("the plugin's settings", () => {
     expect(plugin.settings.mountRoot).toBe("Shared");
   });
 
+  it("say so when data.json can't be written, which saveData doesn't, and are written again later where the change stands", async () => {
+    const timers: Array<() => void> = [];
+    vi.stubGlobal("window", { setTimeout: (run: () => void) => (timers.push(run), 0) });
+    let busy = true;
+    const written: string[] = [];
+    const write = vi.fn(async (_path: string, text: string) => {
+      if (busy) throw new Error("EBUSY: data.json in use");
+      written.push(text);
+    });
+    const app: any = { vault: { adapter: { exists: async () => false, write } } };
+    const plugin: any = new VaultRoomsPlugin(app, { dir: ".obsidian/plugins/vault-rooms" } as any);
+    plugin.loadData = async () => null;
+    // The first start's save fails: the plugin loads all the same, and saves again later.
+    await plugin.loadSettings();
+    await expect(plugin.saveSettings()).rejects.toThrow("EBUSY");
+    expect(timers).toHaveLength(1);
+    busy = false;
+    timers.shift()!();
+    await vi.waitFor(() => expect(written).toHaveLength(1));
+    expect(JSON.parse(written[0]!)).toEqual(plugin.settings);
+  });
+
+  it("registers nothing when the plugin is turned off while it reads them", async () => {
+    vi.stubGlobal("window", globalThis);
+    const plugin: any = new VaultRoomsPlugin({} as any, { dir: ".obsidian/plugins/vault-rooms" } as any);
+    plugin.loadSettings = async () => {
+      plugin.unloaded = true;
+    };
+    plugin.registerEditorExtension = vi.fn();
+    plugin.registerView = vi.fn();
+    await plugin.onload();
+    expect(plugin.registerEditorExtension).not.toHaveBeenCalled();
+    expect(plugin.registerView).not.toHaveBeenCalled();
+  });
+
   it("aren't written again at start when nothing in them changed", async () => {
-    const app: any = { vault: { adapter: { exists: async () => true } } };
+    const app: any = { vault: { adapter: { exists: async () => true, write: vi.fn() } } };
     const plugin: any = new VaultRoomsPlugin(app, { dir: ".obsidian/plugins/vault-rooms" } as any);
     plugin.loadData = async () => ({ mesh: { scope: "testscope0000000", workspace: null }, mountRoot: "Shared" });
-    plugin.saveData = vi.fn();
     await plugin.loadSettings();
     expect(plugin.settings.mountRoot).toBe("Shared");
-    expect(plugin.saveData).not.toHaveBeenCalled();
+    expect(app.vault.adapter.write).not.toHaveBeenCalled();
   });
 
   it("start fresh when there is no data.json yet", async () => {
-    const app: any = { vault: { adapter: { exists: async () => false } } };
+    const app: any = { vault: { adapter: { exists: async () => false, write: vi.fn() } } };
     const plugin: any = new VaultRoomsPlugin(app, { dir: ".obsidian/plugins/vault-rooms" } as any);
     plugin.loadData = async () => null;
-    plugin.saveData = vi.fn();
     await plugin.loadSettings();
     expect(plugin.settingsUnreadable).toBe(false);
-    expect(plugin.saveData).toHaveBeenCalled();
+    // What saveData would write, where it would write it.
+    expect(app.vault.adapter.write).toHaveBeenCalledWith(".obsidian/plugins/vault-rooms/data.json", JSON.stringify(plugin.settings, null, 2));
   });
 });
