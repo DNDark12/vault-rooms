@@ -263,11 +263,9 @@ export class RoomReplica {
       const { snapshots, updates } = store.envelopesOf(this.roomId, docId);
       for (const env of [...updates, ...snapshots]) {
         if (env.author !== this.node.deviceId || env.n !== n) continue;
-        try {
-          this.queueUnsent(docId, openEnvelope(env, key));
-        } catch {
-          // not ours to rescue
-        }
+        // One that doesn't open isn't ours to rescue.
+        const bytes = this.tryOpen(env, key);
+        if (bytes) this.queueUnsent(docId, bytes);
       }
     }
     for (const meta of store.blobsOf(this.roomId)) if (meta.author === this.node.deviceId && meta.n === n) void this.rescueBlob(meta, key);
@@ -275,12 +273,9 @@ export class RoomReplica {
 
   private async rescueBlob(meta: BlobMeta, key: Uint8Array): Promise<void> {
     const env = await this.node.store.loadBlob(this.roomId, meta.author, meta.id).catch(() => null);
-    if (!env || this.destroyed) return;
-    try {
-      this.blobRescues.push({ oldId: meta.id, bytes: openEnvelope(env, key) });
-    } catch {
-      return;
-    }
+    const bytes = env && !this.destroyed ? this.tryOpen(env, key) : null;
+    if (!bytes) return;
+    this.blobRescues.push({ oldId: meta.id, bytes });
     this.flushBlobRescues();
   }
 
@@ -728,6 +723,16 @@ export class RoomReplica {
     }
   }
 
+  /** What an envelope holds, opened with `key` (by default the one held for its number): undefined without one, null if it doesn't open. */
+  private tryOpen(env: StoredEnvelope, key = this.keys.get(env.n)): Uint8Array | null | undefined {
+    if (!key) return undefined;
+    try {
+      return openEnvelope(env, key);
+    } catch {
+      return null;
+    }
+  }
+
   private queueUnsent(docId: DocId, update: Uint8Array): void {
     this.unsent.set(docId, [...(this.unsent.get(docId) ?? []), update]);
   }
@@ -782,15 +787,9 @@ export class RoomReplica {
   /** The updates held for a note, decrypted (those that can be). */
   private *heldUpdates(docId: DocId): Generator<[UpdateEnvelope, Uint8Array]> {
     for (const env of this.node.store.envelopesOf(this.roomId, docId).updates) {
-      const key = this.keys.get(env.n);
-      if (!key) continue;
-      let bytes: Uint8Array;
-      try {
-        bytes = openEnvelope(env, key);
-      } catch {
-        continue; // can't be read: nothing to check
-      }
-      yield [env, bytes];
+      // One that can't be read has nothing to check.
+      const bytes = this.tryOpen(env);
+      if (bytes) yield [env, bytes];
     }
   }
 
@@ -918,16 +917,7 @@ export class RoomReplica {
     // null, the key held for it can't open it.
     const opened = new Map<StoredEnvelope, Uint8Array | null | undefined>();
     const open = (env: StoredEnvelope): Uint8Array | null | undefined => {
-      if (!opened.has(env)) {
-        const key = this.keys.get(env.n);
-        let bytes: Uint8Array | null | undefined;
-        try {
-          bytes = key && openEnvelope(env, key);
-        } catch {
-          bytes = null;
-        }
-        opened.set(env, bytes);
-      }
+      if (!opened.has(env)) opened.set(env, this.tryOpen(env));
       return opened.get(env);
     };
     for (const snapshot of ordered) {
