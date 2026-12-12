@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as secure from "@vault-rooms/secure";
 import { createJoinRecord, keyCommitment, newRoomKey, nextVersion, parseInviteLink, type WorkspaceState } from "@vault-rooms/secure";
@@ -300,6 +300,38 @@ describe("mesh service", () => {
     await ana.deleteRoom(roomId);
     await until(() => ben.state.rooms[roomId]?.deleted === true);
     expect(ana.membershipEndedBy(roomId)).toBeUndefined();
+  });
+
+  it("takes out someone who joined a moment ago, and makes a change asked for twice at once (two clicks) once: one new room key, no new version for the same name", async () => {
+    const ana = await started(await MeshService.create(deps("Twice"), { workspaceName: "Team", userName: "Ana", deviceName: "Ana PC" }));
+    const roomId = await ana.createRoom("Plans");
+    const link = (await ana.createInvite({ [roomId]: "write" })).replace(/p=[^&]*/, `p=127.0.0.1%3A${ana.listeningPort}`);
+    const ben = await started(await MeshService.join(deps("TwiceBen"), { link, userName: "Ben", deviceName: "Ben PC" }));
+    await until(() => ana.state.rooms[roomId]!.members[ben.me.userId] === "write");
+    // Just joined, not recorded yet: taken out all the same, with one new key.
+    await Promise.all([ana.setMember(roomId, ben.me.userId, null), ana.setMember(roomId, ben.me.userId, null)]);
+    expect(ana.state.rooms[roomId]!.epochs).toHaveLength(2);
+    expect(ana.state.rooms[roomId]!.members[ben.me.userId]).toBeUndefined();
+    const versions = ana.node.chain.all().length;
+    await ana.renameRoom(roomId, "Plans");
+    expect(ana.node.chain.all()).toHaveLength(versions);
+    // A link for another computer of one's own names its user, in the link and in the record.
+    const own = parseInviteLink(await ana.createDeviceInvite());
+    expect(own.forUser).toBe(ana.me.userId);
+    expect(ana.state.invites[own.inviteId]!.forUser).toBe(ana.me.userId);
+  });
+
+  it("makes its last saves as it stops without waiting for a connection still being let in", async () => {
+    const ana = await started(await MeshService.create(deps("Quick"), { workspaceName: "Team", userName: "Ana", deviceName: "Ana PC" }));
+    services.splice(services.indexOf(ana), 1);
+    // Connected, but no secure handshake yet: the server waits for it until its deadline, seconds away.
+    const socket = connect(ana.listeningPort!, "127.0.0.1");
+    await once(socket, "connect");
+    const saved = vi.spyOn((ana as unknown as { disk: { saveChain(): Promise<void> } }).disk, "saveChain");
+    const stopping = ana.stop();
+    await vi.waitFor(() => expect(saved).toHaveBeenCalled(), { timeout: 1_000 });
+    socket.destroy();
+    await stopping;
   });
 
   it("stores a new room key before the others can hear of it, so Obsidian stopping right then doesn't lose it", async () => {

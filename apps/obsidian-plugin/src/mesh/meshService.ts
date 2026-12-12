@@ -441,17 +441,14 @@ export class MeshService {
     for (const timer of this.timers) clearInterval(timer as ReturnType<typeof setInterval>);
     if (this.compareTimer) clearTimeout(this.compareTimer);
     if (this.automateTimer) clearTimeout(this.automateTimer);
+    for (const timer of this.saveTimers.values()) clearTimeout(timer);
+    this.saveTimers.clear();
   }
 
   async stop(): Promise<void> {
     this.halt();
-    this.discovery?.stop();
-    this.manager?.stop();
-    await this.server?.close();
-    for (const [key, timer] of this.saveTimers) {
-      clearTimeout(timer);
-      this.saveTimers.delete(key);
-    }
+    // Closing waits for connections still being let in (until their deadline, seconds): the last saves don't.
+    const closed = this.abandonStart();
     let failed: unknown = null;
     for (const step of [() => this.disk.saveChain(this.node.chain.all()), () => this.disk.saveJoins(this.node.joinEntries()), () => this.saveWraps(), () => this.disk.flush()]) {
       try {
@@ -460,6 +457,7 @@ export class MeshService {
         failed ??= error;
       }
     }
+    await closed;
     for (const replica of this.replicas.values()) replica.destroy();
     this.replicas.clear();
     if (failed !== null) {
@@ -635,8 +633,6 @@ export class MeshService {
   /** Let go of a service that was opened but never started: nothing is written (another instance may be using its files). */
   discard(): void {
     this.halt();
-    for (const timer of this.saveTimers.values()) clearTimeout(timer);
-    this.saveTimers.clear();
     this.disk.discard();
     for (const replica of this.replicas.values()) replica.destroy();
     this.replicas.clear();
@@ -826,6 +822,8 @@ export class MeshService {
   /** Add, change or (with null) remove a member. Removing someone also starts a new room key, in the same change. */
   async setMember(roomId: string, userId: string, role: Role | null): Promise<void> {
     if (!this.node.chain.state.rooms[roomId]) throw new MeshServiceError("No such room.");
+    // Someone who joined a moment ago, not recorded yet: recorded first, or their join would keep them in the room.
+    await this.recordFirst((join) => join.body.user.id === userId);
     const key = role ? null : newRoomKey();
     await this.commit(
       (state) => {
@@ -834,6 +832,8 @@ export class MeshService {
           next.members[userId] = role;
           return;
         }
+        // Out already (removed twice, from two clicks): no change, and no new key.
+        if (!(userId in next.members)) return;
         delete next.members[userId];
         const n = next.epochs.length + 1;
         next.epochs.push({ n, commit: keyCommitment(this.settings.id, roomId, n, key!) });
@@ -858,6 +858,8 @@ export class MeshService {
   }
 
   async renameRoom(roomId: string, name: string): Promise<void> {
+    // Sealed anew, the same name would still make a new version of the record for every computer to take in.
+    if (this.roomName(roomId) === name) return;
     const epoch = this.replicas.get(roomId)?.sealEpoch();
     if (!epoch) throw new MeshServiceError("This device doesn't have the room's newest key yet.");
     await this.commit((state) => {
@@ -866,22 +868,18 @@ export class MeshService {
     });
   }
 
-  /** An invite link for a new person, granting `rooms` (rooms this user manages). */
-  async createInvite(rooms: Record<string, Role>, days = 3): Promise<string> {
-    const invite = newInvite({ user: this.settings.userId, device: this.settings.deviceId }, rooms, this.recordTime() + days * 86_400_000);
+  /** An invite link for a new person, granting `rooms` (rooms this user manages); with `forUser`, for that user's next computer. */
+  async createInvite(rooms: Record<string, Role>, days = 3, forUser?: string): Promise<string> {
+    const invite = newInvite({ user: this.settings.userId, device: this.settings.deviceId }, rooms, this.recordTime() + days * 86_400_000, forUser);
     await this.commit((state) => {
       state.invites[invite.inviteId] = invite.record;
     });
-    return formatInviteLink({ workspaceId: this.settings.id, inviteId: invite.inviteId, secret: invite.secret, peers: this.addresses() });
+    return formatInviteLink({ workspaceId: this.settings.id, inviteId: invite.inviteId, secret: invite.secret, peers: this.addresses(), forUser });
   }
 
   /** An invite link for another computer of your own. */
-  async createDeviceInvite(days = 1): Promise<string> {
-    const invite = newInvite({ user: this.settings.userId, device: this.settings.deviceId }, {}, this.recordTime() + days * 86_400_000, this.settings.userId);
-    await this.commit((state) => {
-      state.invites[invite.inviteId] = invite.record;
-    });
-    return formatInviteLink({ workspaceId: this.settings.id, inviteId: invite.inviteId, secret: invite.secret, peers: this.addresses(), forUser: this.settings.userId });
+  createDeviceInvite(days = 1): Promise<string> {
+    return this.createInvite({}, days, this.settings.userId);
   }
 
   async withdrawInvite(inviteId: string): Promise<void> {
