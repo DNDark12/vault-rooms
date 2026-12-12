@@ -1029,9 +1029,12 @@ describe("mesh", () => {
       net.pump();
       expect(texts(c, roomId, key)).toEqual([]);
       expect(a.isUnpersisted(env as StoredEnvelope)).toBe(true);
+      expect(a.hasUnpersisted(`${roomId}/${INDEX_DOC}/`)).toBe(true);
+      expect(a.hasUnpersisted(`${roomId}/${randomId("f")}/`)).toBe(false);
       await vi.advanceTimersByTimeAsync(5_000);
       net.pump();
       expect(texts(c, roomId, key)).toEqual(["kept back"]);
+      expect(a.hasUnpersisted(`${roomId}/${INDEX_DOC}/`)).toBe(false);
     } finally {
       vi.useRealTimers();
     }

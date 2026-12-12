@@ -128,6 +128,14 @@ export function versionBatches(versions: SignedVersion[], maxBytes: number): Sig
   return out;
 }
 
+/** Add `by` to a count, dropped at zero: the count after. */
+function tally(counts: Map<string, number>, key: string, by: number): number {
+  const n = (counts.get(key) ?? 0) + by;
+  if (n > 0) counts.set(key, n);
+  else counts.delete(key);
+  return n;
+}
+
 function errorText(error: unknown): string {
   return error instanceof SecureError ? `${error.code}:${error.message}` : `error:${String(error)}`;
 }
@@ -180,6 +188,8 @@ export class MeshNode {
   private effectiveCache: { state: WorkspaceState; applied: JoinRecord[] } | null = null;
   /** Envelopes made here that aren't safely stored yet: they don't leave this device until they are. */
   private unpersisted = new Set<string>();
+  /** How many of them each document has (`room/doc/`, see envelopeKey): a room folder's pass asks for every file. */
+  private unpersistedDocs = new Map<string, number>();
   /** Envelopes received that aren't safely stored yet, counted by document (`room/doc/`, see envelopeKey). */
   private unstoredReceived = new Map<string, number>();
   /** Attempts to store them that are under way. */
@@ -552,21 +562,20 @@ export class MeshNode {
     const key = envelopeKey(env);
     const doc = `${env.room}/${env.k === "b" ? "b" : env.doc}/`;
     if (mine) this.unpersisted.add(key);
-    else this.unstoredReceived.set(doc, (this.unstoredReceived.get(doc) ?? 0) + 1);
+    tally(mine ? this.unpersistedDocs : this.unstoredReceived, doc, 1);
     const attempt = (retryIn: number): void => {
       // Once stopped, nothing more is written: storage may be gone (left), or in use by the next session.
       if (this.stopped) return;
       const done = this.persist!(env).then(
         () => {
           if (!mine) {
-            const left = this.unstoredReceived.get(doc)! - 1;
-            if (left > 0) return void this.unstoredReceived.set(doc, left);
-            this.unstoredReceived.delete(doc);
+            if (tally(this.unstoredReceived, doc, -1) > 0) return;
             // All that came for the document is stored now: the owner may count on it (see RoomFolder).
             if (!this.stopped) this.events.stored?.(env);
             return;
           }
           this.unpersisted.delete(key);
+          tally(this.unpersistedDocs, doc, -1);
           if (this.stopped) return;
           this.push(env, undefined);
           this.events.stored?.(env);
@@ -603,11 +612,9 @@ export class MeshNode {
     return this.unpersisted.size > 0 && this.unpersisted.has(typeof env === "string" ? env : envelopeKey(env));
   }
 
-  /** Whether an envelope made here whose key starts with `prefix` (see envelopeKey) is still waiting to be stored. */
-  hasUnpersisted(prefix: string): boolean {
-    if (this.unpersisted.size === 0) return false;
-    for (const key of this.unpersisted) if (key.startsWith(prefix)) return true;
-    return false;
+  /** Whether an envelope made here for a document (`room/doc/`, see envelopeKey) is still waiting to be stored. */
+  hasUnpersisted(doc: string): boolean {
+    return this.unpersistedDocs.has(doc);
   }
 
   /** Whether an envelope received for a document (`room/doc/`, see envelopeKey) is still waiting to be stored. */
