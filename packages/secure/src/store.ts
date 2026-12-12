@@ -1,6 +1,5 @@
-import { b64u, utf8 } from "./bytes.js";
-import { canonicalJson, freezeDeep, keepEncoding } from "./canonical.js";
-import { hashTagged } from "./crypto.js";
+import { freezeDeep, keepEncoding } from "./canonical.js";
+import { hashOf } from "./crypto.js";
 import { blobKeyOf, envelopeKey, type BlobEnvelope, type DocId, type SnapshotEnvelope, type StoredEnvelope, type UpdateEnvelope } from "./envelope.js";
 
 /** For each author device, the highest clock up to which every update of a document is held (or was folded into a snapshot here). */
@@ -536,11 +535,11 @@ export class EnvelopeStore {
   fingerprint(room: string, doc: DocId): string {
     const entry = this.docsByRoom.get(room)?.get(doc);
     if (!entry) return "";
-    entry.fingerprint ??= b64u(hashTagged("doc-fingerprint", utf8(canonicalJson({
+    entry.fingerprint ??= hashOf("doc-fingerprint", {
       // Signatures too: two different envelopes under one key (an author equivocating) never look alike.
       updates: [...entry.updates].map(([author, byClock]): [string, unknown] => [author, [...byClock].sort(([a], [b]) => a - b).map(([clock, env]) => [clock, env.sig])]).sort(byFirst),
       snapshots: [...entry.snapshots].map(([key, env]): [string, string] => [key, env.sig]).sort(byFirst)
-    })))).slice(0, 22);
+    }).slice(0, 22);
     return entry.fingerprint;
   }
 
@@ -593,6 +592,6 @@ export class EnvelopeStore {
       }
       return entry.digestPart;
     });
-    return b64u(hashTagged("room-digest", utf8(canonicalJson({ docs: parts, blobs: this.blobKeys(room) }))));
+    return hashOf("room-digest", { docs: parts, blobs: this.blobKeys(room) });
   }
 }

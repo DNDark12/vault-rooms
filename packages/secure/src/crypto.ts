@@ -13,6 +13,7 @@ import {
   type KeyObject
 } from "node:crypto";
 import { b64u, concatBytes, fromB64u, u32, utf8 } from "./bytes.js";
+import { canonicalJson } from "./canonical.js";
 import { fail } from "./errors.js";
 
 /** Raw 32-byte keys, base64url. `secretKey` is the private seed; it belongs in Obsidian's secret storage only. */
@@ -71,6 +72,11 @@ function rawPublic(privateKey: KeyObject): string {
 
 export function randomBytes(length: number): Uint8Array {
   return new Uint8Array(nodeRandomBytes(length));
+}
+
+/** A value's tagged hash (see hashTagged) over its canonical JSON, in base64url. */
+export function hashOf(purpose: string, value: unknown): string {
+  return b64u(hashTagged(purpose, utf8(canonicalJson(value))));
 }
 
 /** SHA-256 over a purpose tag and length-prefixed parts, so different inputs can never collide by concatenation. */

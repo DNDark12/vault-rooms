@@ -1,7 +1,5 @@
-import { b64u, utf8 } from "./bytes.js";
-import { canonicalJson } from "./canonical.js";
 import { MAX_FORK_DEPTH, WorkspaceChain, type OfferResult } from "./chain.js";
-import { hashTagged } from "./crypto.js";
+import { hashOf } from "./crypto.js";
 import { envelopeKey, isBlobKey, isDocId, parseEnvelope, verifyEnvelope, type Envelope, type PresenceEnvelope, type StoredEnvelope } from "./envelope.js";
 import { fail, SecureError } from "./errors.js";
 import { MAX_FRAME, PROVEN_MAX_FRAME } from "./frames.js";
@@ -94,10 +92,6 @@ const MESSAGE_KEYS = ["t", "ws", "head", "recent", "versions", "end", "hash", "j
 const MAX_BRANCH_BYTES = 256 << 20;
 /** Devices a push may name as having it already (see MeshNode.push): more than a workspace holds. */
 const MAX_TOLD = 2000;
-
-function hashOf(purpose: string, value: unknown): string {
-  return b64u(hashTagged(purpose, utf8(canonicalJson(value))));
-}
 
 /** `items` in runs of at most `maxItems`, and of at most `maxBytes` by `size` (an item larger on its own goes alone). */
 function batches<T>(items: readonly T[], maxItems: number, maxBytes = Infinity, size: (item: T) => number = () => 0): T[][] {

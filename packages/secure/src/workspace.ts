@@ -1,6 +1,6 @@
-import { b64u, utf8 } from "./bytes.js";
+import { utf8 } from "./bytes.js";
 import { canonicalJson } from "./canonical.js";
-import { hashTagged, isSmallOrderSigningKey, isWeakAgreementKey, sign, verify, type KeyPair } from "./crypto.js";
+import { hashOf, isSmallOrderSigningKey, isWeakAgreementKey, sign, verify, type KeyPair } from "./crypto.js";
 import { fail } from "./errors.js";
 import { deviceIdFor, randomId } from "./ids.js";
 import { JOIN_EXPIRY_SLACK_MS, parseJoinRecord, verifyJoinProof, type JoinRecord } from "./invite.js";
@@ -134,7 +134,7 @@ export const LIMITS = {
 export const MAX_CLOCK_SKEW_MS = 10 * 60_000;
 
 export function versionHash(version: SignedVersion): string {
-  return b64u(hashTagged("workspace-version-hash", utf8(canonicalJson(version))));
+  return hashOf("workspace-version-hash", version);
 }
 
 export function signVersion(body: WorkspaceBody, deviceKey: KeyPair): SignedVersion {

@@ -1,6 +1,6 @@
 import { b64u, fromB64u, utf8 } from "./bytes.js";
 import { canonicalJson } from "./canonical.js";
-import { hashTagged, hkdf, randomBytes, sign, signingKeyPairFromSeed, verify, type KeyPair } from "./crypto.js";
+import { hashOf, hkdf, randomBytes, sign, signingKeyPairFromSeed, verify, type KeyPair } from "./crypto.js";
 import { fail } from "./errors.js";
 import { deviceIdFor, isHash, isId, randomId } from "./ids.js";
 import * as v from "./validate.js";
@@ -148,7 +148,7 @@ export function parseJoinRecord(value: unknown): JoinRecord {
 }
 
 export function joinHash(join: JoinRecord): string {
-  return b64u(hashTagged("join-hash", utf8(canonicalJson(join))));
+  return hashOf("join-hash", join);
 }
 
 /** Slack for joins that happened just before expiry but reached this peer a little later. */
