@@ -2534,6 +2534,29 @@ describe("room folder", () => {
     expect(cy).toContain("D\nE\n");
   });
 
+  it("tries a file it couldn't read again on the retries' schedule, not with every change that comes in", async () => {
+    const { s, a, c } = await pair({ "Team/Plan.md": "x\n", "Team/Locked.md": "y\n" });
+    let reads = 0;
+    const read = c.vault.readText.bind(c.vault);
+    c.vault.readText = (path: string) => (path.endsWith("Locked.md") && reads++, read(path));
+    c.vault.failReads = (path) => path.endsWith("Locked.md");
+    await c.vault.writeText("Team/Locked.md", "y2\n");
+    await s.settle();
+    expect(reads).toBe(1);
+    for (let i = 1; i <= 5; i++) {
+      await a.vault.writeText("Team/Plan.md", `x${i}\n`);
+      await s.settle();
+    }
+    expect(text(c.vault, "Team/Plan.md")).toBe("x5\n");
+    expect(reads).toBe(1);
+    // Let go of: taken in by the next retry.
+    c.vault.failReads = undefined;
+    await vi.waitFor(async () => {
+      await s.settle();
+      expect(text(a.vault, "Team/Locked.md")).toBe("y2\n");
+    }, { timeout: 5_000, interval: 200 });
+  });
+
   it("writes an edit that reached it before the record backing the edit's key, once that key comes", async () => {
     const { s, a, c, link } = await pair({ "Team/Plan.md": "Start\n" });
     const [id] = [...a.replica.files().keys()];

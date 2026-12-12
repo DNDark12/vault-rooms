@@ -1286,6 +1286,12 @@ export class RoomFolder {
     // Clash copies first: a note waiting for its copy is written once it is kept (and what gave way is gone).
     let done = await this.keepClashCopies();
     for (const path of [...this.retryWrites]) {
+      // One that failed (held by another program, say) is tried again on the retries' schedule, not with every pass:
+      // passes follow every change that comes in. Its own next save is taken in at once all the same.
+      if (!retrying && !everything && this.failing.has(path.slice(this.prefix.length))) {
+        done = false;
+        continue;
+      }
       this.retryWrites.delete(path);
       if (!(await this.safely(path.slice(this.prefix.length), () => this.localWrite(path)))) this.retryWrites.add(path);
       // Failed, or put back to wait (see localWrite): not done, so the retries keep backing off.
