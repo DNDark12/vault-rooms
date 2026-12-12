@@ -686,6 +686,9 @@ export class RoomFolder {
         throw error;
       }
       for (const [id, known] of Object.entries(saved?.known ?? {})) this.setKnown(id, known);
+      // As stored: not written again until something changes (several MB for a large room, at every start).
+      this.stateChanged = false;
+      this.changedIds.clear();
       this.stateGen = typeof saved?.gen === "number" ? saved.gen : 0;
       // Copies kept on this computer only: where they still are (in any case), else known by their content later.
       const found: string[] = [];
@@ -707,8 +710,12 @@ export class RoomFolder {
           this.setLocalOnly(here, entry.hash, entry.size, entry.mtime);
           found.push(here);
         }
-        // Missing: known by its content for a while (renamed while Obsidian was closed), not for good.
-        else if (entry.hash && entry.size && Date.now() - (entry.missing ?? Date.now()) < LOCAL_ONLY_MISSING_MS) this.localOnlyMissing.set(entry.hash, { ...entry, missing: entry.missing ?? Date.now() });
+        // Missing: known by its content for a while (renamed while Obsidian was closed), not for good. Since when is
+        // stored, so that a while doesn't start again at every start.
+        else if (entry.hash && entry.size && Date.now() - (entry.missing ?? Date.now()) < LOCAL_ONLY_MISSING_MS) {
+          this.localOnlyMissing.set(entry.hash, { ...entry, missing: entry.missing ?? Date.now() });
+          if (entry.missing === undefined) this.stateChanged = true;
+        }
       }
       // Edited while Obsidian was closed: known by what they hold now, should they be renamed later.
       for (const here of found) {

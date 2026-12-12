@@ -2534,6 +2534,18 @@ describe("room folder", () => {
     expect(cy).toContain("D\nE\n");
   });
 
+  it("doesn't write what it last synced again at start when nothing changed", async () => {
+    const { s, c } = await pair({ "Team/Plan.md": "x\n", "Team/Other.md": "y\n" });
+    await c.folder.stop();
+    const stored = c.saved.state;
+    const again = s.make(s.cy, "Team", c.vault, c);
+    again.replica.refreshKeys();
+    await again.folder.start();
+    await s.settle();
+    await again.folder.stop();
+    expect(again.saved.state).toBe(stored);
+  });
+
   it("tries a file it couldn't read again on the retries' schedule, not with every change that comes in", async () => {
     const { s, a, c } = await pair({ "Team/Plan.md": "x\n", "Team/Locked.md": "y\n" });
     let reads = 0;
@@ -5852,6 +5864,21 @@ describe("room folder, round 55", () => {
     await s.settle();
     expect(a.vault.text("Team/Rules.md")).toBe("be nice, always\n");
   }, 40_000);
+
+  it("stores since when a copy kept here only is missing, so that the while it is known by its content doesn't start again", async () => {
+    const { s, r } = await reader();
+    await r.vault.writeText("Team/Mine.md", "PRIVATE\n");
+    await s.settle();
+    await r.folder.stop();
+    r.vault.files.delete("Team/Mine.md");
+    const again = s.make(s.rae, "Team", r.vault, r);
+    again.replica.refreshKeys();
+    await again.folder.start();
+    await s.settle();
+    await again.folder.stop();
+    const listed = (again.saved.state as { localOnly?: Array<{ path: string; missing?: number }> }).localOnly ?? [];
+    expect(listed.find((entry) => entry.path === "Mine.md")?.missing).toBeGreaterThan(0);
+  });
 
   it("shares a note given the name of a copy kept here only that went missing while Obsidian was closed", async () => {
     const { s, a, r, promote } = await reader();
