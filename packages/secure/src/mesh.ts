@@ -563,7 +563,13 @@ export class MeshNode {
     if (result === "conflict") this.events.rejected?.("equivocation", env.author);
     if (result === "quota") this.events.rejected?.(`quota:${env.room}`, env.author);
     if (result !== "added") return false;
-    this.events.envelope?.(env);
+    // Whatever the owner does with it, what follows still happens: one made here unstored would go out in comparisons,
+    // and its counter could be used again after a restart.
+    try {
+      this.events.envelope?.(env);
+    } catch (error) {
+      this.events.rejected?.(`envelope_event:${errorText(error)}`, this.deviceId);
+    }
     const mine = !from && env.author === this.deviceId;
     if (!mine || !this.persist) this.push(env, from, told);
     // An attachment received isn't held in memory to be stored again (it can be large): should storing it fail, it is

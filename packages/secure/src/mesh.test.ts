@@ -1040,6 +1040,24 @@ describe("mesh", () => {
     }
   });
 
+  it("stores and sends what it made even when its owner's handling of it throws", async () => {
+    const { chain, ana, cy, roomId, key, seal } = setup();
+    const net = new Network();
+    const rejected: string[] = [];
+    const a = new MeshNode(WorkspaceChain.load(chain.all()), ana.id, { envelope: () => { throw new Error("listener"); }, rejected: (reason) => rejected.push(reason) });
+    const c = nodeFor(chain, cy);
+    let stored = 0;
+    a.persist = async () => void stored++;
+    net.link(a, c);
+    net.pump();
+    a.publish(seal(ana, 1, "made here"));
+    await a.stored();
+    net.pump();
+    expect(stored).toBe(1);
+    expect(texts(c, roomId, key)).toEqual(["made here"]);
+    expect(rejected.some((reason) => reason.startsWith("envelope_event:"))).toBe(true);
+  });
+
   it("passes on at once what it received, and keeps storing it until it is stored", async () => {
     vi.useFakeTimers();
     try {
