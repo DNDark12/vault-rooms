@@ -83,7 +83,17 @@ export class RoomPresence {
 
   destroy(): void {
     clearInterval(this.sweeper);
-    for (const { timer } of this.pending.values()) clearTimeout(timer);
+    // What is queued goes now: a cursor taken away as the room stops here is gone for the others at once, not after
+    // their sweep.
+    for (const [fileId, { clientId, cursor, timer }] of this.pending) {
+      clearTimeout(timer);
+      try {
+        this.publishNow(fileId, clientId, cursor);
+      } catch {
+        // stopping: others drop it with their sweep
+      }
+    }
+    this.pending.clear();
   }
 
   facade(fileId: string, doc: Y.Doc): AwarenessFacade {

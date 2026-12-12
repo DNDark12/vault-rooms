@@ -40,4 +40,17 @@ describe("cursors of others", () => {
     expect(new Set(states.map((state) => state.user.color)).size).toBe(1);
     presence.destroy();
   });
+
+  it("tells the others at once that a cursor went when the room stops here, not after their sweep", () => {
+    const { ws } = founder();
+    const key = newRoomKey();
+    const sent: unknown[] = [];
+    const replica = { sealEpoch: () => ({ n: 1, key }), keyFor: () => key, index: new Map() };
+    const presence = new RoomPresence({ workspaceId: ws, roomId: randomId("r"), replica: replica as never, me: newSigningKeyPair(), publish: (env) => void sent.push(env), userOf: () => null });
+    // The editor let go of the note: that it went is queued, to go with the next send.
+    presence.detach(presence.facade(randomId("f"), new Y.Doc()));
+    expect(sent).toHaveLength(0);
+    presence.destroy();
+    expect(sent).toHaveLength(1);
+  });
 });
