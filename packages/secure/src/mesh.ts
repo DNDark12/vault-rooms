@@ -10,7 +10,7 @@ import { applyJoins, joinHash, parseJoinRecord, PEER_PATTERN, takenBackOut, veri
 import { parseKeyWrap, verifyKeyWrap, wrapCounts, wrapSignatureValid, type KeyWrap } from "./keys.js";
 import { EnvelopeStore, type VersionVector } from "./store.js";
 import * as v from "./validate.js";
-import { activeDevice, MAX_CLOCK_SKEW_MS, parseSignedVersion, roleIn, versionHash, type SignedVersion, type WorkspaceState } from "./workspace.js";
+import { activeDevice, liveRoom, MAX_CLOCK_SKEW_MS, parseSignedVersion, roleIn, versionHash, type SignedVersion, type WorkspaceState } from "./workspace.js";
 
 /**
  * A mesh node: this device's copy of the workspace (record, pending joins, key wraps, encrypted room content) and
@@ -1130,7 +1130,7 @@ export class PeerSession {
   /** Send history absent from the other side's bounded hints (omitted entries count as unknown). */
   private onRoom(message: Record<string, unknown>): void {
     const room = v.id(message.room, "room.room", "r");
-    if (!this.rooms().includes(room)) return;
+    if (!liveRoom(this.node.effective(), room)) return;
     if (!this.allow(`room:${room}`, 6, 10_000)) return;
     const theirs = parseRoomSummary(message.docs);
     if (!Array.isArray(message.blobs) || message.blobs.length > 100_000) v.bad("room.blobs");

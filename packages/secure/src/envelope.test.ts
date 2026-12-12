@@ -27,6 +27,27 @@ function setup() {
   return { chain, ws, admin, writer, reader, roomId, key, ctx };
 }
 
+describe("the store's fingerprints and digests", () => {
+  it("stay what older versions compute, whatever the authors' ids (one the start of another, say)", () => {
+    const { ctx, writer, roomId } = setup();
+    const store = new EnvelopeStore();
+    const doc = randomId("f");
+    const update = sealUpdate(ctx(writer), doc, 1, utf8("x"));
+    const snapshot = sealSnapshot(ctx(writer), doc, 1, {}, utf8("s"));
+    const authors = ["dAb", "dA", "dAbc", "d_9", "d-x", "dZ", "dAb0", "d0"];
+    for (const author of authors) {
+      for (const clock of [1, 2, 10]) store.add({ ...update, author, clock, sig: `u${author}${clock}` });
+      store.add({ ...snapshot, author, seq: 1, sig: `s${author}` });
+    }
+    // As sorted by older versions: each part as text.
+    const updates = authors.map((author) => [author, [1, 2, 10].map((clock) => [clock, `u${author}${clock}`])]).sort();
+    const snapshots = authors.map((author) => [`${roomId}/${doc}/s/${author}/1`, `s${author}`]).sort();
+    expect(store.fingerprint(roomId, doc)).toBe(b64u(hashTagged("doc-fingerprint", utf8(canonicalJson({ updates, snapshots })))).slice(0, 22));
+    const part = [doc, authors.map((author) => [author, [1, 2, 10]]).sort(), store.snapshotKeys(roomId, doc)];
+    expect(store.digest(roomId)).toBe(b64u(hashTagged("room-digest", utf8(canonicalJson({ docs: [part], blobs: [] })))));
+  });
+});
+
 describe("envelopes", () => {
   it("round-trip for every kind, through JSON and the strict parser", () => {
     const { chain, ws, writer, reader, key, ctx } = setup();

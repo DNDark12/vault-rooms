@@ -369,7 +369,13 @@ export class MeshService {
       await this.deps.save().catch((error) => this.deps.log(`settings not saved: ${String(error)}`));
       if (this.stopped) return this.abandonStart();
     }
-    this.manager.ownAddresses = () => this.addresses();
+    // Looked at every few seconds, and reading the network adapters takes milliseconds (on Windows): read again every 30
+    // seconds at most (a new network's address reaches the others that much later).
+    let own = { at: -Infinity, list: [] as string[] };
+    this.manager.ownAddresses = () => {
+      if (performance.now() - own.at > 30_000) own = { at: performance.now(), list: this.addresses() };
+      return own.list;
+    };
     this.manager.start();
     this.manager.heard(this.settings.addresses);
     if (this.adoptFirstLink) {

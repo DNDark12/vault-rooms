@@ -22,6 +22,11 @@ function mergeRanges(ranges: Array<[number, number]>, mark: number): Array<[numb
 }
 
 const inRanges = (ranges: Array<[number, number]> | undefined, clock: number) => ranges?.some(([from, to]) => clock >= from && clock <= to) ?? false;
+/**
+ * By their first part (unique), in the order a plain sort() gives them without turning every signature into text: ids and
+ * keys hold no character below the comma that sort() joins the parts with, so it orders them by that first part too.
+ */
+const byFirst = (a: [string, ...unknown[]], b: [string, ...unknown[]]) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
 
 interface DocEntry {
   updates: Map<string, Map<number, UpdateEnvelope>>;
@@ -533,8 +538,8 @@ export class EnvelopeStore {
     if (!entry) return "";
     entry.fingerprint ??= b64u(hashTagged("doc-fingerprint", utf8(canonicalJson({
       // Signatures too: two different envelopes under one key (an author equivocating) never look alike.
-      updates: [...entry.updates].map(([author, byClock]) => [author, [...byClock].sort(([a], [b]) => a - b).map(([clock, env]) => [clock, env.sig])]).sort(),
-      snapshots: [...entry.snapshots].map(([key, env]) => [key, env.sig]).sort()
+      updates: [...entry.updates].map(([author, byClock]): [string, unknown] => [author, [...byClock].sort(([a], [b]) => a - b).map(([clock, env]) => [clock, env.sig])]).sort(byFirst),
+      snapshots: [...entry.snapshots].map(([key, env]): [string, string] => [key, env.sig]).sort(byFirst)
     })))).slice(0, 22);
     return entry.fingerprint;
   }
@@ -582,7 +587,7 @@ export class EnvelopeStore {
     const parts = this.docs(room).map((doc) => {
       const entry = this.docsByRoom.get(room)!.get(doc)!;
       if (!entry.digestPart) {
-        const updates = [...entry.updates].map(([author, byClock]) => [author, [...byClock.keys()].sort((a, b) => a - b)]).sort();
+        const updates = [...entry.updates].map(([author, byClock]): [string, number[]] => [author, [...byClock.keys()].sort((a, b) => a - b)]).sort(byFirst);
         entry.digestPart = freezeDeep([doc, updates, this.snapshotKeys(room, doc)]);
         keepEncoding(entry.digestPart);
       }
