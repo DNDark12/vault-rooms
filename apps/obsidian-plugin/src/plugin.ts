@@ -94,6 +94,9 @@ export default class VaultRoomsPlugin extends Plugin {
     for (const event of ["active-leaf-change", "file-open"] as const) this.registerEvent(this.app.workspace.on(event as "file-open", () => this.syncEditors()));
     // Fired on every pane drag and sidebar toggle: one check for a burst of them.
     this.registerEvent(this.app.workspace.on("layout-change", () => this.syncEditorsSoon()));
+    // Obsidian quitting (best effort, it says): the room folders stop first and save what they know, so the next start
+    // tells an open note's last save, made as Obsidian went, from a change made here.
+    this.registerEvent(this.app.workspace.on("quit", (tasks) => tasks.add(() => this.stopFolders())));
 
     // A file dropped or pasted into a room's note (or onto a card of a room's board) goes into the room, so the others
     // get it too (Obsidian's default puts attachments in the vault's root folder).
