@@ -225,7 +225,8 @@ export class PeerManager {
     link.onClose((reason) => {
       session.close(reason);
       // Ended right after it was made (refused by the other side, say): dialled again after a while, not at every tick.
-      if (dialled && !this.stopped) this.now() - opened < STEADY_LINK_MS ? this.failed(dialled, reason) : this.backoff.delete(dialled);
+      // One of two connections at once giving way to the other is no refusal.
+      if (dialled && !this.stopped && reason !== "duplicate") this.now() - opened < STEADY_LINK_MS ? this.failed(dialled, reason) : this.backoff.delete(dialled);
       if (this.links.get(link.remoteDevice) === entry) {
         this.links.delete(link.remoteDevice);
         this.events.disconnected?.(link.remoteDevice, reason);
