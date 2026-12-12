@@ -707,7 +707,9 @@ export class RoomFolder {
         // One found missing before is known by its content only: a file that took its name since isn't it.
         const here = entry.missing === undefined ? [...(this.localNamesNow().get(pathKey(entry.path)) ?? [])][0] : undefined;
         if (here !== undefined) {
-          this.setLocalOnly(here, entry.hash, entry.size, entry.mtime);
+          // Where it was stored: as stored, nothing to write. Spelled otherwise now (in case): stored anew.
+          if (here === entry.path) this.localOnly.set(pathKey(here), entry);
+          else this.setLocalOnly(here, entry.hash, entry.size, entry.mtime);
           found.push(here);
         }
         // Missing: known by its content for a while (renamed while Obsidian was closed), not for good. Since when is
@@ -2063,6 +2065,9 @@ export class RoomFolder {
     // changed here, should Obsidian stop before they are shared.
     if (entry.kind === "md" && this.o.isBound(id) && this.o.replica.canWrite()) {
       if (!this.o.replica.hasUnsent(id)) this.remember(id, relative, hash);
+      // What the file holds now is what the shared note held as the editor saved it: the measure of whether the note
+      // moves on while its edits wait (see sharedMovedOn), so that another program's save after the editor's is taken in.
+      else this.queuedHashes.set(id, hash);
       return;
     }
     // A reader's open editor can't be typed in: a save of what it showed a moment ago (someone typing meanwhile) is no

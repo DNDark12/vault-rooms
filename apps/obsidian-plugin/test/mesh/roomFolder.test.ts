@@ -2543,6 +2543,36 @@ describe("room folder", () => {
     expect((c.folder as unknown as { expected: Map<string, string> }).expected.has("Team/Moved away.md")).toBe(false);
   });
 
+  it("takes in another program's save after the editor's, while the note's typing waits for the room's new key", async () => {
+    const { s, a, c, link } = await pair({ "Team/Plan.md": "a\nb\nc\nd\n" });
+    const [id] = [...a.replica.files().keys()];
+    link.cut();
+    const k2 = newRoomKey();
+    const version = nextVersion(s.ws, a.node.chain.head, s.ana.sign, (state) => void state.rooms[s.roomId]!.epochs.push({ n: 2, commit: keyCommitment(s.ws, s.roomId, 2, k2) }));
+    a.node.offerVersions([version]);
+    a.replica.addOwnKey(2, k2);
+    c.node.offerVersions([version]);
+    // Cy types in the open note (it waits for the key), Obsidian saves it, the editor lets go, and the note's last
+    // synced text is no longer kept (only so many are).
+    c.bound.add(id!);
+    expect(c.replica.edit(id!, (doc) => doc.getText("content").insert(0, "typed\n"))).toBe("queued");
+    const typed = c.replica.noteText(id!);
+    await c.vault.writeText("Team/Plan.md", typed);
+    await s.settle();
+    c.bound.delete(id!);
+    c.folder.editorLetGo(id!);
+    (c.folder as unknown as { texts: Map<string, string> }).texts.clear();
+    // A Kanban board adds a line. Nobody else touched the note.
+    await c.vault.writeText("Team/Plan.md", `${typed}E\n`);
+    await s.settle();
+    s.net.link(a.node, c.node);
+    a.node.addWrap(wrapRoomKey(s.ws, s.roomId, 2, k2, { id: s.cy.id, agree: s.cy.agree.publicKey }, s.ana.sign));
+    await s.settle();
+    await s.settle();
+    expect([...c.vault.files.keys()].filter((path) => path.includes("conflict"))).toEqual([]);
+    for (const pc of [a, c]) expect(text(pc.vault, "Team/Plan.md")).toBe("typed\na\nb\nc\nd\nE\n");
+  });
+
   it("doesn't write what it last synced again at start when nothing changed", async () => {
     const { s, c } = await pair({ "Team/Plan.md": "x\n", "Team/Other.md": "y\n" });
     await c.folder.stop();
@@ -5873,6 +5903,20 @@ describe("room folder, round 55", () => {
     await s.settle();
     expect(a.vault.text("Team/Rules.md")).toBe("be nice, always\n");
   }, 40_000);
+
+  it("doesn't write what it last synced again at start when nothing changed, with a copy kept here only either", async () => {
+    const { s, r } = await reader();
+    await r.vault.writeText("Team/Mine.md", "PRIVATE\n");
+    await s.settle();
+    await r.folder.stop();
+    const stored = r.saved.state;
+    const again = s.make(s.rae, "Team", r.vault, r);
+    again.replica.refreshKeys();
+    await again.folder.start();
+    await s.settle();
+    await again.folder.stop();
+    expect(again.saved.state).toBe(stored);
+  });
 
   it("stores since when a copy kept here only is missing, so that the while it is known by its content doesn't start again", async () => {
     const { s, r } = await reader();
