@@ -1009,9 +1009,8 @@ export class RoomFolder {
     if (isMarkdownPath(path) || replica.entry(id)?.kind === "md") pending.docs.add(id);
     for (const key of made) if (key) pending.keys.add(key);
     pending.created ||= created;
-    const queuedPath = this.queuedEntries.get(id);
-    if (this.queuedEntries.delete(id)) {
-      if (queuedPath !== undefined) this.queuedPaths.delete(queuedPath);
+    if (this.queuedEntries.has(id)) {
+      this.dropQueued(id);
       this.queuedHashes.delete(id);
       pending.index = pending.created = true;
     }
@@ -1154,8 +1153,12 @@ export class RoomFolder {
    * Move a file, its rename event marked as ours apart from the marks of writes: a new file written at the old name in
    * the same pass must not make this move look like the user's (and the new file be renamed for everyone).
    */
-  private async move(from: string, to: string): Promise<void> {
-    const [oldPath, newPath] = [this.vaultPath(from), this.vaultPath(to)];
+  private move(from: string, to: string): Promise<void> {
+    return this.moveVault(this.vaultPath(from), this.vaultPath(to));
+  }
+
+  /** The same, by vault paths. */
+  private async moveVault(oldPath: string, newPath: string): Promise<void> {
     const mark = movingMark(oldPath, newPath);
     this.moving.add(mark);
     try {
@@ -1687,8 +1690,7 @@ export class RoomFolder {
     const wrote = await this.writeShared(entry.path, remote, remoteHash, basedOn, () => this.o.isBound(id));
     if (wrote && entry.kind === "md") this.noteWrites.set(id, performance.now());
     if (wrote && typeof remote === "string") this.keepText(id, remote);
-    // The shared file is there now, not a copy kept here only (that was kept aside first, see keepAside).
-    if (wrote) this.dropLocalOnly(entry.path);
+    // The shared file is there now, not a copy kept here only (that was kept aside first, see keepAside): see remember.
     if (wrote) this.remember(id, entry.path, remoteHash, entry.blob, [], false, content);
     else if (!this.o.isBound(id)) {
       const known = this.known.get(id);
@@ -2100,12 +2102,7 @@ export class RoomFolder {
 
   /** `final`: stopping, nothing waits any more (the folder's own deletion included, see stop). */
   private async flushDeletions(final = false): Promise<void> {
-    if (!this.started) return;
-    if (!this.movedAway && !this.o.vault.folderExists(this.o.folder)) {
-      this.clearDeletions();
-      this.o.folderGone?.();
-      return;
-    }
+    if (!this.started || this.folderWent()) return;
     // The user is being asked about them (see askAboutDeletions): their answer settles them, and any that come meanwhile.
     if (this.askingAboutDeletions) return;
     // Many at once, the folder still there: maybe a move or deletion of the whole folder, under way (Explorer pauses
@@ -2115,14 +2112,26 @@ export class RoomFolder {
       else this.askAboutDeletions();
       return this.resumeWrites();
     }
-    for (const vaultPath of [...this.deletions.keys()]) {
+    await this.applyDeletions(this.deletions.keys());
+    this.resumeWrites();
+  }
+
+  /** The room's whole folder went (not moved in Obsidian): not deletions for anyone (see folderGone). */
+  private folderWent(): boolean {
+    if (this.movedAway || this.o.vault.folderExists(this.o.folder)) return false;
+    this.clearDeletions();
+    this.o.folderGone?.();
+    return true;
+  }
+
+  private async applyDeletions(vaultPaths: Iterable<string>): Promise<void> {
+    for (const vaultPath of [...vaultPaths]) {
       // A rename to or from the name not handled yet: the deletion is of the file there before it, which that rename
       // takes (see onLocalRename), or of the one it brings, found there once it is handled. Left until then.
       if (this.renaming.has(vaultPath)) continue;
       this.countDeletion(vaultPath, -(this.deletions.get(vaultPath) ?? 0));
       await this.safely(vaultPath, () => this.applyLocalDelete(vaultPath));
     }
-    this.resumeWrites();
   }
 
   /** How many of these were shared: files never shared aren't deleted for anyone. */
@@ -2153,18 +2162,9 @@ export class RoomFolder {
         if (share) this.o.notify(`The ${asked.length} files deleted from "${this.o.folder}" weren't deleted for everyone: the room's folder was moved or closed meanwhile. They come back there.`);
         return;
       }
-      if (!this.movedAway && !this.o.vault.folderExists(this.o.folder)) {
-        this.clearDeletions();
-        this.o.folderGone?.();
-        return;
-      }
+      if (this.folderWent()) return;
       if (share) {
-        for (const vaultPath of asked) {
-          // Left to a rename not handled yet, as in flushDeletions.
-          if (this.renaming.has(vaultPath)) continue;
-          this.countDeletion(vaultPath, -(this.deletions.get(vaultPath) ?? 0));
-          await this.safely(vaultPath, () => this.applyLocalDelete(vaultPath));
-        }
+        await this.applyDeletions(asked);
         // Deleted meanwhile: settled on their own (asked about again if they are many).
         if (this.deletions.size > 0) this.waitForDeletions(DELETE_QUIET_MS);
       } else {
@@ -2258,7 +2258,6 @@ export class RoomFolder {
     const id = this.idAt(relative) ?? this.queuedPaths.get(relative) ?? movedOn;
     if (!id) return;
     this.forget(id);
-    this.dropQueued(id);
     if (!this.o.replica.canWrite()) {
       this.quietNotice(`You can only read this room, so "${relative}" was put back.`);
       return this.remoteChanged(id);
@@ -2368,11 +2367,9 @@ export class RoomFolder {
           // its place (events still to come): what is there now is that file, not this one. The next event from this
           // name is taken for this file.
           if (this.renaming.has(newVaultPath) || (to !== null && this.deletionPendingAt(to) && this.o.vault.stat(newVaultPath))) return void this.movedOn.set(newVaultPath, id);
-          this.moving.add(movingMark(newVaultPath, home));
           try {
-            await this.o.vault.rename(newVaultPath, home);
+            await this.moveVault(newVaultPath, home);
           } catch (error) {
-            this.moving.delete(movingMark(newVaultPath, home));
             // Moved on meanwhile (renamed again, or deleted): that event comes next, and is taken for this file.
             if (!this.o.vault.stat(newVaultPath)) return void this.movedOn.set(newVaultPath, id);
             // Anything else in the way (the disk): the file is tracked where it stands, so a new file at its old name is
@@ -2396,12 +2393,9 @@ export class RoomFolder {
             const taken = this.o.vault.stat(home) !== null || [...this.o.vault.listFiles(this.o.folder)].some((path) => path !== newVaultPath && pathKey(this.relative(path) ?? path) === key);
             if (!taken) stayPut(error);
             const aside = this.copyName(homeRelative, "kept");
-            const mark = movingMark(newVaultPath, this.vaultPath(aside));
-            this.moving.add(mark);
             try {
-              await this.o.vault.rename(newVaultPath, this.vaultPath(aside));
+              await this.moveVault(newVaultPath, this.vaultPath(aside));
             } catch (asideError) {
-              this.moving.delete(mark);
               stayPut(asideError);
             }
             let refused = false;
@@ -2457,7 +2451,6 @@ export class RoomFolder {
       // Moved out of the room: it leaves the room. Moved in: it joins it.
       if (id) {
         this.forget(id);
-        this.dropQueued(id);
         if (!this.o.replica.canWrite()) return this.remoteChanged(id);
         return this.shareDeletion(id, from!);
       }
