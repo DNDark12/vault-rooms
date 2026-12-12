@@ -46,6 +46,9 @@ function idOfFileName(name: string): string {
   return name.replace(/_(_|[a-z])/g, (_match, ch: string) => (ch === "_" ? "_" : ch.toUpperCase()));
 }
 
+/** A file that is there but couldn't be read (held by another program, say). */
+const inUse = (what: string) => new Error(`${what} can't be read now (in use by another program?): close that program, then try again`);
+
 function lastPart(path: string): string {
   return path.slice(path.lastIndexOf("/") + 1);
 }
@@ -161,7 +164,7 @@ export class DiskStore implements BlobStorage {
       try {
         text = await this.files.read(candidate);
       } catch {
-        if (strict) throw new Error(`${lastPart(path)} can't be read now (in use by another program?): close that program, then try again`);
+        if (strict) throw inUse(lastPart(path));
         continue;
       }
       try {
@@ -218,7 +221,7 @@ export class DiskStore implements BlobStorage {
       try {
         text = await this.files.read(path);
       } catch {
-        throw new Error(`${segmentName(i)} of the record can't be read now (in use by another program?): close that program, then try again`);
+        throw inUse(`${segmentName(i)} of the record`);
       }
       let count = 0;
       let whole = text.length === 0 || text.endsWith("\n");
@@ -358,7 +361,7 @@ export class DiskStore implements BlobStorage {
     try {
       text = await this.files.read(path);
     } catch {
-      throw new Error(`${lastPart(path)} can't be read now (in use by another program?): close that program, then try again`);
+      throw inUse(lastPart(path));
     }
     for (const line of text.split("\n")) {
       let changes: { gen?: unknown; known?: Record<string, unknown>; localOnly?: unknown; localOnlyEdits?: unknown };

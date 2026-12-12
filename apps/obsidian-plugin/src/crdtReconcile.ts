@@ -130,7 +130,6 @@ export function reconcileYTextWithDiskText(ytext: Y.Text, diskText: string, orig
   const newMid = diskText.slice(prefix, diskText.length - suffix);
   const ops = computeTextDiff(oldMid, newMid);
 
-  const doc = ytext.doc;
   const apply = (): void => {
     let pos = prefix;
     for (const op of ops) {
@@ -144,14 +143,19 @@ export function reconcileYTextWithDiskText(ytext: Y.Text, diskText: string, orig
       }
     }
   };
-  if (doc) {
-    doc.transact(apply, origin);
-  } else {
-    // Not attached to a doc yet (e.g. a bare Y.Text in a unit test) - apply directly, matching how
-    // Y.Text's own mutators behave when called outside a transaction.
-    apply();
-  }
+  // Not attached to a doc yet (a bare Y.Text in a unit test): applied directly, as Y.Text's own mutators are then.
+  if (ytext.doc) ytext.doc.transact(apply, origin);
+  else apply();
   return true;
+}
+
+/** Lines both start with, and what `b` changed in `a` between those and the lines both end with (see lcsOps). */
+function middleOps(a: string[], b: string[]): { prefix: number; ops: DiffOp[] } {
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  return { prefix, ops: lcsOps(a.slice(prefix, a.length - suffix), b.slice(prefix, b.length - suffix)) };
 }
 
 /** Base lines [start, end) replaced by `lines` (start === end: `lines` put in before base line `start`). */
@@ -159,14 +163,11 @@ type Hunk = { start: number; end: number; lines: string[] };
 
 /** What `b` changed in `a`, as runs of whole lines (see lcsOps). */
 function lineHunks(a: string[], b: string[]): Hunk[] {
-  let prefix = 0;
-  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
-  let suffix = 0;
-  while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  const { prefix, ops } = middleOps(a, b);
   const hunks: Hunk[] = [];
   let line = prefix;
   let open: Hunk | null = null;
-  for (const op of lcsOps(a.slice(prefix, a.length - suffix), b.slice(prefix, b.length - suffix))) {
+  for (const op of ops) {
     if (op.op === "equal") {
       open = null;
       line++;
@@ -238,13 +239,7 @@ export function reconcileYTextByLines(ytext: Y.Text, text: string, origin: unkno
   const a = oldText.split("\n");
   const b = text.split("\n");
   const last = a.length - 1;
-  let prefix = 0;
-  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
-  let suffix = 0;
-  while (suffix < a.length - prefix && suffix < b.length - prefix && a[last - suffix] === b[b.length - 1 - suffix]) suffix++;
-  const oldMid = a.slice(prefix, a.length - suffix);
-  const newMid = b.slice(prefix, b.length - suffix);
-  const ops = lcsOps(oldMid, newMid);
+  const { prefix, ops } = middleOps(a, b);
   const apply = (): void => {
     // `line`: the next old line; `pos`: where it starts now (or the end of the text, past the last one).
     let line = prefix;
