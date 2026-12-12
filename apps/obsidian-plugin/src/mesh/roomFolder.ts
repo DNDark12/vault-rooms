@@ -585,7 +585,10 @@ export class RoomFolder {
     const replica = this.o.replica;
     if (this.stopped || !this.o.isBound(id) || replica.canWrite() || !replica.isComplete(id)) return;
     const list = this.shown.get(id) ?? [];
-    list.push(this.sharedHash(id));
+    // Told of a change as it comes and again once it is stored: the same text, kept once.
+    const hash = this.sharedHash(id);
+    if (list[list.length - 1] === hash) return;
+    list.push(hash);
     if (list.length > 16) list.shift();
     this.shown.set(id, list);
   }

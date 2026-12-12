@@ -5959,4 +5959,29 @@ describe("room folder, a reader's open note", () => {
     expect(putBack()).toHaveLength(1);
     expect(text(r.vault, "Team/Plan.md")).toBe("base\nAna 1\nAna 2\n");
   });
+
+  it("keeps each text a reader's open note showed once, however often its change is told", async () => {
+    const s = setup();
+    const a = s.make(s.ana, "Team");
+    await a.vault.writeText("Team/Plan.md", "base\n");
+    const r = s.make(s.rae, "Team");
+    s.giveKey(a, s.ana);
+    s.giveKey(a, s.rae);
+    a.replica.refreshKeys();
+    await a.folder.start();
+    s.net.link(a.node, r.node);
+    await s.settle();
+    r.replica.refreshKeys();
+    await r.folder.start();
+    await s.settle();
+    const [id] = [...r.replica.files().keys()];
+    r.bound.add(id!);
+    for (const line of ["Ana 1\n", "Ana 2\n"]) {
+      a.replica.edit(id!, (doc) => doc.getText("content").insert(5, line));
+      s.net.pump();
+      // As the plugin tells it: as the change comes, and again once it is stored.
+      r.folder.remoteChanged(id!);
+    }
+    expect((r.folder as unknown as { shown: Map<string, string[]> }).shown.get(id!)).toHaveLength(2);
+  });
 });
