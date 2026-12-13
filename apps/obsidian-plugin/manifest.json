@@ -1,7 +1,7 @@
 {
   "id": "vault-rooms",
   "name": "Vault Rooms",
-  "version": "0.3.17",
+  "version": "0.3.18",
   "minAppVersion": "1.11.4",
   "description": "Share vault folders with people on your local network and edit notes together live, end-to-end encrypted, with no server: every computer is an equal peer. Per-folder access (read, edit, manage), invite links, LAN discovery.",
   "author": "DNDark, AiSuperBot",
