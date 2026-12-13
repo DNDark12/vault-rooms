@@ -172,6 +172,7 @@ export class MeshService {
   private compareTimer: Timer | null = null;
   private saveTimers = new Map<string, Timer>();
   private automating = false;
+  private automateAgain = false;
   private lastAutomate = 0;
   /** Keys of rooms this device just created, handed to the replica before anyone hears of it. */
   private ownKeys = new Map<string, { n: number; key: Uint8Array }>();
@@ -1006,7 +1007,10 @@ export class MeshService {
     const now = Date.now();
     if (this.lastAutomate > 0 && now - this.lastAutomate > 120_000) this.node.recompare();
     this.lastAutomate = now;
-    if (this.automating || this.stopped || !this.isMember()) return;
+    // Asked again while running (the record changed meanwhile: a new room key to hand out, say): once more after this
+    // run, not at the next tick (half a minute), as the edits sealed under that key can't be read until then.
+    if (this.automating) return void (this.automateAgain = true);
+    if (this.stopped || !this.isMember()) return;
     this.automating = true;
     try {
       this.syncReplicas();
@@ -1024,6 +1028,10 @@ export class MeshService {
       this.deps.log(`automation: ${(error as Error).message}`);
     } finally {
       this.automating = false;
+      if (this.automateAgain) {
+        this.automateAgain = false;
+        this.automateSoon();
+      }
     }
   }
 

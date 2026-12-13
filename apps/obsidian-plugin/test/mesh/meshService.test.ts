@@ -302,6 +302,33 @@ describe("mesh service", () => {
     expect(ana.membershipEndedBy(roomId)).toBeUndefined();
   });
 
+  it("hands out a new room key at once when it came while keys were being handed out, not at the next round", async () => {
+    const ana = await started(await MeshService.create(deps("AnaBusy"), { workspaceName: "Team", userName: "Ana", deviceName: "Ana PC" }));
+    const roomId = await ana.createRoom("Plans");
+    const invite = async () => (await ana.createInvite({ [roomId]: "write" })).replace(/p=[^&]*/, `p=127.0.0.1%3A${ana.listeningPort}`);
+    const ben = await started(await MeshService.join(deps("BenBusy"), { link: await invite(), userName: "Ben", deviceName: "Ben PC" }));
+    const cy = await started(await MeshService.join(deps("CyBusy"), { link: await invite(), userName: "Cy", deviceName: "Cy PC" }));
+    await until(() => ben.replica(roomId)?.keyFor(1) !== undefined && cy.replica(roomId)?.keyFor(1) !== undefined);
+    const auto = ana as unknown as { automate(): Promise<void>; automating: boolean; withdrawExpiredInvites(): Promise<void> };
+    await until(() => ana.node.recordCompared && !auto.automating);
+    // A round that takes a while (a slow disk, say) is under way when Cy is taken out and a new key made.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const withdraw = auto.withdrawExpiredInvites.bind(ana);
+    auto.withdrawExpiredInvites = async () => {
+      await gate;
+      return withdraw();
+    };
+    const busy = auto.automate();
+    expect(auto.automating).toBe(true);
+    await ana.setMember(roomId, cy.me.userId, null);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    release();
+    await busy;
+    // Ben gets the new key from the round after it, not half a minute later: edits sealed under it are unreadable until then.
+    await until(() => ben.replica(roomId)?.keyFor(2) !== undefined, 5_000);
+  });
+
   it("takes out someone who joined a moment ago, and makes a change asked for twice at once (two clicks) once: one new room key, no new version for the same name", async () => {
     const ana = await started(await MeshService.create(deps("Twice"), { workspaceName: "Team", userName: "Ana", deviceName: "Ana PC" }));
     const roomId = await ana.createRoom("Plans");
