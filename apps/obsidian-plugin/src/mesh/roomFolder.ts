@@ -1,4 +1,4 @@
-import { INDEX_DOC, isMarkdownPath, MAX_BYTES, MAX_NOTE_BYTES, pathKey, randomId, safeRoomPath, SecureError, type FileEntry, type RoomReplica } from "@vault-rooms/secure";
+import { cancel, INDEX_DOC, isMarkdownPath, later, MAX_BYTES, MAX_NOTE_BYTES, pathKey, randomId, safeRoomPath, SecureError, type FileEntry, type RoomReplica, type Timer } from "@vault-rooms/secure";
 import { isScratch, isShareable, normalizeNote, sha, suffixed } from "./roomPaths.js";
 import { mergeLines, reconcileYTextByLines } from "../crdtReconcile.js";
 
@@ -266,7 +266,7 @@ export class RoomFolder {
   /** Renames the vault reported and this folder hasn't handled yet, counted by the paths they touch (see onLocalRename). */
   private renaming = new Map<string, number>();
   private queue: Promise<void> = Promise.resolve();
-  private materializeTimer: ReturnType<typeof setTimeout> | null = null;
+  private materializeTimer: Timer | null = null;
   /** A pass is queued and hasn't started: it will see every change made until it does. */
   private passQueued = false;
   /**
@@ -276,7 +276,7 @@ export class RoomFolder {
   private dirty = new Set<string>();
   private everything = true;
   /** A pass that will try again what failed (see retrySoon), how long the next one waits, and what it tries again. */
-  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryTimer: Timer | null = null;
   private retryIn = RETRY_FIRST_MS;
   private retryIds = new Set<string>();
   /** A removal or rename failed: the retry is a full pass. Taking in local files failed: the retry tries again. */
@@ -296,8 +296,8 @@ export class RoomFolder {
    * needed, and kept up to date from the vault's events meanwhile.
    */
   private localNames: Map<string, Set<string>> | null = null;
-  private saveTimer: ReturnType<typeof setTimeout> | null = null;
-  private deleteTimer: ReturnType<typeof setTimeout> | null = null;
+  private saveTimer: Timer | null = null;
+  private deleteTimer: Timer | null = null;
   /**
    * Deletions made here, waiting for DELETE_QUIET_MS (see onLocalDelete), counted by path: a name deleted twice before
    * the folder gets to them (another file renamed onto it in between, then deleted too) is two deletions, each taken by
@@ -440,7 +440,7 @@ export class RoomFolder {
   private madeCopies = new Map<string, string>();
   /** Notes whose writing waits for NOTE_WRITE_GAP_MS, and the pass that writes them. */
   private later = new Set<string>();
-  private laterTimer: ReturnType<typeof setTimeout> | null = null;
+  private laterTimer: Timer | null = null;
   /** The next pass writes notes without waiting for the gap (see settled). */
   private writeNow = false;
   /** The room index changed: the next pass looks at what changed in it, and at removals and renames. */
@@ -653,7 +653,7 @@ export class RoomFolder {
 
   /** Try again now what failed (rather than when its next retry is due). */
   retryNow(): void {
-    if (this.retryTimer) clearTimeout(this.retryTimer);
+    cancel(this.retryTimer);
     this.retryTimer = null;
     this.retryIn = RETRY_FIRST_MS;
     this.retryIds.clear();
@@ -745,7 +745,7 @@ export class RoomFolder {
   stop(): Promise<void> {
     this.stopped = true;
     this.shown.clear();
-    for (const timer of [this.materializeTimer, this.saveTimer, this.deleteTimer, this.retryTimer, this.laterTimer]) if (timer) clearTimeout(timer);
+    for (const timer of [this.materializeTimer, this.saveTimer, this.deleteTimer, this.retryTimer, this.laterTimer]) cancel(timer);
     this.materializeTimer = this.saveTimer = this.deleteTimer = this.retryTimer = this.laterTimer = null;
     return this.run(async () => {
       // Never loaded: the saved state stays as it was.
@@ -755,7 +755,7 @@ export class RoomFolder {
       const moved = this.movedAway && this.o.replica.canWrite();
       if (this.deletions.size > 0 && !this.o.replica.isDestroyed && (moved || this.o.vault.folderExists(this.o.folder))) await this.flushDeletions(true);
       // What this computer made is stored before the state that counts on it is saved (a stuck disk isn't waited for long).
-      await Promise.race([this.o.replica.stored(), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      await Promise.race([this.o.replica.stored(), new Promise<void>((resolve) => later(() => resolve(), 2_000))]);
       await this.saveNow();
     }, true);
   }
@@ -804,7 +804,7 @@ export class RoomFolder {
   /** A pass in a moment: one for a burst of changes. */
   private passSoon(): void {
     if (this.stopped || this.materializeTimer) return;
-    this.materializeTimer = setTimeout(() => {
+    this.materializeTimer = later(() => {
       this.materializeTimer = null;
       this.queuePass();
     }, 150);
@@ -827,19 +827,19 @@ export class RoomFolder {
   async settled(): Promise<void> {
     for (let round = 0; round < 20; round++) {
       if (this.materializeTimer) {
-        clearTimeout(this.materializeTimer);
+        cancel(this.materializeTimer);
         this.materializeTimer = null;
         this.queuePass();
       }
       // Notes waiting for the gap are written now, by a pass that doesn't make them wait again (when each was written
       // is kept: the next change waits as it would).
       if (this.laterTimer) {
-        clearTimeout(this.laterTimer);
+        cancel(this.laterTimer);
         this.laterTimer = null;
         this.writeLaterNow(true);
       }
       if (this.deleteTimer) {
-        clearTimeout(this.deleteTimer);
+        cancel(this.deleteTimer);
         this.deleteTimer = null;
         void this.run(() => this.flushDeletions());
       }
@@ -852,7 +852,7 @@ export class RoomFolder {
   private writeLater(id: string, wait: number): void {
     this.later.add(id);
     if (this.laterTimer || this.stopped) return;
-    this.laterTimer = setTimeout(() => {
+    this.laterTimer = later(() => {
       this.laterTimer = null;
       this.writeLaterNow();
     }, wait);
@@ -916,7 +916,7 @@ export class RoomFolder {
 
   private saveSoon(): void {
     if (this.saveTimer || this.stopped) return;
-    this.saveTimer = setTimeout(() => {
+    this.saveTimer = later(() => {
       this.saveTimer = null;
       void this.run(() => this.saveNow());
     }, 500);
@@ -1420,7 +1420,7 @@ export class RoomFolder {
   /** What failed is tried again by a pass of its own, on this schedule only (passes for other changes stay small). */
   private retrySoon(): void {
     if (this.stopped || this.retryTimer) return;
-    this.retryTimer = setTimeout(() => {
+    this.retryTimer = later(() => {
       this.retryTimer = null;
       this.retrying = true;
       for (const id of this.retryIds) this.dirty.add(id);
@@ -2098,8 +2098,8 @@ export class RoomFolder {
   }
 
   private waitForDeletions(ms: number): void {
-    if (this.deleteTimer) clearTimeout(this.deleteTimer);
-    this.deleteTimer = setTimeout(() => {
+    cancel(this.deleteTimer);
+    this.deleteTimer = later(() => {
       this.deleteTimer = null;
       void this.run(() => this.flushDeletions());
     }, ms);

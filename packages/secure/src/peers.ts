@@ -7,6 +7,7 @@ import { activeDevice, type WorkspaceState } from "./workspace.js";
 import type { KeyPair } from "./crypto.js";
 import { fail } from "./errors.js";
 import type { TlsIdentity } from "./tlsIdentity.js";
+import { cancel, every } from "./timers.js";
 
 /**
  * Keeps one connection per peer: dials devices seen by discovery or listed by address, accepts incoming ones, and
@@ -76,14 +77,14 @@ export class PeerManager {
   }
 
   start(): void {
-    this.timer = setInterval(() => this.tick(), 3_000);
+    this.timer = every(() => this.tick(), 3_000);
     (this.timer as { unref?: () => void }).unref?.();
     this.tick();
   }
 
   stop(): void {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
+    cancel(this.timer);
     for (const { link } of this.links.values()) link.channel.close("stopping");
     this.links.clear();
   }

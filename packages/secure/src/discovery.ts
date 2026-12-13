@@ -1,6 +1,7 @@
 import * as dgram from "node:dgram";
 import { utf8 } from "./bytes.js";
 import { canonicalJson } from "./canonical.js";
+import { cancel, every } from "./timers.js";
 import { sign, verify, type KeyPair } from "./crypto.js";
 import { workspaceTag } from "./transport.js";
 import * as v from "./validate.js";
@@ -104,7 +105,7 @@ export class Discovery {
           // Multicast unavailable on this network: broadcast still works.
         }
         this.announce();
-        this.timer = setInterval(() => this.announce(), ANNOUNCE_EVERY_MS);
+        this.timer = every(() => this.announce(), ANNOUNCE_EVERY_MS);
         (this.timer as { unref?: () => void }).unref?.();
         resolve();
       });
@@ -135,7 +136,7 @@ export class Discovery {
   stop(): void {
     this.settleStart?.();
     this.settleStart = null;
-    if (this.timer) clearInterval(this.timer);
+    cancel(this.timer);
     this.timer = null;
     this.socket?.close();
     this.socket = null;

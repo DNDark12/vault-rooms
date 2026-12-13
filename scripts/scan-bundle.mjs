@@ -10,6 +10,8 @@
 //   catch-up passed on by one comparison (mesh.ts, compareOthersSoon), a join's peer given up on when quiet (mesh.ts,
 //   JoinHandshake). window.setTimeout 5 -> 6: settings saved again when a save failed (plugin.ts, saveSettingsLater).
 // - clearTimeout( 27 -> 28: the comparison after a catch-up waits for it to be quiet (mesh.ts, compareOthersSoon).
+// - setTimeout( 30 -> 10, setInterval( 5 -> 3, clearTimeout( 28 -> 5, clearInterval( 5 -> 1: the network and sync timers
+//   go through timers.ts (Node's timers in Obsidian: a hidden window's own run about once a minute).
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -18,10 +20,10 @@ import { fileURLToPath } from "node:url";
 const TIER2_STRICT_ZERO = ["fastify", "Fastify", "ajv", "new Function", "eval(", "process.env", "node:fs", "console.log(", "console.info(", "console.trace("];
 
 const TIER3_APPROVED_BASELINE = {
-  "setTimeout(": 30,
-  "setInterval(": 5,
-  "clearTimeout(": 28,
-  "clearInterval(": 5,
+  "setTimeout(": 10,
+  "setInterval(": 3,
+  "clearTimeout(": 5,
+  "clearInterval(": 1,
   "globalThis": 6,
   "fetch(": 0,
   "window.setTimeout": 6

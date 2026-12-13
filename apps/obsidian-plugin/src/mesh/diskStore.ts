@@ -1,8 +1,10 @@
 import {
+  cancel,
   envelopeKey,
   EnvelopeStore,
   isHash,
   isId,
+  later,
   parseEnvelope,
   parseJoinRecord,
   parseKeyWrap,
@@ -16,6 +18,7 @@ import {
   type SignedVersion,
   type SnapshotEnvelope,
   type StoredEnvelope,
+  type Timer,
   type UpdateEnvelope
 } from "@vault-rooms/secure";
 
@@ -72,7 +75,7 @@ async function held<T>(op: () => Promise<T>): Promise<T> {
       return await op();
     } catch (error) {
       if (attempt >= 4 || !/EPERM|EBUSY|EACCES/.test(String((error as { code?: string }).code ?? (error as Error).message))) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 50 << attempt));
+      await new Promise<void>((resolve) => later(() => resolve(), 50 << attempt));
     }
   }
 }
@@ -87,12 +90,12 @@ export class DiskStore implements BlobStorage {
   private failedWrites = new Set<string>();
   private rewrites = new Set<string>();
   private goneWrites = new Set<string>();
-  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private flushTimer: Timer | null = null;
   private store: EnvelopeStore | null = null;
   private muted = false;
   /** Journals that couldn't be read (in use by another program, say), by document ("room\0doc"): tried again. */
   private unread = new Map<string, string[]>();
-  private unreadTimer: ReturnType<typeof setTimeout> | null = null;
+  private unreadTimer: Timer | null = null;
   /** A journal read late (see unread): its envelopes new to the store, for the owner to take in like news. */
   onLateRead?: (room: string, doc: string, envelopes: StoredEnvelope[]) => void;
 
@@ -484,7 +487,7 @@ export class DiskStore implements BlobStorage {
       } catch {
         if (!(await this.files.exists(path).catch(() => true))) return "";
         if (attempt === 2) return null;
-        await new Promise((resolve) => setTimeout(resolve, 100 * 4 ** attempt));
+        await new Promise<void>((resolve) => later(() => resolve(), 100 * 4 ** attempt));
       }
     }
   }
@@ -512,7 +515,7 @@ export class DiskStore implements BlobStorage {
   }
 
   private retryUnreadSoon(): void {
-    if (!this.unreadTimer) this.unreadTimer = setTimeout(() => void this.retryUnread(), 5_000);
+    if (!this.unreadTimer) this.unreadTimer = later(() => void this.retryUnread(), 5_000);
   }
 
   /** Read the journals that couldn't be read yet, again (on a timer; tests call it). */
@@ -666,7 +669,7 @@ export class DiskStore implements BlobStorage {
 
   private later(set: Set<string>, item: string): void {
     set.add(item);
-    if (!this.flushTimer) this.flushTimer = setTimeout(() => void this.runLater(), 500);
+    if (!this.flushTimer) this.flushTimer = later(() => void this.runLater(), 500);
   }
 
   private async runLater(): Promise<void> {
@@ -703,10 +706,10 @@ export class DiskStore implements BlobStorage {
 
   /** Wait for every write queued so far (call before shutting down). */
   async flush(): Promise<void> {
-    if (this.unreadTimer) clearTimeout(this.unreadTimer);
+    cancel(this.unreadTimer);
     this.unreadTimer = null;
     if (this.flushTimer) {
-      clearTimeout(this.flushTimer);
+      cancel(this.flushTimer);
       await this.runLater();
     }
     while (this.queues.size > 0) await Promise.all([...this.queues.values()]);
@@ -714,9 +717,9 @@ export class DiskStore implements BlobStorage {
 
   /** Drop writes that haven't started (a store let go of without saving; another instance may be using the files). */
   discard(): void {
-    if (this.unreadTimer) clearTimeout(this.unreadTimer);
+    cancel(this.unreadTimer);
     this.unreadTimer = null;
-    if (this.flushTimer) clearTimeout(this.flushTimer);
+    cancel(this.flushTimer);
     this.flushTimer = null;
     this.rewrites.clear();
     this.goneWrites.clear();

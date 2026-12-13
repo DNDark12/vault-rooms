@@ -1,6 +1,7 @@
 import * as Y from "yjs";
 import { blobKeyOf, envelopeKey, INDEX_DOC, openEnvelope, sealBlob, sealSnapshot, sealUpdate, type DocId, type SnapshotEnvelope, type StoredEnvelope, type UpdateEnvelope } from "./envelope.js";
 import { fail, SecureError } from "./errors.js";
+import { later } from "./timers.js";
 import { Clashes, type FileSave, type Line } from "./clashes.js";
 import { isHash, isId } from "./ids.js";
 import { keyCommitment, unwrapRoomKey, type KeyWrap } from "./keys.js";
@@ -846,7 +847,7 @@ export class RoomReplica {
     const store = this.node.store;
     const going = () => !this.destroyed && this.canWrite() && this.sealEpoch() !== null;
     for (const docId of docs) {
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise<void>((resolve) => later(() => resolve(), 0));
       if (!going()) return;
       const { updates, snapshots } = store.envelopesOf(this.roomId, docId);
       const old = [...updates, ...snapshots].filter((env) => !writes(env.author)).map((env) => envelopeKey(env));

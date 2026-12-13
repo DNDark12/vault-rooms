@@ -1,5 +1,6 @@
 import { MAX_FORK_DEPTH, WorkspaceChain, type OfferResult } from "./chain.js";
 import { hashOf } from "./crypto.js";
+import { cancel, later } from "./timers.js";
 import { envelopeKey, isBlobKey, isDocId, parseEnvelope, verifyEnvelope, type Envelope, type PresenceEnvelope, type StoredEnvelope } from "./envelope.js";
 import { fail, SecureError } from "./errors.js";
 import { MAX_FRAME, PROVEN_MAX_FRAME } from "./frames.js";
@@ -370,8 +371,8 @@ export class MeshNode {
   compareOthersSoon(source: PeerSession): void {
     this.compareSources.add(source);
     if (this.stopped) return;
-    if (this.compareTimer) clearTimeout(this.compareTimer);
-    this.compareTimer = setTimeout(() => {
+    cancel(this.compareTimer);
+    this.compareTimer = later(() => {
       this.compareTimer = null;
       const sources = this.compareSources;
       this.compareSources = new Set();
@@ -387,7 +388,7 @@ export class MeshNode {
   resync(): void {
     if (this.stopped || this.resyncTimer) return;
     // Ask for their summaries so they send what we lack; one request covers a burst of missing files.
-    this.resyncTimer = setTimeout(() => {
+    this.resyncTimer = later(() => {
       this.resyncTimer = null;
       for (const session of this.sessions) session.askAgain();
     }, 100);
@@ -594,7 +595,7 @@ export class MeshNode {
           // Not stored yet (a full disk, say): tried again later. One made here isn't sent until then.
           this.events.rejected?.(`not_stored:${errorText(error)}`, this.deviceId);
           if (this.stopped) return;
-          const timer = setTimeout(() => attempt(Math.min(retryIn * 2, 300_000)), retryIn);
+          const timer = later(() => attempt(Math.min(retryIn * 2, 300_000)), retryIn);
           (timer as { unref?: () => void }).unref?.();
         }
       ).catch((error: unknown) => this.events.rejected?.(`stored:${errorText(error)}`, this.deviceId));
@@ -613,7 +614,7 @@ export class MeshNode {
   /** Stop: nothing more is sent, stored or retried (the owner closes the connections). */
   stop(): void {
     this.stopped = true;
-    for (const timer of [this.resyncTimer, this.compareTimer]) if (timer) clearTimeout(timer);
+    for (const timer of [this.resyncTimer, this.compareTimer]) cancel(timer);
     this.resyncTimer = this.compareTimer = null;
   }
 
@@ -825,7 +826,7 @@ export class PeerSession {
   }
 
   private clearBranch(): void {
-    if (this.branch) clearTimeout(this.branch.timer);
+    if (this.branch) cancel(this.branch.timer);
     this.branch = null;
   }
 
@@ -1043,7 +1044,7 @@ export class PeerSession {
           this.clearBranch();
           if (first > this.node.chain.length || end < first || end - first >= MAX_JOIN_VERSIONS) v.bad("versions.range");
           const chain = this.node.chain.prefix(first);
-          const timer = setTimeout(() => { this.reject("versions:incomplete"); this.close("versions:incomplete"); }, 30_000);
+          const timer = later(() => { this.reject("versions:incomplete"); this.close("versions:incomplete"); }, 30_000);
           timer.unref?.();
           this.branch = { chain, start: first, end, hash, bytes: 0, timer };
         }
@@ -1244,15 +1245,15 @@ export class JoinHandshake {
   }
 
   private waitForMore(): void {
-    if (this.idle) clearTimeout(this.idle);
-    this.idle = setTimeout(() => this.finish(() => this.onFail("join_timeout")), JOIN_IDLE_MS);
+    cancel(this.idle);
+    this.idle = later(() => this.finish(() => this.onFail("join_timeout")), JOIN_IDLE_MS);
     this.idle.unref?.();
   }
 
   private finish(then: () => void): void {
     if (this.done) return;
     this.done = true;
-    if (this.idle) clearTimeout(this.idle);
+    cancel(this.idle);
     then();
   }
 

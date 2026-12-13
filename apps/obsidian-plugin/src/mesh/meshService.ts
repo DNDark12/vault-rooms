@@ -1,15 +1,18 @@
 import { networkInterfaces } from "node:os";
 import {
   activeDevice,
+  cancel,
   canonicalJson,
   concurrentReductions,
   createGenesis,
   createJoinRecord,
   deviceIdFor,
   Discovery,
+  every,
   foldJoinInto,
   formatInviteLink,
   INDEX_DOC,
+  later,
   JOIN_EXPIRY_SLACK_MS,
   joinWorkspace,
   keyCommitment,
@@ -39,6 +42,7 @@ import {
   type Role,
   type SignedVersion,
   type StoredEnvelope,
+  type Timer,
   type TransportConfig,
   type WorkspaceState
 } from "@vault-rooms/secure";
@@ -162,11 +166,11 @@ export class MeshService {
   private manager: PeerManager | null = null;
   private discovery: Discovery | null = null;
   private port = 0;
-  private timers: Array<ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>> = [];
-  private automateTimer: ReturnType<typeof setTimeout> | null = null;
+  private timers: Timer[] = [];
+  private automateTimer: Timer | null = null;
   /** The next comparison of rooms with every peer (see start). */
-  private compareTimer: ReturnType<typeof setTimeout> | null = null;
-  private saveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private compareTimer: Timer | null = null;
+  private saveTimers = new Map<string, Timer>();
   private automating = false;
   private lastAutomate = 0;
   /** Keys of rooms this device just created, handed to the replica before anyone hears of it. */
@@ -392,13 +396,13 @@ export class MeshService {
     });
     await this.discovery.start();
     if (this.stopped) return this.abandonStart();
-    const timer = setInterval(() => this.automateSoon(), 30_000);
+    const timer = every(() => this.automateSoon(), 30_000);
     this.timers.push(timer);
     // Rooms compared with every peer again now and then: a live edit a peer missed (refused for a moment, or not passed
     // on to it because another peer said it had been sent it) comes then at the latest. Comparisons are cached, so
     // this is cheap; the spread keeps computers from all asking at once.
     const compare = () => {
-      this.compareTimer = setTimeout(() => {
+      this.compareTimer = later(() => {
         if (this.stopped) return;
         this.node.resync();
         compare();
@@ -444,10 +448,10 @@ export class MeshService {
     this.node.stop();
     this.adoptFirstLink?.channel.close("stopped");
     this.adoptFirstLink = null;
-    for (const timer of this.timers) clearInterval(timer as ReturnType<typeof setInterval>);
-    if (this.compareTimer) clearTimeout(this.compareTimer);
-    if (this.automateTimer) clearTimeout(this.automateTimer);
-    for (const timer of this.saveTimers.values()) clearTimeout(timer);
+    for (const timer of this.timers) cancel(timer);
+    cancel(this.compareTimer);
+    cancel(this.automateTimer);
+    for (const timer of this.saveTimers.values()) cancel(timer);
     this.saveTimers.clear();
   }
 
@@ -551,7 +555,7 @@ export class MeshService {
     if (this.saveTimers.has(key) || this.stopped) return;
     this.saveTimers.set(
       key,
-      setTimeout(() => {
+      later(() => {
         this.saveTimers.delete(key);
         // Failed (a file held by another program, a full disk): tried again, less often, until it is saved.
         save().catch((error: Error) => {
@@ -991,7 +995,7 @@ export class MeshService {
 
   private automateSoon(): void {
     if (this.stopped || this.automateTimer) return;
-    this.automateTimer = setTimeout(() => {
+    this.automateTimer = later(() => {
       this.automateTimer = null;
       void this.automate();
     }, 300);

@@ -5,6 +5,7 @@ import { encodeFrame, FrameReader, MAX_FRAME, PROVEN_MAX_FRAME } from "./frames.
 import { deviceIdFor } from "./ids.js";
 import type { Channel, PeerMessage } from "./mesh.js";
 import { certificateFingerprint, type TlsIdentity } from "./tlsIdentity.js";
+import { cancel, every, later } from "./timers.js";
 import * as v from "./validate.js";
 import { activeDevice, type WorkspaceState } from "./workspace.js";
 
@@ -128,7 +129,7 @@ export class Wire {
     if (this.promoted || this.closed) return;
     this.promoted = true;
     this.reader.setLimit(MAX_FRAME);
-    this.timer = setInterval(() => {
+    this.timer = every(() => {
       const now = performance.now();
       if (now - this.lastHeard > SILENCE_LIMIT_MS) return this.close("timeout");
       if (now - this.lastSent > PING_EVERY_MS) this.write({ t: "ping" });
@@ -165,7 +166,7 @@ export class Wire {
   close(reason: string): void {
     if (this.closed) return;
     this.closed = true;
-    if (this.timer) clearInterval(this.timer);
+    cancel(this.timer);
     this.socket.destroy();
     for (const resolve of this.drains) resolve();
     this.drains.clear();
@@ -250,13 +251,13 @@ export class PeerServer {
       if (settled) return;
       settled = true;
       this.unauthenticated--;
-      clearTimeout(deadline);
+      cancel(deadline);
       if (reason) {
         wire.close(reason);
         this.onReject(reason, address);
       }
     };
-    let deadline = setTimeout(() => finish("auth_timeout"), AUTH_TIMEOUT_MS);
+    let deadline = later(() => finish("auth_timeout"), AUTH_TIMEOUT_MS);
     wire.onClose((reason) => finish(reason));
     wire.onMessage((raw) => {
       if (settled || authenticated) return;
@@ -286,13 +287,13 @@ export class PeerServer {
         }
         // A joining device: it keeps the small frames, its place in the limited count and a fresh deadline until its
         // join makes it a member and the session starts.
-        clearTimeout(deadline);
-        deadline = setTimeout(() => finish("join_timeout"), AUTH_TIMEOUT_MS);
+        cancel(deadline);
+        deadline = later(() => finish("join_timeout"), AUTH_TIMEOUT_MS);
         // A member we don't know yet has shown it holds our record: its catch-up may take longer than a join (the mesh
         // still drops one that stops making progress).
         const caughtUp = () => {
-          clearTimeout(deadline);
-          deadline = setTimeout(() => finish("join_timeout"), CATCH_UP_MS);
+          cancel(deadline);
+          deadline = later(() => finish("join_timeout"), CATCH_UP_MS);
         };
         this.onPeer(wire.link(device, "in", true, undefined, () => finish(), caughtUp));
       } catch {
@@ -314,11 +315,11 @@ export function dial(config: TransportConfig, host: string, port: number, expect
     const fail = (reason: string) => {
       if (settled) return;
       settled = true;
-      clearTimeout(deadline);
+      cancel(deadline);
       socket.destroy();
       reject(new Error(reason));
     };
-    const deadline = setTimeout(() => fail("auth_timeout"), AUTH_TIMEOUT_MS);
+    const deadline = later(() => fail("auth_timeout"), AUTH_TIMEOUT_MS);
     // No CA: we check the exact certificate ourselves, right below, before writing anything.
     const socket = tls.connect({ host, port, minVersion: "TLSv1.3", rejectUnauthorized: false, checkServerIdentity: () => undefined });
     socket.once("error", () => fail("connect_failed"));
@@ -343,7 +344,7 @@ export function dial(config: TransportConfig, host: string, port: number, expect
             if (acceptor !== expect.device || !device || !verify(device.sign, "peer-auth-ok", authBytes("ok", ekm, config.deviceId, acceptor, tag), sig)) return fail("auth_signature");
           }
           settled = true;
-          clearTimeout(deadline);
+          cancel(deadline);
           // Dialled by address only: who answered is checked by the caller, against the record (see unverifiedAcceptor).
           resolve({ ...wire.link(acceptor, "out", false, expect ? undefined : { device: acceptor, fingerprint, ekm, sig }), endpoint: { host, port } });
         } catch {
