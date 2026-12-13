@@ -107,11 +107,18 @@ describe("the panel and leaving", () => {
     expect(f.svc.renameRoom).toHaveBeenCalledWith("r1", "Plans 2027");
   });
 
-  it("warns before leaving on the last computer of a room's managers, naming the rooms", () => {
-    const svc: any = { isLastAdminDevice: () => false, roomsLeftUnmanaged: (deviceId: string) => (deviceId === "d0" ? ["r1"] : []), roomName: (roomId: string) => (roomId === "r1" ? "Plans" : null), me: { deviceId: "d0" } };
+  it("warns before leaving on the last computer of a room's managers, naming the rooms, or on one with open invites", () => {
+    const invites = { i1: { dev: "d1" }, i2: { dev: "d0", used: "d9" } };
+    const svc: any = { isMember: () => true, isLastAdminDevice: () => false, roomsLeftUnmanaged: (deviceId: string) => (deviceId === "d0" ? ["r1"] : []), roomName: (roomId: string) => (roomId === "r1" ? "Plans" : null), me: { deviceId: "d0" }, node: { chain: { state: { invites } } } };
     expect(leaveWarning(svc)).toContain('the last computer of the managers of "Plans"');
     expect(leaveWarning({ ...svc, roomsLeftUnmanaged: () => [] })).not.toContain("managers of");
-    expect(leaveWarning(null)).not.toContain("managers of");
+    expect(leaveWarning(svc)).not.toContain("Invites made on this computer");
+    // An invite this computer made that isn't used yet (its user's next computer, say) dies with it.
+    const open = { ...svc, node: { chain: { state: { invites: { ...invites, i3: { dev: "d0" } } } } } };
+    expect(leaveWarning(open)).toContain("Invites made on this computer that haven't been used yet stop working");
+    // Not open here, or out already: only this computer's data goes, and nothing is said about the others.
+    expect(leaveWarning(null)).toContain("network share");
+    expect(leaveWarning({ ...open, isMember: () => false })).toBe("This deletes the workspace data and this computer's keys from this vault. Your files stay.");
   });
 });
 

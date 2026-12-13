@@ -10,6 +10,7 @@ import {
   Discovery,
   every,
   foldJoinInto,
+  forgetCachedKeys,
   formatInviteLink,
   INDEX_DOC,
   later,
@@ -100,6 +101,7 @@ export interface RoomInfo {
   /** Decrypted name, or null for rooms this device can't read. */
   name: string | null;
   role: Role | undefined;
+  /** The people in it, removed ones left out (the record keeps their role there). */
   members: Record<string, Role>;
   epochs: number;
   /** A manager of the room still has a computer in the workspace (else no one can change its members any more). */
@@ -108,7 +110,7 @@ export interface RoomInfo {
 
 export class MeshServiceError extends Error {}
 
-/** Leaving now would lose work or leave this computer listed (see MeshService.signOff); nothing was changed. */
+/** Leaving now would lose work or leave this computer listed (see MeshService.signOff); nothing changed, or only here. */
 export class NotHandedOver extends MeshServiceError {}
 
 const CLOCK_BEHIND = "This computer's clock is behind the workspace's last change. Check the date and time here (set automatically, if you can), and on the computer that made the last change, then try again.";
@@ -459,12 +461,14 @@ export class MeshService {
     this.saveTimers.clear();
   }
 
-  async stop(): Promise<void> {
+  /** Go offline, having stored the record and what waits (not with `save` false: all of it is deleted next, see forget). */
+  async stop(save = true): Promise<void> {
     this.halt();
     // Closing waits for connections still being let in (until their deadline, seconds): the last saves don't.
     const closed = this.abandonStart();
     let failed: unknown = null;
-    for (const step of [() => this.disk.saveChain(this.node.chain.all()), () => this.disk.saveJoins(this.node.joinEntries()), () => this.saveWraps(), () => this.disk.flush()]) {
+    const steps = [() => this.disk.saveChain(this.node.chain.all()), () => this.disk.saveJoins(this.node.joinEntries()), () => this.saveWraps(), () => this.disk.flush()];
+    for (const step of save ? steps : []) {
       try {
         await step();
       } catch (error) {
@@ -485,12 +489,26 @@ export class MeshService {
    * Take this computer out of the workspace, its work kept: once a computer that can edit each of its rooms holds all
    * this one made there (it passes that on, see RoomReplica.passOnOldWork), this device revokes itself, and waits for a
    * peer to take that in (it drops this device). The only admin's last computer isn't revoked: the record keeps one.
-   * Throws NotHandedOver, having changed nothing, when that can't be done within `waitMs`; `anyway`, goes on all the
-   * same (revoked if a peer is online to hear it). For a device that makes nothing more (its folders stopped).
+   * Throws NotHandedOver when that can't be done within `waitMs` (nothing changed), or when no peer took the revocation
+   * in (it goes out when this computer connects again); `anyway`, goes on all the same (revoked if a peer is online to
+   * hear it). For a device that makes nothing more (its folders stopped).
    */
   async signOff(anyway = false, waitMs = 15_000): Promise<void> {
     if (!this.isMember()) return;
+    const me = this.settings.deviceId;
     const revoke = !this.isLastAdminDevice();
+    // Signed on top of the record itself: a computer whose joining isn't recorded yet can't revoke itself.
+    const listed = () => activeDevice(this.node.chain.state, me) !== null;
+    const pause = (ms: number) => new Promise<void>((resolve) => later(() => resolve(), ms));
+    if (!anyway) {
+      // Work of people who may no longer write that this computer holds, maybe alone (another computer that left handed
+      // it over to this one): passed on as this one's own first, so it is handed over with the rest. A pass under way
+      // finishes first.
+      for (const replica of this.replicas.values()) {
+        await replica.passOnOldWork(false);
+        await replica.passOnOldWork(true);
+      }
+    }
     const unkept = () =>
       [...this.replicas]
         .filter(([roomId, replica]) => {
@@ -498,8 +516,7 @@ export class MeshService {
           return replica.hasUnsent() || (holders !== null && !holders.some((device) => replica.writes(device)));
         })
         .map(([roomId]) => roomId);
-    const heard = () => !revoke || (this.node.recordCompared && this.connectedDevices().length > 0);
-    const pause = (ms: number) => new Promise<void>((resolve) => later(() => resolve(), ms));
+    const heard = () => !revoke || (listed() && this.node.recordCompared && this.connectedDevices().length > 0);
     const start = Date.now();
     let asked = 0;
     let next = 0;
@@ -511,30 +528,39 @@ export class MeshService {
         throw new NotHandedOver(
           rooms.length > 0
             ? `Your latest changes in ${rooms.join(", ")} haven't reached another computer that can edit there yet: none is online, or they're still being sent. If you leave now, what the others don't have yet stays only in this computer's files.`
-            : "No other computer of the workspace is online to hear that this one leaves. If you leave now, the others keep listing it until an admin revokes it."
+            : !listed()
+              ? "This computer's joining isn't recorded in the workspace yet: that takes the computer of an admin, or of whoever invited you, being online. If you leave now, the others keep listing this computer until an admin revokes it."
+              : "No other computer of the workspace is online to hear that this one leaves. If you leave now, the others keep listing it until an admin revokes it."
         );
       }
-      // Once all of it can go out, each peer asks for what it lacks of ours and says what it holds; three times at most
-      // (all a peer answers at once).
+      // Once all of it can go out, each peer asks for what it lacks of ours and says what it holds: three times over the
+      // wait at most (a peer answers three at once, then one every half minute), later ones for a peer still catching up.
       if (asked < 3 && now >= next && !this.node.hasUnpersisted()) {
         this.node.compareNow();
-        next = now + 2_000 * ++asked;
+        asked++;
+        next = now + 5_000;
       }
       await pause(200);
     }
     const peers = this.connectedDevices();
-    if (!revoke || peers.length === 0) return;
-    await this.revokeDevice(this.settings.deviceId);
+    if (!revoke || !listed() || peers.length === 0) return;
+    await this.revokeDevice(me);
     // A peer that takes the revocation in drops this device at once (and tells the others): one is enough.
     const until = Date.now() + 10_000;
-    while (peers.every((device) => this.connectedDevices().includes(device)) && Date.now() < until) await pause(100);
+    while (peers.every((device) => this.connectedDevices().includes(device))) {
+      if (Date.now() >= until) throw new NotHandedOver("The other computers haven't confirmed yet that this one leaves. Cancel and keep Obsidian open, and they are told when they next connect to it. If you leave anyway, they may keep listing it until an admin revokes it.");
+      await pause(100);
+    }
   }
 
   /** Leave on this device: stop, and delete the workspace data and this device's keys. */
   async forget(): Promise<void> {
-    await this.stop();
+    // Nothing is stored first, as all of it goes: a file in use for a moment can't keep this computer from leaving.
+    await this.stop(false);
+    this.disk.discard();
     await this.disk.wipe();
     forgetDeviceSecrets(this.deps.secrets, this.deps.settings.scope);
+    forgetCachedKeys();
     this.deps.settings.workspace = null;
     await this.deps.save();
   }
@@ -782,7 +808,8 @@ export class MeshService {
       .filter(([, room]) => !room.deleted)
       .map(([id, room]) => {
         const name = this.roomName(id);
-        return { id, name, role: roleIn(state, id, this.settings.userId), members: { ...room.members }, epochs: room.epochs.length, managed: managed.has(id) };
+        const members = Object.fromEntries(Object.entries(room.members).filter(([userId]) => state.users[userId] && !state.users[userId]!.removed));
+        return { id, name, role: roleIn(state, id, this.settings.userId), members, epochs: room.epochs.length, managed: managed.has(id) };
       });
   }
 
@@ -1073,6 +1100,7 @@ export class MeshService {
         await this.rotateWhereNeeded();
         await this.recordJoins();
         await this.withdrawExpiredInvites();
+        await this.removeDeparted();
       }
       this.collectBlobs();
       this.passOnOldWork();
@@ -1198,6 +1226,25 @@ export class MeshService {
     await this.commit((state) => {
       for (const [inviteId] of expired) delete state.invites[inviteId];
     });
+  }
+
+  /**
+   * People none of whose computers is in the workspace any more (all left or were revoked) can't act again as themselves:
+   * only a computer of theirs can invite another. The lowest online admin computer removes them, so they aren't listed;
+   * not the only manager of a room, which must keep one.
+   */
+  private async removeDeparted(): Promise<void> {
+    const state = this.state;
+    const admin = (deviceId: string) => {
+      const device = activeDevice(state, deviceId);
+      return device !== null && state.users[device.user]!.admin;
+    };
+    if (!admin(this.settings.deviceId) || [...this.connectedDevices(), this.settings.deviceId].filter(admin).sort()[0] !== this.settings.deviceId) return;
+    for (const [userId, user] of Object.entries(state.users)) {
+      const devices = Object.values(state.devices).filter((device) => device.user === userId);
+      if (user.removed || devices.length === 0 || devices.some((device) => !device.revoked) || this.roomsOnlyManagedBy(userId).length > 0) continue;
+      await this.removeUser(userId).catch((error: Error) => this.deps.log(`remove ${userId}: ${error.message}`));
+    }
   }
 
   /**

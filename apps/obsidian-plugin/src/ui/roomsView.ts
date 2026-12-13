@@ -3,6 +3,7 @@ import { activeDevice, roleIn } from "@vault-rooms/secure";
 import type VaultRoomsPlugin from "../plugin.js";
 import { deviceLabel, membershipLabels, personLabel } from "./labels.js";
 import { pendingAction } from "./actions.js";
+import { leaveWarning } from "./settingsTab.js";
 import { updateChildren } from "./updateChildren.js";
 import { confirmAction, CreateWorkspaceModal, deleteRoom, InviteModal, JoinModal, LinkModal, MembersModal, NewRoomModal, UNMANAGED } from "./modals.js";
 
@@ -96,7 +97,7 @@ export class RoomsView extends ItemView {
       if (!svc && this.plugin.settingsUnreadable) return;
       if (!svc) {
         buttons.createEl("button", { text: "Leave the workspace on this computer" }).onclick = async () => {
-          if (await confirmAction(this.app, "Leave the workspace", "This deletes the workspace data and this computer's keys from this vault. Your files stay. You can join again with a new invite.\n\nIf this vault is also opened on another computer (a network share, or a synced folder), don't: the data is the other computer's, and Vault Rooms would stop working there. Use a vault of this computer's own instead.", "Leave")) await this.act(() => this.plugin.leaveWorkspace());
+          if (await confirmAction(this.app, "Leave the workspace", leaveWarning(null), "Leave")) await this.act(() => this.plugin.leaveWorkspace());
         };
         return;
       }
@@ -132,7 +133,7 @@ export class RoomsView extends ItemView {
       // Cut off: nothing here would be accepted any more, so offer only the clean-up.
       root.createEl("p", { cls: "vault-rooms-error", text: "This computer is no longer part of the workspace (it was revoked or its user removed). Rooms don't sync any more; their files stay on this computer." });
       root.createEl("button", { text: "Remove the workspace from this computer" }).onclick = async () => {
-        if (await confirmAction(this.app, "Remove the workspace", "This deletes the workspace data and this computer's keys from this vault. Your files stay.", "Remove")) await this.act(() => this.plugin.leaveWorkspace());
+        if (await confirmAction(this.app, "Remove the workspace", leaveWarning(svc), "Remove")) await this.act(() => this.plugin.leaveWorkspace());
       };
       return;
     }

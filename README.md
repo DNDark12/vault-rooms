@@ -59,7 +59,7 @@ Nobody needs to be online at the same time as anyone else for things to work: wh
 - **Read-only rooms:** notes open read-only; a change to a file is put back, with your version kept as a copy on your computer only.
 - **Moving a room's folder** is fine; the room follows it. A room's folder can't go inside another room's folder (such a move is undone).
 - **File types:** notes, canvases, bases, text and data files, PDF, EPUB, Word/Excel/PowerPoint (`.docx`, `.xlsx`, `.pptx`) and OpenDocument files, images, audio, video and ZIP files are shared. Programs, scripts, shortcuts, web pages and documents that can carry macros are not, in either direction, so nobody can plant something that runs when opened.
-- **Leaving:** leaving a room or the workspace stops syncing; your files stay on your computer.
+- **Leaving:** leaving a room stops syncing it. Leaving the workspace on a computer first makes sure another computer has its latest changes, so they stay in the rooms, then takes it out of the workspace; once a person's last computer has left, an admin's computer takes them off the list. Your files stay on your computer either way.
 
 ## Limits
 

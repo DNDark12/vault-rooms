@@ -5,13 +5,21 @@ import type VaultRoomsPlugin from "../plugin.js";
 import { confirmAction, CreateWorkspaceModal, JoinModal } from "./modals.js";
 import { pendingAction } from "./actions.js";
 
-/** What leaving means, with a warning when this is the only computer of the only admin, or of a room's managers. */
+/**
+ * What leaving means: on a computer whose workspace couldn't be opened, or that is out of it already, only its data
+ * here goes. With a warning when this is the only computer of the only admin, or of a room's managers, or it made
+ * invites not used yet.
+ */
 export function leaveWarning(svc: MeshService | null): string {
+  if (!svc) return "This deletes the workspace data and this computer's keys from this vault. Your files stay. You can join again with a new invite.\n\nIf this vault is also opened on another computer (a network share, or a synced folder), don't: the data is the other computer's, and Vault Rooms would stop working there. Use a vault of this computer's own instead.";
+  if (!svc.isMember()) return "This deletes the workspace data and this computer's keys from this vault. Your files stay.";
   const base = "Leave on this computer? Once your latest changes have reached the others, so they stay in the rooms, this computer is taken out of the workspace and its workspace data and keys are deleted here. Your files stay but no longer sync.";
   const warnings: string[] = [];
-  if (svc?.isLastAdminDevice()) warnings.push("You are the workspace's only admin, and this is your only computer in it, so it stays listed: after you leave, nobody can invite people, remove anyone or change the workspace's settings. Make someone else an admin first.");
-  const orphaned = svc ? svc.roomsLeftUnmanaged(svc.me.deviceId).map((roomId) => `"${svc.roomName(roomId) ?? roomId}"`) : [];
+  if (svc.isLastAdminDevice()) warnings.push("You are the workspace's only admin, and this is your only computer in it, so it stays listed: after you leave, nobody can invite people, remove anyone or change the workspace's settings. Make someone else an admin first.");
+  const orphaned = svc.roomsLeftUnmanaged(svc.me.deviceId).map((roomId) => `"${svc.roomName(roomId) ?? roomId}"`);
   if (orphaned.length) warnings.push(`This is the last computer of the managers of ${orphaned.join(", ")}: after you leave, no one can change their members any more (an admin could only delete them). Make someone else a manager there first.`);
+  // Revoking a computer withdraws the invites it made: one for this person's next computer among them.
+  if (Object.values(svc.node.chain.state.invites).some((invite) => invite.dev === svc.me.deviceId && invite.used === undefined)) warnings.push("Invites made on this computer that haven't been used yet stop working when it leaves. If one is for another computer of yours, join with that computer first.");
   return [base, ...warnings].join("\n\n");
 }
 

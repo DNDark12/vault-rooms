@@ -359,16 +359,20 @@ export default class VaultRoomsPlugin extends Plugin {
 
   private async leaveNow(anyway: boolean): Promise<void> {
     if (this.settingsUnreadable) throw new Error(SETTINGS_UNREADABLE);
+    // Turned off while a leave waited for the others: the workspace's files may be the next instance's by now.
+    if (this.unloaded) throw new Error("Vault Rooms was turned off meanwhile, so nothing more was done.");
     const service = this.service;
     await this.stopFolders();
     try {
       await service?.signOff(anyway);
     } catch (error) {
-      // Nothing changed: the workspace goes on here, as after Try again.
+      // Not done (nothing changed, or this computer only says it left): the workspace goes on here, as after Try again.
       await this.stopService().catch((stopError: Error) => console.debug(`Vault Rooms: stopping: ${stopError.message}`));
-      await this.startNow();
+      if (!this.unloaded) await this.startNow();
       throw error;
     }
+    // Turned off meanwhile: the next start finds this computer out of the workspace, and offers to remove it here.
+    if (this.unloaded) return;
     this.service = null;
     // Also when the workspace couldn't be opened at all (keys missing, record damaged).
     try {

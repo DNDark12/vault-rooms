@@ -235,6 +235,19 @@ describe("a room's folder on this computer", () => {
     expect(plugin.settings.mesh.workspace).not.toBeNull();
   });
 
+  it("does nothing more of a leave once Vault Rooms was turned off meanwhile", async () => {
+    const { plugin } = setup("Team", ["Team"]);
+    plugin.editors.unbindAll = () => {};
+    const forget = vi.fn(async () => {});
+    plugin.service.forget = forget;
+    // Turned off (or updated) while the leave waited for the others: the next instance may be using the files already.
+    plugin.service.signOff = async () => void ((plugin as unknown as { unloaded: boolean }).unloaded = true);
+    await plugin.leaveWorkspace();
+    expect(forget).not.toHaveBeenCalled();
+    await expect(plugin.leaveWorkspace(true)).rejects.toThrow("turned off");
+    expect(plugin.settings.mesh.workspace).not.toBeNull();
+  });
+
   it("lets go of a service whose stop failed, so that Try again starts a new one", async () => {
     const { plugin } = setup("Team", ["Team"]);
     plugin.editors.unbindAll = () => {};
