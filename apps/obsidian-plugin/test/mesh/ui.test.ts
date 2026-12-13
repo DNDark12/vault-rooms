@@ -53,6 +53,31 @@ describe("the panel and leaving", () => {
     expect(root.querySelectorAll("button").map((button) => button.textContent)).toContain("Create a workspace");
   });
 
+  it("tells open invites apart by the rooms they grant, and counts one member as one person", () => {
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", globalThis);
+    const f = fixture();
+    f.svc.roomName = (roomId: string) => (roomId === "r1" ? "Plans" : null);
+    const soon = Date.now() + 3 * 86_400_000;
+    f.state.invites = {
+      i1: { by: "u0", dev: "d0", key: "k", expires: soon, rooms: { r1: "write" } },
+      i2: { by: "u0", dev: "d0", key: "k", expires: soon, rooms: { r1: "read", r9: "write" } },
+      i3: { by: "u0", dev: "d0", key: "k", expires: soon, rooms: {} },
+      i4: { by: "u0", dev: "d0", key: "k", expires: soon, rooms: {}, forUser: "u0" }
+    };
+    f.updateRoom({ id: "r1", name: "Plans", role: "manage", managed: true, members: { u0: "manage" } });
+    const view = new RoomsView({} as any, f.plugin);
+    const root = view.contentEl as unknown as UiElement;
+    (view as any).render();
+    const text = root.textContent;
+    expect(text).toContain("You manage · 1 person · Team");
+    expect(text).toContain("New person · Plans (can edit) · by Person 0");
+    expect(text).toContain("New person · Plans (can read), a room you aren't in (can edit) · by Person 0");
+    expect(text).toContain("New person · no rooms · by Person 0");
+    expect(text).toContain("Another computer · by Person 0");
+    expect(root.querySelectorAll("button").map((button) => button.getAttribute("aria-label"))).toContain("Withdraw the invite by Person 0: Plans (can edit)");
+  });
+
   it("offers no new workspace while the settings can't be read, which would be saved over the one they name, and says why", () => {
     vi.stubGlobal("document", doc);
     const plugin: any = { service: null, serviceError: "Vault Rooms' settings (data.json in its plugin folder) are there but can't be read", settingsUnreadable: true, settings: { mesh: { workspace: null } } };

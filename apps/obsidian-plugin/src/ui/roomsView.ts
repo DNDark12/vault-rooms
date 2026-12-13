@@ -157,7 +157,8 @@ export class RoomsView extends ItemView {
       const title = row.createDiv({ cls: "vault-rooms-room-title" });
       setIcon(title.createSpan({ cls: "vault-rooms-icon" }), "folder-lock");
       title.createSpan({ text: room.name ?? (room.role ? "Waiting for the room key…" : `A room you aren't in (${room.id.slice(1, 5)})`) });
-      row.createDiv({ cls: "vault-rooms-muted", text: `${room.role ? `You ${ROLE_LABEL[room.role]}` : "You aren't in it"} · ${Object.keys(room.members).length} people${folder ? ` · ${folder}` : hidden.has(room.id) ? " · not shown in this vault" : ""}` });
+      const people = Object.keys(room.members).length;
+      row.createDiv({ cls: "vault-rooms-muted", text: `${room.role ? `You ${ROLE_LABEL[room.role]}` : "You aren't in it"} · ${people} ${people === 1 ? "person" : "people"}${folder ? ` · ${folder}` : hidden.has(room.id) ? " · not shown in this vault" : ""}` });
       if (!room.managed) row.createDiv({ cls: "vault-rooms-error", text: UNMANAGED });
       if (missing) row.createDiv({ cls: "vault-rooms-muted", text: "Part of this room can't be read here yet: it needs a room key from a member's computer, and arrives when one of them is online." });
       if (health?.syncing) row.createDiv({ cls: "vault-rooms-muted", text: `Syncing… ${count(health.syncing, "file")} to go.` });
@@ -238,10 +239,12 @@ It is the last computer of the managers of ${orphaned.join(", ")}: no one could 
         const row = root.createDiv({ cls: "vault-rooms-invite" });
         const by = label(invite.by);
         const hours = Math.ceil((invite.expires - Date.now()) / 3_600_000);
-        row.createSpan({ text: `${invite.forUser ? "Another computer" : "New person"} · by ${by} · ${hours <= 0 ? "expired" : `expires in ${hours < 48 ? `${hours} h` : `${Math.round(hours / 24)} days`}`}` });
         const granted = Object.keys(invite.rooms);
+        // What it grants, so one of several open invites can be told apart (and the right one withdrawn).
+        const grants = invite.forUser ? "" : granted.length ? granted.map((roomId) => `${svc.roomName(roomId) ?? "a room you aren't in"} (${ROLE_LABEL[invite.rooms[roomId]!]})`).join(", ") : "no rooms";
+        row.createSpan({ text: `${invite.forUser ? "Another computer" : "New person"}${grants ? ` · ${grants}` : ""} · by ${by} · ${hours <= 0 ? "expired" : `expires in ${hours < 48 ? `${hours} h` : `${Math.round(hours / 24)} days`}`}` });
         const managesGranted = granted.length > 0 && granted.every((roomId) => roleIn(state, roomId, svc.me.userId) === "manage");
-        if (svc.isAdmin() || invite.by === svc.me.userId || managesGranted) row.createEl("button", { text: "Withdraw", cls: "vault-rooms-small", attr: { "aria-label": `Withdraw the invite by ${by}` } }).onclick = () => this.act(() => svc.withdrawInvite(inviteId));
+        if (svc.isAdmin() || invite.by === svc.me.userId || managesGranted) row.createEl("button", { text: "Withdraw", cls: "vault-rooms-small", attr: { "aria-label": `Withdraw the invite by ${by}${grants ? `: ${grants}` : ""}` } }).onclick = () => this.act(() => svc.withdrawInvite(inviteId));
       }
     }
 

@@ -60,10 +60,11 @@ export class UiElement {
   empty() { for (const child of [...this.childNodes]) this.removeChild(child); }
   focus() { doc.activeElement = this; }
   setSelectionRange(start: number, end: number) { this.selectionStart = start; this.selectionEnd = end; }
-  createEl(tag: string, options: { text?: string; cls?: string } = {}) {
+  createEl(tag: string, options: { text?: string; cls?: string; attr?: Record<string, string> } = {}) {
     const element = new UiElement(tag);
     if (options.text) element.textContent = options.text;
     if (options.cls) element.addClass(options.cls);
+    for (const [name, value] of Object.entries(options.attr ?? {})) element.setAttribute(name, value);
     this.insertBefore(element, null);
     return element;
   }
