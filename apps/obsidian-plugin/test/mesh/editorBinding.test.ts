@@ -40,6 +40,23 @@ describe("binding an editor", () => {
     expect(letGo).toEqual(["r/f"]);
   });
 
+  it("keeps the cursor where it is when the editor shows an older version than the shared note", () => {
+    const doc = new Y.Doc();
+    doc.getText("content").insert(0, "a\nb!\nc\n");
+    const target = { roomId: "r", fileId: "f", ytext: doc.getText("content"), readOnly: false, complete: true, fromShared: () => true, presence: { facade: () => ({ destroy() {} }) } } as unknown as BindTarget;
+    const bindings = new EditorBinding(() => target, () => {}, () => {});
+    // The file (what the editor shows) lags someone's typing; the cursor is on the last line.
+    const view = {
+      state: EditorState.create({ doc: "a\nb\nc\n", selection: { anchor: 5 }, extensions: [bindings.extension()] }),
+      dispatch(spec: TransactionSpec) { this.state = this.state.update(spec).state; }
+    };
+    bindings.sync([{ path: "Team/Plan.md", view: view as unknown as EditorView, disk: "a\nb\nc\n" }]);
+    expect(bindings.isBound("r", "f")).toBe(true);
+    expect(view.state.doc.toString()).toBe("a\nb!\nc\n");
+    expect(view.state.selection.main.head).toBe(6);
+    bindings.unbindAll(); doc.destroy();
+  });
+
   it("replaces what the editor shows only when nothing in it can be lost", () => {
     const synced = createHash("sha256").update("old\n").digest("base64url");
     const fromShared = (hash: string) => hash === synced;

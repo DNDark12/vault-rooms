@@ -3013,9 +3013,10 @@ describe("room folder", () => {
     c.replica.refreshKeys();
     await c.folder.start();
     await s.settle();
-    // Rae's computer goes away; Cy saves a new version, whose index entry Ana's disk can't store.
+    // Rae's computer goes away; Cy saves a new version, whose index entry Ana's disk can't store (the attachment
+    // itself is stored).
     toRae.cut();
-    a.node.persist = () => Promise.reject(new Error("disk full"));
+    a.node.persist = (env) => (env.k === "b" ? Promise.resolve() : Promise.reject(new Error("disk full")));
     await c.vault.writeBytes("Team/plan.pdf", new Uint8Array([2, 2, 2]));
     await s.settle();
     expect([...a.vault.files.get("Team/plan.pdf")!]).toEqual([2, 2, 2]);
@@ -6003,6 +6004,32 @@ describe("room folder, an editor letting go", () => {
       expect(copies(pc.vault)).toEqual([]);
       expect(text(pc.vault, "Team/Plan.md")).toBe("base\nAna 1\nAna 2\nAna 3\n");
     }
+  });
+
+  it("keeps what was typed just before quitting when it couldn't be stored: the editor's last save is a change made here", async () => {
+    const { s, a, c, link } = await pair({ "Plan.md": "base\n" });
+    const [id] = [...c.replica.files().keys()];
+    // Cy types and quits at once; the typing can't be stored (its log in use, say), so it hasn't gone out either.
+    c.bound.add(id!);
+    c.node.persist = () => Promise.reject(new Error("EBUSY"));
+    c.replica.edit(id!, (doc) => doc.getText("content").insert(5, "typed\n"));
+    await s.settle();
+    c.bound.delete(id!);
+    c.folder.editorLetGo(id!);
+    await c.folder.stop();
+    link.cut();
+    // Obsidian's last save of the editor, made as it quits, after the folder stopped.
+    c.vault.silently("Team/Plan.md", "base\ntyped\n");
+    // The next start: the typing is in no store, only in the file, and must not be written over.
+    const again = s.make(s.cy, "Team", c.vault);
+    again.saved.state = c.saved.state;
+    s.net.link(again.node, a.node);
+    await s.settle();
+    again.replica.refreshKeys();
+    await again.folder.start();
+    await s.settle();
+    await s.settle();
+    for (const pc of [a, again]) expect(text(pc.vault, "Team/Plan.md")).toBe("base\ntyped\n");
   });
 
   it("still keeps a change made after the editor let go, and doesn't take a save that never came for one", async () => {

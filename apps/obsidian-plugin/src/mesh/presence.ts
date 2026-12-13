@@ -1,5 +1,5 @@
 import * as Y from "yjs";
-import { fromUtf8, isId, openEnvelope, sealPresence, utf8, type KeyPair, type PresenceEnvelope, type RoomReplica } from "@vault-rooms/secure";
+import { cancel, every, fromUtf8, isId, later, openEnvelope, sealPresence, utf8, type KeyPair, type PresenceEnvelope, type RoomReplica, type Timer } from "@vault-rooms/secure";
 
 /**
  * Cursors of other people in a room's notes. A cursor travels as a presence envelope: encrypted with the room key,
@@ -72,21 +72,23 @@ const MAX_AUTHORS = 2_000;
 export class RoomPresence {
   private remote = new Map<string, Map<number, Remote>>();
   private facades = new Map<string, Set<AwarenessFacade>>();
-  private pending = new Map<string, { clientId: number; cursor: LiveCursor | null; timer: ReturnType<typeof setTimeout> }>();
+  private pending = new Map<string, { clientId: number; cursor: LiveCursor | null; timer: Timer }>();
   private lastSent = new Map<string, { clientId: number; cursor: LiveCursor | null; at: number }>();
-  private sweeper: ReturnType<typeof setInterval>;
+  private sweeper: Timer;
 
   constructor(private readonly deps: RoomPresenceDeps) {
-    this.sweeper = setInterval(() => this.sweep(), 5_000);
+    // Kept on time while Obsidian is minimized (see every): else our cursor, sent again only about once a minute then,
+    // would come and go for the others.
+    this.sweeper = every(() => this.sweep(), 5_000);
     (this.sweeper as { unref?: () => void }).unref?.();
   }
 
   destroy(): void {
-    clearInterval(this.sweeper);
+    cancel(this.sweeper);
     // What is queued goes now: a cursor taken away as the room stops here is gone for the others at once, not after
     // their sweep.
     for (const [fileId, { clientId, cursor, timer }] of this.pending) {
-      clearTimeout(timer);
+      cancel(timer);
       try {
         this.publishNow(fileId, clientId, cursor);
       } catch {
@@ -122,12 +124,18 @@ export class RoomPresence {
   /** @internal Queue my cursor for a note; at most one message per ~60 ms. */
   send(fileId: string, clientId: number, cursor: LiveCursor | null): void {
     const existing = this.pending.get(fileId);
-    if (existing) {
-      existing.clientId = clientId;
+    if (existing?.clientId === clientId) {
       existing.cursor = cursor;
       return;
     }
-    const timer = setTimeout(() => {
+    if (existing) {
+      // The note bound anew (another Y.Doc, another client id): what the last binding queued, its cursor taken away say,
+      // goes first, or the others would show that cursor until it went stale.
+      cancel(existing.timer);
+      this.pending.delete(fileId);
+      this.publishNow(fileId, existing.clientId, existing.cursor);
+    }
+    const timer = later(() => {
       const entry = this.pending.get(fileId);
       this.pending.delete(fileId);
       if (entry) this.publishNow(fileId, entry.clientId, entry.cursor);

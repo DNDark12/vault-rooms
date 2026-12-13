@@ -2,7 +2,7 @@ import { Compartment, EditorState, Prec, Transaction, type Annotation, type Exte
 import { EditorView, keymap, ViewPlugin } from "@codemirror/view";
 import * as Y from "yjs";
 import { yCollab, yUndoManagerKeymap } from "y-codemirror.next";
-import { reconcileYTextWithDiskText } from "../crdtReconcile.js";
+import { changedMiddle, reconcileYTextByLines } from "../crdtReconcile.js";
 import type { AwarenessFacade, RoomPresence } from "./presence.js";
 import { normalizeNote, sha } from "./roomPaths.js";
 
@@ -185,7 +185,7 @@ export class EditorBinding {
     let shared = target.ytext.toString();
     if (shared.includes("\r")) {
       if (target.readOnly) return true; // left unbound: a reader can't fix the shared text
-      reconcileYTextWithDiskText(target.ytext, normalizeNote(shared), "editor");
+      reconcileYTextByLines(target.ytext, normalizeNote(shared), "editor");
       shared = target.ytext.toString();
     }
     const now = view.state.doc.toString();
@@ -197,7 +197,8 @@ export class EditorBinding {
     const extension: Extension = [WHOLE_CHARACTERS, SHARED_UNDO, yCollab(target.ytext, facade, { undoManager: undo }), target.readOnly ? READ_ONLY : []];
     try {
       view.dispatch({
-        ...(now === shared ? {} : { changes: { from: 0, to: now.length, insert: shared } }),
+        // Only what differs is replaced: a cursor (and the scroll) elsewhere in the note stays where it is.
+        ...(now === shared ? {} : { changes: changedMiddle(now, shared) }),
         effects: this.compartment.reconfigure(extension)
       });
     } catch {

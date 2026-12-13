@@ -23,4 +23,13 @@ describe("labels", () => {
     expect(deviceLabel(state, `d${"X".repeat(42)}`)).not.toBe(deviceLabel(state, `d${"Y".repeat(42)}`));
     expect(deviceLabel(state, `d${"Z".repeat(42)}`)).toBe('"Laptop" of Ana');
   });
+
+  it("tell apart names that only look alike: an invisible character or a compatibility form added", () => {
+    const fake = `u${"D".repeat(22)}`;
+    const lookalike = { ...state, users: { ...state.users, [fake]: { name: "Ana\u00ad", admin: false } } } as WorkspaceState;
+    expect(personLabel(lookalike, ana)).toMatch(/^Ana \(/);
+    expect(personLabel(lookalike, fake)).toMatch(/^Ana\u00ad \(/);
+    const wide = { ...state, users: { ...state.users, [fake]: { name: "\uff21na", admin: false } } } as WorkspaceState;
+    expect(personLabel(wide, ana)).toMatch(/^Ana \(/);
+  });
 });

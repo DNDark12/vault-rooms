@@ -1,68 +1,6 @@
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { computeTextDiff, mergeLines, reconcileYTextByLines, reconcileYTextWithDiskText } from "./crdtReconcile.js";
-
-/** Reconstructs the target text from a diff's ops, so tests can assert correctness without
- *  depending on any particular (equally-valid) minimal edit script - only that applying the script
- *  actually reproduces the target text. */
-function applyDiff(ops: ReturnType<typeof computeTextDiff>): string {
-  let result = "";
-  for (const op of ops) {
-    if (op.op !== "delete") {
-      result += op.text;
-    }
-  }
-  return result;
-}
-
-describe("computeTextDiff", () => {
-  it("takes two texts too large to compare as one change, cheaply", () => {
-    const a = "a".repeat(2_000);
-    const b = "b".repeat(2_000);
-    expect(computeTextDiff(a, b)).toEqual([
-      { op: "delete", text: a },
-      { op: "insert", text: b }
-    ]);
-  });
-
-  it("returns no ops for identical strings (except a single equal op for non-empty text)", () => {
-    expect(computeTextDiff("", "")).toEqual([]);
-    expect(computeTextDiff("same", "same")).toEqual([{ op: "equal", text: "same" }]);
-  });
-
-  it("captures a pure insertion", () => {
-    const ops = computeTextDiff("hello", "hello world");
-    expect(applyDiff(ops)).toBe("hello world");
-  });
-
-  it("captures a pure deletion", () => {
-    const ops = computeTextDiff("hello world", "hello");
-    expect(applyDiff(ops)).toBe("hello");
-  });
-
-  it("captures a replacement in the middle", () => {
-    const ops = computeTextDiff("the cat sat", "the dog sat");
-    expect(applyDiff(ops)).toBe("the dog sat");
-  });
-
-  it("captures two separately-edited regions without collapsing them into one big replacement", () => {
-    const oldText = "AAAA middle BBBB";
-    const newText = "XXXX middle YYYY";
-    const ops = computeTextDiff(oldText, newText);
-    expect(applyDiff(ops)).toBe(newText);
-    // A real multi-region diff keeps "middle" as a shared equal op distinct from the two edited
-    // regions - a naive whole-span replacement would instead emit one delete + one insert covering
-    // everything including "middle".
-    expect(ops.some((op) => op.op === "equal" && op.text.includes("middle"))).toBe(true);
-  });
-
-  it("falls back to a coarse (but still correct) delete+insert for a pathologically large differing region", () => {
-    const oldText = "a".repeat(2000);
-    const newText = "b".repeat(2000);
-    const ops = computeTextDiff(oldText, newText);
-    expect(applyDiff(ops)).toBe(newText);
-  });
-});
+import { changedMiddle, mergeLines, reconcileYTextByLines } from "./crdtReconcile.js";
 
 describe("reconcileYTextByLines", () => {
   /** Reconcile `from` to `to`; returns the result and the update it made. */
@@ -121,64 +59,13 @@ describe("reconcileYTextByLines", () => {
   });
 });
 
-describe("reconcileYTextWithDiskText", () => {
-  function docWithText(initial: string): { doc: Y.Doc; text: Y.Text } {
-    const doc = new Y.Doc();
-    const text = doc.getText("content");
-    if (initial) text.insert(0, initial);
-    return { doc, text };
-  }
+describe("changedMiddle", () => {
+  const apply = (a: string, { from, to, insert }: ReturnType<typeof changedMiddle>) => a.slice(0, from) + insert + a.slice(to);
 
-  it("is a no-op when disk text already matches - does not grow the update log", () => {
-    const { doc, text } = docWithText("hello world");
-    const before = Y.encodeStateAsUpdate(doc);
-
-    const changed = reconcileYTextWithDiskText(text, "hello world", null);
-
-    expect(changed).toBe(false);
-    expect(text.toString()).toBe("hello world");
-    expect(Y.encodeStateAsUpdate(doc)).toEqual(before);
-  });
-
-  it("applies a disk-side edit made while no doc was bound", () => {
-    const { text } = docWithText("hello world");
-
-    const changed = reconcileYTextWithDiskText(text, "hello CRDT world", null);
-
-    expect(changed).toBe(true);
-    expect(text.toString()).toBe("hello CRDT world");
-  });
-
-  it("preserves a concurrent remote edit made on another peer while reconciling a local disk change", () => {
-    const { doc: docA, text: textA } = docWithText("shared start");
-    const docB = new Y.Doc();
-    Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA));
-    const textB = docB.getText("content");
-
-    // Peer A reconciles a local disk edit (offline) ...
-    reconcileYTextWithDiskText(textA, "shared start + offline edit", null);
-    // ... while peer B makes its own remote edit concurrently.
-    textB.insert(textB.length, " + remote edit");
-
-    // Reconnect: relay each side's full state to the other (mirrors the Phase 0.3 spike).
-    const RELAY_ORIGIN = Symbol("relay");
-    Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA), RELAY_ORIGIN);
-    Y.applyUpdate(docA, Y.encodeStateAsUpdate(docB), RELAY_ORIGIN);
-
-    expect(textA.toString()).toBe(textB.toString());
-    expect(textA.toString()).toContain("offline edit");
-    expect(textA.toString()).toContain("remote edit");
-  });
-
-  it("applies origin tagging so the caller can distinguish reconcile-driven updates from other origins", () => {
-    const { doc, text } = docWithText("hello");
-    const origins: unknown[] = [];
-    doc.on("update", (_update: Uint8Array, origin: unknown) => origins.push(origin));
-
-    const LOCAL_ORIGIN = Symbol("local-reconcile");
-    reconcileYTextWithDiskText(text, "hello world", LOCAL_ORIGIN);
-
-    expect(origins).toEqual([LOCAL_ORIGIN]);
+  it("replaces only what differs", () => {
+    expect(changedMiddle("a\nb\nc\n", "a\nb!\nc\n")).toEqual({ from: 3, to: 3, insert: "!" });
+    expect(changedMiddle("same", "same")).toEqual({ from: 4, to: 4, insert: "" });
+    expect(changedMiddle("", "new")).toEqual({ from: 0, to: 0, insert: "new" });
   });
 
   // Deterministic PRNG (mulberry32) so a failure is reproducible - the seed is printed on failure
@@ -221,29 +108,22 @@ describe("reconcileYTextWithDiskText", () => {
       ["\u{1F600}\u{1F601}", "\u{1F600}\u{1F602}"],
       ["תכנית 👍", "תכנית 👎"]
     ] as const) {
-      const local = new Y.Doc();
-      const text = local.getText("content");
-      text.insert(0, before);
-      const remote = new Y.Doc();
-      Y.applyUpdate(remote, Y.encodeStateAsUpdate(local));
-      local.on("update", (update: Uint8Array) => Y.applyUpdate(remote, update));
-      reconcileYTextWithDiskText(text, after, "disk");
-      expect(text.toString()).toBe(after);
-      expect(remote.getText("content").toString()).toBe(after);
+      const change = changedMiddle(before, after);
+      expect(apply(before, change)).toBe(after);
+      // Neither end falls between the two halves of a pair.
+      for (const at of [change.from, change.to]) expect(/[\uDC00-\uDFFF]/.test(before[at] ?? "") && /[\uD800-\uDBFF]/.test(before[at - 1] ?? "")).toBe(false);
     }
   });
 
   const FIXED_SEED = 424242;
 
-  it(`converges to the exact target text across randomized reconciles (fixed seed ${FIXED_SEED})`, () => {
+  it(`turns one text into the other across randomized edits (fixed seed ${FIXED_SEED})`, () => {
     const rand = mulberry32(FIXED_SEED);
     try {
       let current = randomText(rand, 20);
-      const { text } = docWithText(current);
       for (let iteration = 0; iteration < 200; iteration++) {
         const next = mutate(rand, current);
-        reconcileYTextWithDiskText(text, next, null);
-        expect(text.toString()).toBe(next);
+        expect(apply(current, changedMiddle(current, next))).toBe(next);
         current = next;
       }
     } catch (error) {

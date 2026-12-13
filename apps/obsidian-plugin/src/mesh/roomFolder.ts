@@ -567,13 +567,13 @@ export class RoomFolder {
   /**
    * An editor let go of a note (closed, switched to reading view, Obsidian stopping) while Obsidian may still save what
    * it showed: the shared text, so that save is no change made here (see Known.echo). Not while the note's own edits
-   * aren't all out (held back, or waiting for a key): those still count as changed here.
+   * aren't all out (held back, waiting for a key, or not stored yet, as when quitting): those still count as changed here.
    */
   editorLetGo(id: string): void {
     this.shown.delete(id);
     const known = this.known.get(id);
     const replica = this.o.replica;
-    if (this.stopped || !known || this.heldBack.has(id) || replica.entry(id)?.kind !== "md" || replica.hasUnsent(id) || !replica.isComplete(id)) return;
+    if (this.stopped || !known || this.heldBack.has(id) || replica.entry(id)?.kind !== "md" || replica.hasUnsent(id) || replica.hasUnstored([id]) || !replica.isComplete(id)) return;
     const hash = this.sharedHash(id);
     if (hash === known.hash || hash === known.echo) return;
     this.setKnown(id, { ...known, echo: hash });

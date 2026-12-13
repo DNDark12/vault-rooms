@@ -1,9 +1,9 @@
 import type * as Y from "yjs";
 
 /**
- * Putting a note's text from disk into the shared text as small edits: the common prefix and suffix are trimmed, then
- * the middle is diffed (LCS, by code points or by lines), capped by MAX_DIFF_CELLS (past it, the middle is replaced
- * whole: still correct, only coarser). Hand-rolled, so the bundle carries no diff dependency; see crdtReconcile.test.ts.
+ * Putting a note's text from disk into the shared text as small edits: the lines both versions start and end with are
+ * left alone, and the middle is diffed by lines (LCS), capped by MAX_DIFF_CELLS (past it, the middle is replaced whole:
+ * still correct, only coarser). Hand-rolled, so the bundle carries no diff dependency; see crdtReconcile.test.ts.
  */
 
 export type DiffOp = { op: "equal" | "delete" | "insert"; text: string };
@@ -22,7 +22,7 @@ function isLowSurrogate(unit: number): boolean {
   return unit >= 0xdc00 && unit <= 0xdfff;
 }
 
-/** One op per element of `a` and `b` (code points, or lines); past MAX_DIFF_CELLS, all of `a` out and all of `b` in. */
+/** One op per element of `a` and `b` (lines); past MAX_DIFF_CELLS, all of `a` out and all of `b` in. */
 function lcsOps(a: string[], b: string[]): DiffOp[] {
   const n = a.length;
   const m = b.length;
@@ -67,86 +67,19 @@ function lcsOps(a: string[], b: string[]): DiffOp[] {
   return ops;
 }
 
-function coalesce(ops: DiffOp[]): DiffOp[] {
-  const coalesced: DiffOp[] = [];
-  for (const op of ops) {
-    const last = coalesced[coalesced.length - 1];
-    if (last && last.op === op.op) {
-      last.text += op.text;
-    } else {
-      coalesced.push({ ...op });
-    }
-  }
-  return coalesced;
-}
-
-/** Computes a minimal (or, for pathologically large differing regions, a coarser but still correct)
- *  edit script turning `a` into `b`. Exported standalone so it can be unit-tested independent of
- *  Yjs/Y.Text. */
-export function computeTextDiff(a: string, b: string): DiffOp[] {
-  if (a === b) {
-    return a ? [{ op: "equal", text: a }] : [];
-  }
-  // Too large to diff: all of `a` out and all of `b` in, whole (one op per code point would cost a lot here).
-  if (a.length * b.length > MAX_DIFF_CELLS) return [...(a ? [{ op: "delete" as const, text: a }] : []), ...(b ? [{ op: "insert" as const, text: b }] : [])];
-  // By code points (not UTF-16 units), so an edit never splits a surrogate pair (an emoji, say) in two.
-  return coalesce(lcsOps(Array.from(a), Array.from(b)));
-}
-
 /**
- * Reconciles a Y.Text's content with independently-obtained `diskText` by computing a diff and
- * applying it as Yjs operations tagged with `origin`, inside a single transaction. Trims the common
- * prefix/suffix first (as the spike did - the cheap, common "single edit region" case), then runs
- * `computeTextDiff` on whatever's left in the middle, so multiple separately-edited regions are each
- * captured as their own minimal insert/delete rather than being flattened into one big replacement.
- *
- * Returns `false` (and applies nothing) when `diskText` already matches the Y.Text's current
- * content - the "restart with unchanged disk is a no-op" property the Phase 0.3 spike verified must
- * hold, otherwise every reconcile would spuriously grow the update log with a delete+reinsert of
- * content that never actually changed.
+ * What differs between two texts: the part of `a` between what both start and end with (`from` to `to`), and what `b`
+ * has there instead. Never cuts a character outside the BMP (an emoji, say) in two.
  */
-export function reconcileYTextWithDiskText(ytext: Y.Text, diskText: string, origin: unknown): boolean {
-  const oldText = ytext.toString();
-  if (oldText === diskText) {
-    return false;
-  }
-
+export function changedMiddle(a: string, b: string): { from: number; to: number; insert: string } {
+  const most = Math.min(a.length, b.length);
   let prefix = 0;
-  const maxPrefix = Math.min(oldText.length, diskText.length);
-  while (prefix < maxPrefix && oldText[prefix] === diskText[prefix]) {
-    prefix++;
-  }
-  // Never cut a surrogate pair (an emoji, say) in two: half of one can't be stored or sent.
-  if (prefix > 0 && isHighSurrogate(oldText.charCodeAt(prefix - 1))) prefix--;
-
+  while (prefix < most && a.charCodeAt(prefix) === b.charCodeAt(prefix)) prefix++;
+  if (prefix > 0 && isHighSurrogate(a.charCodeAt(prefix - 1))) prefix--;
   let suffix = 0;
-  const maxSuffix = Math.min(oldText.length, diskText.length) - prefix;
-  while (suffix < maxSuffix && oldText[oldText.length - 1 - suffix] === diskText[diskText.length - 1 - suffix]) {
-    suffix++;
-  }
-  if (suffix > 0 && isLowSurrogate(oldText.charCodeAt(oldText.length - suffix))) suffix--;
-
-  const oldMid = oldText.slice(prefix, oldText.length - suffix);
-  const newMid = diskText.slice(prefix, diskText.length - suffix);
-  const ops = computeTextDiff(oldMid, newMid);
-
-  const apply = (): void => {
-    let pos = prefix;
-    for (const op of ops) {
-      if (op.op === "equal") {
-        pos += op.text.length;
-      } else if (op.op === "delete") {
-        ytext.delete(pos, op.text.length);
-      } else {
-        ytext.insert(pos, op.text);
-        pos += op.text.length;
-      }
-    }
-  };
-  // Not attached to a doc yet (a bare Y.Text in a unit test): applied directly, as Y.Text's own mutators are then.
-  if (ytext.doc) ytext.doc.transact(apply, origin);
-  else apply();
-  return true;
+  while (suffix < most - prefix && a.charCodeAt(a.length - 1 - suffix) === b.charCodeAt(b.length - 1 - suffix)) suffix++;
+  if (suffix > 0 && isLowSurrogate(a.charCodeAt(a.length - suffix))) suffix--;
+  return { from: prefix, to: a.length - suffix, insert: b.slice(prefix, b.length - suffix) };
 }
 
 /** Lines both start with, and what `b` changed in `a` between those and the lines both end with (see lcsOps). */
@@ -226,8 +159,8 @@ export function mergeLines(base: string, ours: string, theirs: string): string |
 }
 
 /**
- * Like reconcileYTextWithDiskText, for a whole note saved outside the editor (by another program, or a plugin writing
- * a date). Lines are compared by their text, and each changed line is replaced whole: the new line is put in right
+ * A whole note saved outside the editor (by another program, or a plugin writing a date) put into the shared text, as
+ * one transaction tagged `origin` (false, and nothing done, when they are the same). Lines are compared by their text, and each changed line is replaced whole: the new line is put in right
  * before the old, which is then taken out. Yjs remembers what an insertion was put in front of,
  * so each new line stays tied to the line it replaced: two computers that change the same line at the same moment can
  * be told from two changing lines next to each other (see RoomReplica, clashing saves). Lines added or removed touch

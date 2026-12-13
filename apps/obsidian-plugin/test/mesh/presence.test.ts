@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { newRoomKey, newSigningKeyPair, randomId, sealPresence, utf8, type KeyPair } from "@vault-rooms/secure";
+import { fromUtf8, newRoomKey, newSigningKeyPair, openEnvelope, randomId, sealPresence, utf8, type KeyPair } from "@vault-rooms/secure";
 import { founder } from "@vault-rooms/secure/testkit";
 import { RoomPresence } from "../../src/mesh/presence.js";
 
@@ -52,5 +52,22 @@ describe("cursors of others", () => {
     expect(sent).toHaveLength(0);
     presence.destroy();
     expect(sent).toHaveLength(1);
+  });
+
+  it("sends that a binding's cursor went also when the note is bound anew at once (another client id)", () => {
+    const { ws } = founder();
+    const key = newRoomKey();
+    const sent: Array<{ c: number; a: unknown }> = [];
+    const replica = { sealEpoch: () => ({ n: 1, key }), keyFor: () => key, index: new Map() };
+    const presence = new RoomPresence({ workspaceId: ws, roomId: randomId("r"), replica: replica as never, me: newSigningKeyPair(), publish: (env) => void sent.push(JSON.parse(fromUtf8(openEnvelope(env, key)))), userOf: () => null });
+    const fileId = randomId("f");
+    const old = new Y.Doc();
+    presence.detach(presence.facade(fileId, old));
+    // Bound again on a new Y.Doc right away: its first cursor doesn't take the place of the old one's going.
+    const fresh = new Y.Doc();
+    const cursor = { anchor: Y.createRelativePositionFromTypeIndex(fresh.getText("content"), 0), head: Y.createRelativePositionFromTypeIndex(fresh.getText("content"), 0) };
+    presence.send(fileId, fresh.clientID, cursor);
+    presence.destroy();
+    expect(sent.map((payload) => [payload.c, payload.a === null])).toEqual([[old.clientID, true], [fresh.clientID, false]]);
   });
 });
