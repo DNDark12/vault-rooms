@@ -227,6 +227,9 @@ export class MeshNode {
   /** Per room, when this device last added something it made. */
   private madeAt = new Map<string, number>();
   private moment = 0;
+  /** A received attachment that couldn't be stored is asked for again after this (see publish). */
+  private refetchIn = 5_000;
+  private refetchTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     chain: WorkspaceChain,
@@ -421,7 +424,8 @@ export class MeshNode {
    */
   holdersOfMine(room: string): string[] | null {
     const store = this.store;
-    const own = this.madeAt.has(room) || store.docs(room).some((doc) => store.authorsOf(room, doc).includes(this.deviceId)) || store.blobsOf(room).some((blob) => blob.author === this.deviceId);
+    const others = (author: string) => author !== this.deviceId;
+    const own = this.madeAt.has(room) || store.docs(room).some((doc) => !store.allBy(room, doc, others)) || store.blobsOf(room).some((blob) => blob.author === this.deviceId);
     if (!own) return null;
     const since = this.madeAt.get(room) ?? 0;
     return [...(this.sameAs.get(room) ?? [])].filter(([, at]) => at > since).map(([device]) => device);
@@ -600,9 +604,27 @@ export class MeshNode {
     const mine = !from && env.author === this.deviceId;
     if (mine) this.madeAt.set(env.room, ++this.moment);
     if (!mine || !this.persist) this.push(env, from, told);
-    // An attachment received isn't held in memory to be stored again (it can be large): should storing it fail, it is
-    // missing here until Obsidian starts again, and then a peer sends it again.
-    if (!this.persist || (!mine && env.k === "b")) return true;
+    if (!this.persist) return true;
+    if (!mine && env.k === "b") {
+      // An attachment received isn't held in memory to be stored again (it can be large): should storing it fail (a full
+      // disk, say), it no longer counts as held here, so no one counts on this computer for it, and a peer is asked for
+      // it again a while later (longer each time it fails again).
+      const { room, author, id } = env;
+      this.persist(env).then(
+        () => void (this.refetchIn = 5_000),
+        () => {
+          this.store.invalidateBlob(room, author, id, false);
+          if (this.stopped || this.refetchTimer) return;
+          this.refetchTimer = later(() => {
+            this.refetchTimer = null;
+            this.resync();
+          }, this.refetchIn);
+          this.refetchTimer.unref?.();
+          this.refetchIn = Math.min(this.refetchIn * 2, 300_000);
+        }
+      );
+      return true;
+    }
     const key = envelopeKey(env);
     const doc = `${env.room}/${env.k === "b" ? "b" : env.doc}/`;
     if (mine) this.unpersisted.add(key);
@@ -647,8 +669,8 @@ export class MeshNode {
   /** Stop: nothing more is sent, stored or retried (the owner closes the connections). */
   stop(): void {
     this.stopped = true;
-    for (const timer of [this.resyncTimer, this.compareTimer]) cancel(timer);
-    this.resyncTimer = this.compareTimer = null;
+    for (const timer of [this.resyncTimer, this.compareTimer, this.refetchTimer]) cancel(timer);
+    this.resyncTimer = this.compareTimer = this.refetchTimer = null;
   }
 
   /** Whether an envelope made here (or the one with this key, see envelopeKey) is still waiting to be stored, so isn't sent yet. */
@@ -768,6 +790,7 @@ export class PeerSession {
   private branch: { chain: WorkspaceChain; start: number; end: number; hash: string; bytes: number; timer: ReturnType<typeof setTimeout> } | null = null;
   private outbound: Promise<void> = Promise.resolve();
   private queuedSends = 0;
+  private versionsQueued = 0;
   private roomSends = new Map<string, () => Promise<void>>();
   private sendingRooms = false;
   /** Its hello said it reads versions in parts, judged as one branch (see hello); otherwise it gets them as 0.3.6 sends them. */
@@ -829,11 +852,22 @@ export class PeerSession {
       const parts = batches(versions, MAX_ITEMS, PROVEN_MAX_FRAME - (1 << 20), versionBytes);
       // `end` and `hash` only to a side that said it reads them: 0.3.6 drops a message with keys it doesn't know.
       const whole = this.fragments ? { end: last.body.v, hash: versionHash(last) } : {};
+      // A change just made (a computer leaving, say) goes at once, not behind a room's transfer of minutes, unless
+      // versions sent earlier still wait: the record's order is kept.
+      if (parts.length === 1 && this.versionsQueued === 0) {
+        if (!this.closed) this.channel.send({ t: "versions", versions: parts[0]!, ...whole });
+        return;
+      }
+      this.versionsQueued++;
       return this.enqueue(async () => {
-        for (const batch of parts) {
-          if (this.closed) return;
-          this.channel.send({ t: "versions", versions: batch, ...whole });
-          if (this.channel.drained) await this.channel.drained();
+        try {
+          for (const batch of parts) {
+            if (this.closed) return;
+            this.channel.send({ t: "versions", versions: batch, ...whole });
+            if (this.channel.drained) await this.channel.drained();
+          }
+        } finally {
+          this.versionsQueued--;
         }
       });
     }
@@ -1136,7 +1170,7 @@ export class PeerSession {
 
   private sendRoom(room: string): void {
     const store = this.node.store;
-    store.gone(room); // lets go of expired entries (a change) before the cache is looked at
+    const gone = store.gone(room); // lets go of expired entries (a change) before the cache is looked at
     const version = store.roomVersion(room);
     const cached = this.node.summaries.get(room);
     if (cached?.version === version) return this.channel.send(cached.message);
@@ -1151,7 +1185,7 @@ export class PeerSession {
     };
     // Blob keys first: one left out makes the other side send a whole attachment again.
     const blobs: string[] = [];
-    for (const key of [...store.blobKeys(room), ...store.gone(room).map(([key]) => key)]) {
+    for (const key of [...store.blobKeys(room), ...gone.map(([key]) => key)]) {
       if (blobs.length >= 100_000 || !fits(key)) break;
       blobs.push(key);
     }
@@ -1164,10 +1198,13 @@ export class PeerSession {
     const message: PeerMessage = { t: "room", room, docs, blobs };
     // The same for every peer: built once per change of the room, for the few rooms compared last.
     const summaries = this.node.summaries;
+    const entry = { version, message };
     summaries.delete(room);
-    summaries.set(room, { version, message });
-    // Few: each keeps its encoded frame too (see encodeFrame), up to tens of MB for a very large room.
+    summaries.set(room, entry);
+    // Few, and for the comparisons of the moment only (every peer asks after a change), not for the session: each keeps
+    // its encoded frame too (see encodeFrame), up to tens of MB for a very large room.
     if (summaries.size > 4) summaries.delete(summaries.keys().next().value!);
+    later(() => summaries.get(room) === entry && summaries.delete(room), 60_000).unref?.();
     this.channel.send(message);
   }
 

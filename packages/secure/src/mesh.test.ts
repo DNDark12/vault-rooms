@@ -78,7 +78,7 @@ describe("mesh", () => {
     receiving.close("done");
   });
 
-  it("sends versions as 0.3.6 does unless the hello said it reads parts, and live edits past a stuck queue", async () => {
+  it("sends versions as 0.3.6 does unless the hello said it reads parts, and record versions and live edits past a stuck queue", async () => {
     const { chain, ws, ana, cy, roomId, key } = setup();
     const ahead = WorkspaceChain.load(chain.all());
     step(ahead, ana, (state) => { state.name = "later"; });
@@ -89,9 +89,10 @@ describe("mesh", () => {
       const session = nodeFor(ahead, ana).connect({ send: (message) => sent.push(message), drained: () => new Promise(() => {}), close: () => {} }, cy.id);
       session.receive({ t: "hello", ws, head: chain.head.body.v, recent: [[chain.head.body.v, chain.headHash]], ...(items ? { items } : {}) });
       await Promise.resolve();
-      expect(sent.map((message) => message.t)).toEqual(["hello"]);
+      // The record's versions don't wait behind a room's transfer (a computer that leaves is told at once, say).
+      expect(sent.map((message) => message.t)).toEqual(["hello", "versions"]);
       session.send({ t: "push", env: sealUpdate({ ws, room: roomId, n: 1, key, author: ana.sign }, INDEX_DOC, 1, utf8("live")) });
-      expect(sent.map((message) => message.t)).toEqual(["hello", "push"]);
+      expect(sent.map((message) => message.t)).toEqual(["hello", "versions", "push"]);
       session.close("done");
     }
     // The answer itself: no `end` without the hello's say-so (0.3.6 drops a versions message with keys it doesn't know).
@@ -1186,7 +1187,7 @@ describe("mesh", () => {
     expect(Object.values(b.effective().devices).filter((device) => device.user === ana.userId)).toHaveLength(30);
   });
 
-  it("doesn't hold an attachment it received in memory to store it again", async () => {
+  it("doesn't hold an attachment it received in memory to store it again: not stored, it is asked for again, less often each time", async () => {
     vi.useFakeTimers();
     try {
       const { chain, ws, ana, cy, roomId, key } = setup();
@@ -1194,14 +1195,29 @@ describe("mesh", () => {
       const a = nodeFor(chain, ana);
       const c = nodeFor(chain, cy);
       let tries = 0;
-      c.persist = () => (tries++, Promise.reject(new Error("disk full")));
+      let failing = true;
+      c.persist = () => (tries++, failing ? Promise.reject(new Error("disk full")) : Promise.resolve());
       net.link(a, c);
       net.pump();
       a.publish(sealBlob({ ws, room: roomId, n: 1, key, author: ana.sign }, utf8("a large scan")));
       net.pump();
-      await vi.advanceTimersByTimeAsync(600_000);
+      await vi.advanceTimersByTimeAsync(0);
+      // Not stored: it doesn't count as held here, so nobody counts on this computer for it.
+      expect(tries).toBe(1);
+      expect(c.store.blobKeys(roomId)).toHaveLength(0);
+      const wait = async (seconds: number) => {
+        for (let i = 0; i < seconds; i++) {
+          await vi.advanceTimersByTimeAsync(1_000);
+          net.pump();
+        }
+      };
+      // Asked for again a while later, less often each time it fails again (5 s, 10 s, 20 s, … up to 5 minutes).
+      await wait(600);
+      expect(tries).toBeGreaterThan(2);
+      expect(tries).toBeLessThan(10);
+      failing = false;
+      await wait(310);
       expect(c.store.blobKeys(roomId)).toHaveLength(1);
-      expect(tries).toBe(0);
     } finally {
       vi.useRealTimers();
     }

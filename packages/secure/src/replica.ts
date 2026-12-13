@@ -832,7 +832,7 @@ export class RoomReplica {
       return answer;
     };
     // Told by their authors alone, without going through their envelopes: most documents hold no such work.
-    const docs = store.docs(this.roomId).filter((docId) => !store.authorsOf(this.roomId, docId).every(writer) && !this.cantPassOn.has(docId) && due(`doc/${docId}`));
+    const docs = store.docs(this.roomId).filter((docId) => !store.allBy(this.roomId, docId, writer) && !this.cantPassOn.has(docId) && due(`doc/${docId}`));
     const files: Array<[string, BlobRef]> = [];
     for (const [fileId, entry] of this.files()) {
       const blob = entry.blob;

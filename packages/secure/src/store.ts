@@ -377,10 +377,13 @@ export class EnvelopeStore {
     return max;
   }
 
-  /** The authors of a document's envelopes held here (with repeats). */
-  authorsOf(room: string, doc: DocId): string[] {
+  /** Whether every envelope held here for a document is by an author `test` accepts (asked for every document of a room). */
+  allBy(room: string, doc: DocId, test: (author: string) => boolean): boolean {
     const entry = this.docsByRoom.get(room)?.get(doc);
-    return entry ? [...entry.updates.keys(), ...[...entry.snapshots.values()].map((snapshot) => snapshot.author)] : [];
+    if (!entry) return true;
+    for (const author of entry.updates.keys()) if (!test(author)) return false;
+    for (const snapshot of entry.snapshots.values()) if (!test(snapshot.author)) return false;
+    return true;
   }
 
   /** Everything held for a document: snapshots, then updates in clock order per author. */
@@ -501,13 +504,16 @@ export class EnvelopeStore {
     return env;
   }
 
-  /** A damaged cache entry must neither claim to be held nor refuse a replacement as intentionally dropped. */
-  invalidateBlob(room: string, author: string, id: string): void {
+  /**
+   * A damaged cache entry must neither claim to be held nor refuse a replacement as intentionally dropped. `askNow`: a
+   * peer is asked for it at once (else at the next comparison).
+   */
+  invalidateBlob(room: string, author: string, id: string, askNow = true): void {
     if (!this.blob(room, author, id)) return;
     const key = blobKeyOf(author, id);
     this.dropBlobs(room, [key]);
     this.undrop(room, key);
-    this.onMissingBlob?.();
+    if (askNow) this.onMissingBlob?.();
   }
 
   /** Blobs held, as "author/id". */

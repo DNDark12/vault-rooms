@@ -6,6 +6,7 @@ import {
   createPrivateKey,
   createPublicKey,
   diffieHellman,
+  generateKeyPairSync,
   hkdfSync,
   randomBytes as nodeRandomBytes,
   sign as nodeSign,
@@ -42,6 +43,11 @@ const ED25519_SPKI = Buffer.from("302a300506032b6570032100", "hex");
 const X25519_SPKI = Buffer.from("302a300506032b656e032100", "hex");
 
 const keyCache = new Map<string, KeyObject>();
+
+/** Lets go of the keys kept for reuse, private ones included (this device's own, once it leaves a workspace). */
+export function forgetCachedKeys(): void {
+  keyCache.clear();
+}
 
 function cachedKey(cacheKey: string, build: () => KeyObject): KeyObject {
   let key = keyCache.get(cacheKey);
@@ -162,10 +168,9 @@ export function agreementKeyPairFromSecret(secretKey: string): KeyPair {
   return { publicKey: rawPublic(privateKeyFrom(X25519_PKCS8, secretKey, "x")), secretKey };
 }
 
-function sharedSecret(secretKey: string, publicKey: string): Uint8Array {
-  const shared = new Uint8Array(
-    diffieHellman({ privateKey: privateKeyFrom(X25519_PKCS8, secretKey, "x"), publicKey: publicKeyFrom(X25519_SPKI, publicKey, "x") })
-  );
+function sharedSecret(secretKey: string | KeyObject, publicKey: string): Uint8Array {
+  const privateKey = typeof secretKey === "string" ? privateKeyFrom(X25519_PKCS8, secretKey, "x") : secretKey;
+  const shared = new Uint8Array(diffieHellman({ privateKey, publicKey: publicKeyFrom(X25519_SPKI, publicKey, "x") }));
   // A low-order public key yields the all-zero secret; refuse it rather than encrypt under a known key.
   if (shared.every((byte) => byte === 0)) fail("weak_key");
   return shared;
@@ -218,9 +223,11 @@ function boxKey(shared: Uint8Array, epk: string, recipient: string, purpose: str
 }
 
 export function sealToDevice(recipientAgreementKey: string, purpose: string, plaintext: Uint8Array, aad: Uint8Array): SealedBox {
-  const ephemeral = newAgreementKeyPair();
-  const key = boxKey(sharedSecret(ephemeral.secretKey, recipientAgreementKey), ephemeral.publicKey, recipientAgreementKey, purpose);
-  return { epk: ephemeral.publicKey, ...seal(key, plaintext, aad) };
+  // Used once, and not kept for reuse (see cachedKey): kept, it would open the box.
+  const { privateKey } = generateKeyPairSync("x25519");
+  const epk = rawPublic(privateKey);
+  const key = boxKey(sharedSecret(privateKey, recipientAgreementKey), epk, recipientAgreementKey, purpose);
+  return { epk, ...seal(key, plaintext, aad) };
 }
 
 export function openFromDevice(recipient: KeyPair, purpose: string, box: SealedBox, aad: Uint8Array): Uint8Array {
