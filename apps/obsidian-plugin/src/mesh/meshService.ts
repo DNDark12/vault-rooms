@@ -108,6 +108,9 @@ export interface RoomInfo {
 
 export class MeshServiceError extends Error {}
 
+/** Leaving now would lose work or leave this computer listed (see MeshService.signOff); nothing was changed. */
+export class NotHandedOver extends MeshServiceError {}
+
 const CLOCK_BEHIND = "This computer's clock is behind the workspace's last change. Check the date and time here (set automatically, if you can), and on the computer that made the last change, then try again.";
 
 /** Refusals of a change to the record that someone can run into, in words (the rest are bugs or tampering). */
@@ -476,6 +479,55 @@ export class MeshService {
       this.disk.discard();
       throw failed;
     }
+  }
+
+  /**
+   * Take this computer out of the workspace, its work kept: once a computer that can edit each of its rooms holds all
+   * this one made there (it passes that on, see RoomReplica.passOnOldWork), this device revokes itself, and waits for a
+   * peer to take that in (it drops this device). The only admin's last computer isn't revoked: the record keeps one.
+   * Throws NotHandedOver, having changed nothing, when that can't be done within `waitMs`; `anyway`, goes on all the
+   * same (revoked if a peer is online to hear it). For a device that makes nothing more (its folders stopped).
+   */
+  async signOff(anyway = false, waitMs = 15_000): Promise<void> {
+    if (!this.isMember()) return;
+    const revoke = !this.isLastAdminDevice();
+    const unkept = () =>
+      [...this.replicas]
+        .filter(([roomId, replica]) => {
+          const holders = this.node.holdersOfMine(roomId);
+          return replica.hasUnsent() || (holders !== null && !holders.some((device) => replica.writes(device)));
+        })
+        .map(([roomId]) => roomId);
+    const heard = () => !revoke || (this.node.recordCompared && this.connectedDevices().length > 0);
+    const pause = (ms: number) => new Promise<void>((resolve) => later(() => resolve(), ms));
+    const start = Date.now();
+    let asked = 0;
+    let next = 0;
+    while (!anyway && (unkept().length > 0 || !heard())) {
+      const now = Date.now();
+      // With no other computer connected, not the whole wait: one that is online is connected long before.
+      if (now >= start + waitMs || this.stopped || (this.connectedDevices().length === 0 && now >= start + Math.min(waitMs, 3_000))) {
+        const rooms = unkept().map((roomId) => `"${this.roomName(roomId) ?? "a room"}"`);
+        throw new NotHandedOver(
+          rooms.length > 0
+            ? `Your latest changes in ${rooms.join(", ")} haven't reached another computer that can edit there yet: none is online, or they're still being sent. If you leave now, what the others don't have yet stays only in this computer's files.`
+            : "No other computer of the workspace is online to hear that this one leaves. If you leave now, the others keep listing it until an admin revokes it."
+        );
+      }
+      // Once all of it can go out, each peer asks for what it lacks of ours and says what it holds; three times at most
+      // (all a peer answers at once).
+      if (asked < 3 && now >= next && !this.node.hasUnpersisted()) {
+        this.node.compareNow();
+        next = now + 2_000 * ++asked;
+      }
+      await pause(200);
+    }
+    const peers = this.connectedDevices();
+    if (!revoke || peers.length === 0) return;
+    await this.revokeDevice(this.settings.deviceId);
+    // A peer that takes the revocation in drops this device at once (and tells the others): one is enough.
+    const until = Date.now() + 10_000;
+    while (peers.every((device) => this.connectedDevices().includes(device)) && Date.now() < until) await pause(100);
   }
 
   /** Leave on this device: stop, and delete the workspace data and this device's keys. */

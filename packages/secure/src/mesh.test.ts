@@ -127,6 +127,29 @@ describe("mesh", () => {
     expect(next.t === "room" && Object.values(next.docs)[0]!.vv[ana.id]).toBe(2);
   });
 
+  it("knows which peers hold all it made in a room, also one holding more than it does", () => {
+    const { chain, ana, cy, roomId, seal } = setup();
+    const a = nodeFor(chain, ana);
+    expect(a.holdersOfMine(roomId)).toBeNull();
+    const mine = seal(ana, 1, "Ana's");
+    a.publish(mine);
+    expect(a.holdersOfMine(roomId)).toEqual([]);
+    // Cy's computer holds it, and a change of Cy's that Ana's lacks: their digests differ, its room summary tells.
+    const c = nodeFor(chain, cy);
+    c.publish(mine);
+    c.publish(seal(cy, 1, "Cy's"));
+    const sent: PeerMessage[] = [];
+    c.connect({ send: (message) => sent.push(message), close: () => {} }, ana.id).receive({ t: "digests", rooms: {} });
+    const summary = sent.find((message) => message.t === "room")!;
+    const session = a.connect({ send: () => {}, close: () => {} }, cy.id);
+    session.receive(summary);
+    expect(a.holdersOfMine(roomId)).toEqual([cy.id]);
+    // Ana's makes more: held once seen held, not by what Cy's held before.
+    a.publish(seal(ana, 2, "Ana's again"));
+    session.receive(summary);
+    expect(a.holdersOfMine(roomId)).toEqual([]);
+  });
+
   it("passes a push on only to peers that don't have it yet, and encodes it once for all of them", () => {
     const { chain, ana, ben, cy, seal } = setup();
     const node = nodeFor(chain, ben);

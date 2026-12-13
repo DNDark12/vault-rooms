@@ -222,6 +222,11 @@ export class MeshNode {
   private wrapsDigestCache: string | null = null;
   /** @internal Room summaries, shared by the sessions (see PeerSession.sendRoom). */
   readonly summaries = new Map<string, { version: number; message: PeerMessage }>();
+  /** Per room, the devices last seen holding all this one held there, and when (a count shared with madeAt, see holdersOfMine). */
+  private sameAs = new Map<string, Map<string, number>>();
+  /** Per room, when this device last added something it made. */
+  private madeAt = new Map<string, number>();
+  private moment = 0;
 
   constructor(
     chain: WorkspaceChain,
@@ -395,6 +400,33 @@ export class MeshNode {
     this.resyncTimer.unref?.();
   }
 
+  /** Every peer is sent our digests (it asks for what it lacks) and asked for its own (see holdersOfMine), now. */
+  compareNow(): void {
+    for (const session of this.sessions) {
+      session.resync();
+      session.askAgain();
+    }
+  }
+
+  /** @internal `device` holds all this device made in `room`: its digest was ours, or its room summary lacked none of it. */
+  holdsMine(room: string, device: string): void {
+    let seen = this.sameAs.get(room);
+    if (!seen) this.sameAs.set(room, (seen = new Map()));
+    seen.set(device, ++this.moment);
+  }
+
+  /**
+   * The devices known to hold everything this device made in a room: seen holding all it held, at a moment after it
+   * last made something there. Null if it holds nothing it made there (nothing to hand over).
+   */
+  holdersOfMine(room: string): string[] | null {
+    const store = this.store;
+    const own = this.madeAt.has(room) || store.docs(room).some((doc) => store.authorsOf(room, doc).includes(this.deviceId)) || store.blobsOf(room).some((blob) => blob.author === this.deviceId);
+    if (!own) return null;
+    const since = this.madeAt.get(room) ?? 0;
+    return [...(this.sameAs.get(room) ?? [])].filter(([, at]) => at > since).map(([device]) => device);
+  }
+
   pendingJoinRecords(): JoinRecord[] {
     return [...this.joins.values()].map((entry) => entry.join);
   }
@@ -566,6 +598,7 @@ export class MeshNode {
       this.events.rejected?.(`envelope_event:${errorText(error)}`, this.deviceId);
     }
     const mine = !from && env.author === this.deviceId;
+    if (mine) this.madeAt.set(env.room, ++this.moment);
     if (!mine || !this.persist) this.push(env, from, told);
     // An attachment received isn't held in memory to be stored again (it can be large): should storing it fail, it is
     // missing here until Obsidian starts again, and then a peer sends it again.
@@ -623,9 +656,9 @@ export class MeshNode {
     return this.unpersisted.size > 0 && this.unpersisted.has(typeof env === "string" ? env : envelopeKey(env));
   }
 
-  /** Whether an envelope made here for a document (`room/doc/`, see envelopeKey) is still waiting to be stored. */
-  hasUnpersisted(doc: string): boolean {
-    return this.unpersistedDocs.has(doc);
+  /** Whether an envelope made here for a document (`room/doc/`, see envelopeKey; any, without one) is still waiting to be stored. */
+  hasUnpersisted(doc?: string): boolean {
+    return doc === undefined ? this.unpersisted.size > 0 : this.unpersistedDocs.has(doc);
   }
 
   /** Whether an envelope received for a document (`room/doc/`, see envelopeKey) is still waiting to be stored. */
@@ -1091,7 +1124,10 @@ export class PeerSession {
     this.enqueue(async () => {
       for (const room of this.rooms()) {
         if (this.closed) return;
-        if (theirs[room] === this.node.store.digest(room)) continue;
+        if (theirs[room] === this.node.store.digest(room)) {
+          this.node.holdsMine(room, this.remoteDevice);
+          continue;
+        }
         this.sendRoom(room);
         if (this.channel.drained) await this.channel.drained();
       }
@@ -1153,6 +1189,9 @@ export class PeerSession {
     }
     // Envelopes still being stored go out on their own once they are.
     const blobs = store.blobsOf(room).filter((meta) => !theirBlobs.has(`${meta.author}/${meta.id}`));
+    // Busy with others' changes, it may never hold just what this side does: what counts is that it lacks none of ours.
+    const me = this.node.deviceId;
+    if (!missing.some((env) => env.author === me) && !blobs.some((meta) => meta.author === me)) this.node.holdsMine(room, this.remoteDevice);
     const send = async () => {
       await this.sendBatched(missing.filter((env) => !this.node.isUnpersisted(env)));
       if (blobs.length > 0) await this.sendBlobs(room, blobs);

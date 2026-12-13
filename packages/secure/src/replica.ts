@@ -451,9 +451,9 @@ export class RoomReplica {
     return this.waitingDocs.has(docId) || (this.docs.get(docId)?.undecryptable.size ?? 0) > 0;
   }
 
-  /** Whether local edits of a document are waiting for the room's newest key. */
-  hasUnsent(docId: DocId): boolean {
-    return this.unsent.has(docId);
+  /** Whether local edits of a document (of any, without one) are waiting for the room's newest key. */
+  hasUnsent(docId?: DocId): boolean {
+    return docId === undefined ? this.unsent.size > 0 : this.unsent.has(docId);
   }
 
   /** Whether something this device made isn't safely stored yet: any edit of these documents, or these envelopes (by key). */

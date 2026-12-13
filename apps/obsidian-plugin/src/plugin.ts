@@ -349,15 +349,26 @@ export default class VaultRoomsPlugin extends Plugin {
     return this.lifecycle(async () => this.startNow(await MeshService.join(this.deps(), input)));
   }
 
-  /** Leave on this computer: stop syncing and delete the workspace data and this device's keys. Folders stay. */
-  async leaveWorkspace(): Promise<void> {
-    return this.lifecycle(() => this.leaveNow());
+  /**
+   * Leave on this computer: taken out of the workspace once the others hold its work (see MeshService.signOff, which
+   * may throw NotHandedOver: `anyway` to go on), then the workspace data and this device's keys deleted. Folders stay.
+   */
+  async leaveWorkspace(anyway = false): Promise<void> {
+    return this.lifecycle(() => this.leaveNow(anyway));
   }
 
-  private async leaveNow(): Promise<void> {
+  private async leaveNow(anyway: boolean): Promise<void> {
     if (this.settingsUnreadable) throw new Error(SETTINGS_UNREADABLE);
     const service = this.service;
     await this.stopFolders();
+    try {
+      await service?.signOff(anyway);
+    } catch (error) {
+      // Nothing changed: the workspace goes on here, as after Try again.
+      await this.stopService().catch((stopError: Error) => console.debug(`Vault Rooms: stopping: ${stopError.message}`));
+      await this.startNow();
+      throw error;
+    }
     this.service = null;
     // Also when the workspace couldn't be opened at all (keys missing, record damaged).
     try {

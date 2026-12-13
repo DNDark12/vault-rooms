@@ -302,6 +302,56 @@ describe("mesh service", () => {
     expect(ana.membershipEndedBy(roomId)).toBeUndefined();
   });
 
+  it("takes a computer that leaves out of the workspace once the others hold its latest work, which stays in the room", async () => {
+    const ana = await started(await MeshService.create(deps("AnaOff"), { workspaceName: "Team", userName: "Ana", deviceName: "Ana PC" }));
+    const roomId = await ana.createRoom("Plans");
+    const invite = async () => (await ana.createInvite({ [roomId]: "write" })).replace(/p=[^&]*/, `p=127.0.0.1%3A${ana.listeningPort}`);
+    const ben = await started(await MeshService.join(deps("BenOff"), { link: await invite(), userName: "Ben", deviceName: "Ben PC" }));
+    await until(() => ben.replica(roomId)?.keyFor(1) !== undefined && ana.node.chain.state.devices[ben.me.deviceId] !== undefined);
+    // Ben's last change, made just before he leaves, is slow to be stored, so it can't go out yet.
+    const persist = ben.node.persist!;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    ben.node.persist = async (env) => {
+      await held;
+      return persist(env);
+    };
+    const fileId = "f" + "B".repeat(22);
+    const replica = ben.replica(roomId)!;
+    replica.editIndex((files) => files.set(fileId, { path: "Plan.md", kind: "md" }));
+    replica.noteDoc(fileId).getText("content").insert(0, "Ben's plan");
+    const leaving = ben.signOff();
+    // Not out before Ana's computer has it: from then on, it would refuse it.
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(ana.state.devices[ben.me.deviceId]!.revoked).toBeUndefined();
+    release();
+    await leaving;
+    expect(ana.replica(roomId)!.noteText(fileId)).toBe("Ben's plan");
+    await until(() => ana.state.devices[ben.me.deviceId]?.revoked === true);
+    // Cy joins later: what Ben's computer made is refused from it now, so it comes from Ana's, passed on as hers.
+    await (ana as unknown as { automate(): Promise<void> }).automate();
+    const cy = await started(await MeshService.join(deps("CyOff"), { link: await invite(), userName: "Cy", deviceName: "Cy PC" }));
+    await until(() => cy.replica(roomId)?.noteText(fileId) === "Ben's plan", 15_000);
+  }, 30_000);
+
+  it("doesn't take a computer out while no one who can edit its room holds its latest work, and changes nothing", async () => {
+    const ana = await started(await MeshService.create(deps("AnaAway"), { workspaceName: "Team", userName: "Ana", deviceName: "Ana PC" }));
+    const roomId = await ana.createRoom("Plans");
+    const link = (await ana.createInvite({ [roomId]: "write" })).replace(/p=[^&]*/, `p=127.0.0.1%3A${ana.listeningPort}`);
+    const ben = await started(await MeshService.join(deps("BenAway"), { link, userName: "Ben", deviceName: "Ben PC" }));
+    await until(() => ben.replica(roomId)?.keyFor(1) !== undefined && ana.node.chain.state.devices[ben.me.deviceId] !== undefined);
+    // Ana's computer is off when Ben writes, and leaves.
+    await ana.stop();
+    services.splice(services.indexOf(ana), 1);
+    await until(() => ben.connectedDevices().length === 0);
+    ben.replica(roomId)!.noteDoc("f" + "C".repeat(22)).getText("content").insert(0, "Ben's draft");
+    await expect(ben.signOff(false, 1_000)).rejects.toThrow(/"Plans".*stays only in this computer's files/);
+    expect(ben.state.devices[ben.me.deviceId]!.revoked).toBeUndefined();
+    // Anyway, with no one to hear it: nothing is recorded.
+    await ben.signOff(true);
+    expect(ben.state.devices[ben.me.deviceId]!.revoked).toBeUndefined();
+  });
+
   it("hands out a new room key at once when it came while keys were being handed out, not at the next round", async () => {
     const ana = await started(await MeshService.create(deps("AnaBusy"), { workspaceName: "Team", userName: "Ana", deviceName: "Ana PC" }));
     const roomId = await ana.createRoom("Plans");

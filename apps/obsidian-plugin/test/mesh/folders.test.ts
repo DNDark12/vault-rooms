@@ -14,6 +14,7 @@ vi.mock("obsidian", async (original) => {
 
 import { INDEX_DOC } from "@vault-rooms/secure";
 import VaultRoomsPlugin from "../../src/plugin.js";
+import { NotHandedOver } from "../../src/mesh/meshService.js";
 import { RoomFolder } from "../../src/mesh/roomFolder.js";
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -204,6 +205,7 @@ describe("a room's folder on this computer", () => {
       if (busy) throw new Error("EBUSY: data.json in use");
       saved++;
     };
+    plugin.service.signOff = async () => {};
     // As MeshService.forget ends: the workspace forgotten, then its settings saved.
     plugin.service.forget = async () => {
       plugin.settings.mesh.workspace = null;
@@ -214,6 +216,23 @@ describe("a room's folder on this computer", () => {
     busy = false;
     for (const run of timers.splice(0)) run();
     await vi.waitFor(() => expect(saved).toBe(1));
+  });
+
+  it("goes on with the workspace here when leaving can't hand this computer's work over yet, deleting nothing", async () => {
+    const { plugin } = setup("Team", ["Team"]);
+    plugin.editors.unbindAll = () => {};
+    plugin.service.signOff = async () => {
+      throw new NotHandedOver("not yet");
+    };
+    plugin.service.stop = async () => {};
+    const forget = vi.fn(async () => {});
+    plugin.service.forget = forget;
+    const started = vi.fn(async () => {});
+    plugin.startNow = started;
+    await expect(plugin.leaveWorkspace()).rejects.toThrow("not yet");
+    expect(forget).not.toHaveBeenCalled();
+    expect(started).toHaveBeenCalledTimes(1);
+    expect(plugin.settings.mesh.workspace).not.toBeNull();
   });
 
   it("lets go of a service whose stop failed, so that Try again starts a new one", async () => {

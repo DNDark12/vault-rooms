@@ -1,15 +1,15 @@
 import { Notice, PluginSettingTab, Setting, type App } from "obsidian";
 import { cleanName, parseAddress } from "@vault-rooms/secure";
-import { PORT_SPAN, type MeshService } from "../mesh/meshService.js";
+import { NotHandedOver, PORT_SPAN, type MeshService } from "../mesh/meshService.js";
 import type VaultRoomsPlugin from "../plugin.js";
 import { confirmAction, CreateWorkspaceModal, JoinModal } from "./modals.js";
 import { pendingAction } from "./actions.js";
 
 /** What leaving means, with a warning when this is the only computer of the only admin, or of a room's managers. */
 export function leaveWarning(svc: MeshService | null): string {
-  const base = "Leave on this computer? Others keep working; this computer stops syncing, and its workspace data and keys are deleted. Your files stay.";
+  const base = "Leave on this computer? Once your latest changes have reached the others, so they stay in the rooms, this computer is taken out of the workspace and its workspace data and keys are deleted here. Your files stay but no longer sync.";
   const warnings: string[] = [];
-  if (svc?.isLastAdminDevice()) warnings.push("You are the workspace's only admin, and this is your only computer in it: after you leave, nobody can invite people, remove anyone or change the workspace's settings. Make someone else an admin first.");
+  if (svc?.isLastAdminDevice()) warnings.push("You are the workspace's only admin, and this is your only computer in it, so it stays listed: after you leave, nobody can invite people, remove anyone or change the workspace's settings. Make someone else an admin first.");
   const orphaned = svc ? svc.roomsLeftUnmanaged(svc.me.deviceId).map((roomId) => `"${svc.roomName(roomId) ?? roomId}"`) : [];
   if (orphaned.length) warnings.push(`This is the last computer of the managers of ${orphaned.join(", ")}: after you leave, no one can change their members any more (an admin could only delete them). Make someone else a manager there first.`);
   return [base, ...warnings].join("\n\n");
@@ -136,14 +136,28 @@ export class RoomsSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Leave the workspace on this computer")
-      .setDesc("Deletes the workspace data and this computer's keys from this vault. Your files stay but no longer sync. To join again you need a new invite.")
+      .setDesc("Takes this computer out of the workspace once your latest changes have reached the others, and deletes its workspace data and keys from this vault. Your files stay but no longer sync. To join again you need a new invite.")
       .addButton((button) =>
         button
           .setButtonText("Leave")
           .setWarning()
           .onClick(async () => {
             if (!(await confirmAction(this.app, "Leave the workspace", leaveWarning(svc), "Leave"))) return;
-            await pendingAction(() => this.plugin.leaveWorkspace(), button, () => this.display());
+            const leave = async () => {
+              const progress = new Notice("Leaving: making sure the others have your latest changes…", 0);
+              let problem: NotHandedOver | null = null;
+              try {
+                await this.plugin.leaveWorkspace();
+              } catch (error) {
+                if (!(error instanceof NotHandedOver)) throw error;
+                problem = error;
+              } finally {
+                progress.hide();
+              }
+              // Leaving now would lose work, or leave this computer listed: said, and done only if still wanted.
+              if (problem && (await confirmAction(this.app, "Leave anyway?", problem.message, "Leave anyway"))) await this.plugin.leaveWorkspace(true);
+            };
+            await pendingAction(leave, button, () => this.display());
           })
       );
   }
