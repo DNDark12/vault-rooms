@@ -1416,6 +1416,7 @@ export default class VaultRoomsPlugin extends Plugin {
 
   /** Pulls files hidden by the old policy and retries held writes. */
   private resumeUnblockedRoom(roomId: string): void {
+    this.crdtSessionManager?.resumeRoom(roomId);
     this.roomCoordinators.get(roomId)?.retryPending();
     this.syncSocket?.refreshRoom(roomId);
   }

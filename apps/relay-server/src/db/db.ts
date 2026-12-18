@@ -11,6 +11,7 @@ import {
   writeFileSync
 } from "node:fs";
 import { isV01Schema, runMigrations } from "./migrations.js";
+import { recordLegacyDeleteOrigins } from "./legacyDeleteOrigins.js";
 import {
   inspectSqlJsDatabaseBytes,
   openSqlJsDb,
@@ -32,6 +33,12 @@ export async function openRelayDb(dbPath: string, locator?: SqlJsLocator): Promi
   try {
     db.pragma("foreign_keys = ON");
     runMigrations(db);
+    if (dbPath !== ":memory:") {
+      const backupPath = `${dbPath}.bak-v1`;
+      await recordLegacyDeleteOrigins(db, async inspect => existsSync(backupPath)
+        ? inspectSqlJsDatabaseBytes(readFileSync(backupPath), inspect, locator)
+        : undefined);
+    }
     await db.flush();
     return db;
   } catch (error) {

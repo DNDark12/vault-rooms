@@ -491,6 +491,36 @@ describe("CrdtSessionManager - bidirectional handshake and outbound recovery", (
     expect(harness.sent.some((message) => message.type === "crdt_sync_step1")).toBe(true);
   });
 
+  it("sends edits made while a room blocked the note once it is unblocked, without a reconnect", async () => {
+    let blocked = false;
+    const harness = createHarness({ isPathBlocked: (_roomId, relativePath) => blocked && relativePath === "Board.md" });
+    harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }, { relativePath: "Other.md", crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", "Board.md");
+    await harness.manager.ensureSession("room_1", "Other.md");
+    harness.manager.bindToEditor("room_1", "Board.md");
+    blocked = true;
+    harness.sent.length = 0;
+    session.doc.transact(() => session.ytext.insert(0, "typed while blocked"), null);
+    expect(harness.sent.some((message) => message.type === "crdt_update")).toBe(false);
+    // Still blocked: nothing to resume.
+    harness.manager.resumeRoom("room_1");
+    expect(harness.sent.filter((message) => message.type === "crdt_sync_step1").map((message) => message.relativePath)).toEqual(["Other.md"]);
+
+    blocked = false;
+    harness.sent.length = 0;
+    harness.manager.resumeRoom("room_1");
+    harness.manager.resumeRoom("room_2");
+    expect(harness.sent.filter((message) => message.type === "crdt_sync_step1").map((message) => message.relativePath).sort()).toEqual(["Board.md", "Other.md"]);
+    await ack(harness, {
+      type: "crdt_sync_step1", roomId: "room_1", relativePath: "Board.md", epoch: 0,
+      stateVector: Buffer.from(Y.encodeStateVector(new Y.Doc())).toString("base64")
+    });
+    const reply = harness.sent.find((message) => message.type === "crdt_sync_step2") as Extract<SyncClientMessage, { type: "crdt_sync_step2" }>;
+    const relay = new Y.Doc();
+    Y.applyUpdate(relay, Buffer.from(reply.update, "base64"));
+    expect(relay.getText(CRDT_TEXT_KEY).toString()).toBe("typed while blocked");
+  });
+
   it("does not reconnect-handshake a live session whose old path is protected by the operation journal", async () => {
     let protectedByJournal = false;
     const harness = createHarness({

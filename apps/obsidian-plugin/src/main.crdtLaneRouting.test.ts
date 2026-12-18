@@ -207,6 +207,7 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
       ensureSession,
       forgetLocalDelete,
       renameSession,
+      resumeRoom: vi.fn(),
       isSessionOpen: vi.fn().mockReturnValue(false),
       hasKnownDocument: (_roomId: string, relativePath: string) => knownDocuments.has(relativePath)
     } as unknown as CrdtSessionManager;
@@ -401,6 +402,7 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
     });
     await plugin.refreshRooms({ notify: false });
     expect(refreshRoom).toHaveBeenCalledWith("room_1");
+    expect(internals.crdtSessionManager.resumeRoom).toHaveBeenCalledWith("room_1");
     await vi.waitFor(() => expect(roomState.pendingCrdtTextPaths).toEqual([]));
     expect(ensureSession).toHaveBeenCalledWith("room_1", path, { brandNewNote: false });
     expect(roomState.files[path]?.dirty).toBe(false);

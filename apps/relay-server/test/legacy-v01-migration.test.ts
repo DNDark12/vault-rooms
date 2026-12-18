@@ -36,6 +36,42 @@ describe("v0.1 database migration", () => {
     }
   });
 
+  it("never gives a baseline to a note whose history cannot prove where it came from", async () => {
+    const db = await openSqlJsDb(":memory:");
+    try {
+      db.exec(LEGACY_V01_SCHEMA);
+      seedLegacyV01Data(db);
+      db.exec(`
+        insert into files values ('file_b', 'room_a', 'moved.md', 'file', 'markdown', 1, 'sha-b', 5, null, 'usr_owner', '2026-01-12', '2026-01-12');
+        insert into file_versions values ('ver_b', 'file_b', 1, 'sha-b', 5, 'blob_a', 'usr_owner', '2026-01-12');
+      `);
+      runMigrations(db);
+      // Back to a 0.2.x relay: it migrated v0.1 rows without any file audit and recorded no baselines.
+      db.exec("delete from audit_events where action = 'file.legacy_delete_baseline'; delete from server_meta where key = 'legacy_delete_baselines'");
+      const repo = new RelayRepository(db);
+      const actor = { roomId: "room_a", actorUserId: "usr_owner" };
+      // Edited under 0.2: the log shows the edit, not the creation.
+      const edited = repo.writeFile({ ...actor, relativePath: "note.md", baseVersion: 1, content: "edited" });
+      // Renamed under 0.2, then another note revived the tombstone left at the old name.
+      repo.renameFile({ ...actor, oldRelativePath: "moved.md", relativePath: "elsewhere.md" });
+      const reused = repo.writeFile({ ...actor, relativePath: "moved.md", baseVersion: 0, content: "replacement" });
+      runMigrations(db);
+
+      const baselines = db.prepare("select resource_id from audit_events where action = 'file.legacy_delete_baseline'").all();
+      expect(baselines).toEqual([]);
+      // An old journal replay reads the version by name, so an exact match here may belong to the replacement.
+      expect(() => repo.deleteFile({ ...actor, relativePath: "moved.md", baseVersion: reused.version, legacyDelete: true }))
+        .toThrow(expect.objectContaining({ code: "VERSION_CONFLICT" }));
+      expect(repo.getFile(actor.roomId, "moved.md")).toMatchObject({ deleted_at: null });
+      // Same history shape, so the edited v0.1 note is refused too; guarded deletes still remove it.
+      expect(() => repo.deleteFile({ ...actor, relativePath: "note.md", baseVersion: edited.version, legacyDelete: true }))
+        .toThrow(expect.objectContaining({ code: "VERSION_CONFLICT" }));
+      expect(repo.deleteFile({ ...actor, relativePath: "note.md", baseVersion: edited.version }).version).toBe(edited.version + 1);
+    } finally {
+      await db.close();
+    }
+  });
+
   it("preserves shares-only v0.1 rows when no rooms table exists", async () => {
     const db = await openSqlJsDb(":memory:");
     db.exec(`${LEGACY_V01_SCHEMA}

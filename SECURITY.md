@@ -107,7 +107,12 @@ per-path ACL checks.
   origin and a path the relay can verify has never been reused. Only live editing may have advanced the
   version since the client last saw it. A reused path requires a guard even if the request supplies the
   current version, because old journal replay can fetch the version of a different note by name.
-  Guarded requests without an identity must match the tracked version. The plugin sends ordinary Markdown
+  For a v0.1 note with only later edits in the audit log, the relay can establish origin from its matching
+  `.bak-v1` archive. Missing or unverifiable archive evidence leaves the legacy delete refused.
+  Guarded requests without an identity must match the tracked version. When that fails for a live note
+  tracked before the plugin saved identities, the plugin retries with the legacy request, so the relay's
+  history check decides. Notes whose history starts after their creation (v0.1 rows edited under 0.2) get
+  no baseline, because a note revived at a reused name has the same history. The plugin sends ordinary Markdown
   deletes only after the relay's hello reports `guardedMarkdownDeletes`. Until then, deletes stay pending in
   every room because the saved live-editing mode may be stale. The plugin retries after a room snapshot.
 - **A journal entry names files, and is not encrypted at rest.** See "Token storage" below - the same `data.json`

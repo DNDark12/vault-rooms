@@ -813,7 +813,47 @@ describe("ordinary Markdown deletes", () => {
     }, "peer");
     expect(await vault.exists("Shared/Note.md")).toBe(false);
     await engine.pushLocalDelete(room, "Note.md");
-    expect(remove).toHaveBeenCalledWith("room", "Note.md", 4, { identity: hasIdentity ? identity : undefined });
+    expect(remove.mock.calls[0]).toEqual(["room", "Note.md", 4, { identity: hasIdentity ? identity : undefined }]);
+  });
+
+  function preIdentityDelete(crdtEnabled: boolean | undefined, ...results: Array<Error | "ok">) {
+    const api = new FakeApi();
+    const remove = vi.spyOn(api, "deleteFile");
+    for (const result of results) {
+      if (result === "ok") remove.mockResolvedValueOnce({ ok: true, relativePath: "Note.md", version: 5 });
+      else remove.mockRejectedValueOnce(result);
+    }
+    const engine = new VaultSyncEngine(new FakeVaultAdapter(), api);
+    const room: MountedRoomState = { roomId: "room", mountPath: "Shared", crdtEnabled, files: {
+      "Note.md": { serverVersion: 4, serverSha256: "sha", localSha256: "sha", dirty: false, localDeleted: true }
+    } };
+    return { engine, room, remove };
+  }
+  const conflict = () => Object.assign(new Error("changed"), { code: "VERSION_CONFLICT" });
+
+  it.each([true, undefined])("falls back to the relay's history check when live edits moved a pre-identity note on (live: %s)", async (crdtEnabled) => {
+    const { engine, room, remove } = preIdentityDelete(crdtEnabled, conflict(), "ok");
+    await engine.pushLocalDelete(room, "Note.md");
+    // First the tracked version itself, then the unguarded request the relay matches against the note's history.
+    expect(remove.mock.calls).toEqual([["room", "Note.md", 4, { identity: undefined }], ["room", "Note.md", 4]]);
+    expect(room.files["Note.md"]).toBeUndefined();
+  });
+
+  it("keeps the tracked-version check alone outside live editing, and when the history check refuses too", async () => {
+    const plain = preIdentityDelete(false, conflict());
+    await expect(plain.engine.pushLocalDelete(plain.room, "Note.md")).rejects.toMatchObject({ code: "CRDT_DELETE_TARGET_CHANGED" });
+    expect(plain.remove).toHaveBeenCalledTimes(1);
+
+    const live = preIdentityDelete(true, conflict(), conflict());
+    await expect(live.engine.pushLocalDelete(live.room, "Note.md")).rejects.toMatchObject({ code: "CRDT_DELETE_TARGET_CHANGED" });
+    expect(live.remove).toHaveBeenCalledTimes(2);
+    expect(live.room.files["Note.md"]).toBeUndefined();
+
+    // A note with a saved identity never drops it for the unguarded request.
+    const identified = preIdentityDelete(true, conflict());
+    identified.room.files["Note.md"]!.fileIdentity = { fileId: "note", epoch: 1 };
+    await expect(identified.engine.pushLocalDelete(identified.room, "Note.md")).rejects.toMatchObject({ code: "CRDT_DELETE_TARGET_CHANGED" });
+    expect(identified.remove.mock.calls).toEqual([["room", "Note.md", 4, { identity: { fileId: "note", epoch: 1 } }]]);
   });
 
   async function trackedDelete(crdtEnabled: boolean | undefined, guarded: { value: boolean }) {

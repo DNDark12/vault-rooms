@@ -790,7 +790,15 @@ export class VaultSyncEngine {
       }
       // No fresh read by name here: the tracked version or identity belongs to the removed local note.
       try {
-        await this.api.deleteFile(room.roomId, trackedPath, current.serverVersion, { identity: current.fileIdentity });
+        try {
+          await this.api.deleteFile(room.roomId, trackedPath, current.serverVersion, { identity: current.fileIdentity });
+        } catch (error) {
+          // Tracked before identities were saved: live edits may have moved the version on. The unguarded
+          // request has the relay match the tracked version against the note's own history, and it refuses
+          // whenever that history cannot rule out a replacement.
+          if (current.fileIdentity || room.crdtEnabled === false || (error as { code?: unknown } | null)?.code !== "VERSION_CONFLICT") throw error;
+          await this.api.deleteFile(room.roomId, trackedPath, current.serverVersion);
+        }
       } catch (error) {
         const code = (error as { code?: unknown } | null)?.code;
         if ((code === "FILE_DELETED" || code === "NOT_FOUND") && room.files[trackedPath] === current) {

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname } from "node:path";
 import { clearTimeout as clearNodeTimeout, setTimeout as setNodeTimeout } from "node:timers";
 import initSqlJs, { type Database as SqlJsDatabase, type SqlJsStatic } from "sql.js";
+import { inspectSqlJsImage, normalizeParams } from "./sqlJsReader.js";
 
 export type SqlRow = Record<string, unknown>;
 
@@ -87,43 +88,7 @@ export async function inspectSqlJsDatabaseBytes<T>(
   inspect: (db: RelayDbReader) => T,
   locator?: SqlJsLocator
 ): Promise<T> {
-  const SQL = await loadSqlJs(locator);
-  const sqlDb = new SQL.Database(bytes);
-  const reader: RelayDbReader = {
-    prepare(sql: string): ReadonlyPreparedStatement {
-      return {
-        get(...params: unknown[]) {
-          const stmt = sqlDb.prepare(sql);
-          try {
-            stmt.bind(normalizeParams(params));
-            return stmt.step() ? stmt.getAsObject() : undefined;
-          } finally {
-            stmt.free();
-          }
-        },
-        all(...params: unknown[]) {
-          const stmt = sqlDb.prepare(sql);
-          const rows: SqlRow[] = [];
-          try {
-            stmt.bind(normalizeParams(params));
-            while (stmt.step()) rows.push(stmt.getAsObject());
-            return rows;
-          } finally {
-            stmt.free();
-          }
-        }
-      };
-    }
-  };
-  try {
-    return inspect(reader);
-  } finally {
-    sqlDb.close();
-  }
-}
-
-function normalizeParams(params: unknown[]): (number | string | Uint8Array | null)[] {
-  return params.map((value) => (value === undefined ? null : (value as number | string | Uint8Array | null)));
+  return inspectSqlJsImage(await loadSqlJs(locator), bytes, inspect);
 }
 
 export async function openSqlJsDb(dbPath: string, locator?: SqlJsLocator): Promise<RelayDb> {

@@ -1,4 +1,6 @@
 export { runMigrations } from "./db/migrations.js";
+export { recordLegacyDeleteOrigins } from "./db/legacyDeleteOrigins.js";
+export { inspectSqlJsImage } from "./db/sqlJsReader.js";
 export { RelayRepository, type OwnerRecoveryOperation } from "./db/repositories/relayRepository.js";
 export { registerAuditRoutes } from "./routes/audit.routes.js";
 export { registerAuthRoutes } from "./routes/auth.routes.js";
@@ -24,7 +26,7 @@ export { PresenceService } from "./sync/presenceService.js";
 export { CrdtDocManager, CRDT_TEXT_KEY } from "./sync/crdtDocManager.js";
 export type { CrdtMaterializedEvent, CrdtUpdatedBy } from "./sync/crdtDocManager.js";
 export { createRelayCore, createCrdtMaterializedHandler, createCrdtRepositoryPort } from "./relayCore.js";
-export type { PreparedStatement, RelayDb, SqlJsLocator, SqlRow } from "./db/sqlJsAdapter.js";
+export type { PreparedStatement, RelayDb, RelayDbReader, SqlJsLocator, SqlRow } from "./db/sqlJsAdapter.js";
 export type { RelayCoreOptions } from "./relayCore.js";
 export { scheduleStorageBackfill, reclaimDatabaseSpace } from "./services/storageMaintenance.js";
 export type { StorageBackfillHandle, StorageMaintenanceTimerHost } from "./services/storageMaintenance.js";

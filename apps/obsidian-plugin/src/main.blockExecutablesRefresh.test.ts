@@ -32,6 +32,7 @@ type RefreshInternals = {
   syncSocket: { refreshRoom: (roomId: string) => void };
   renderOpenRoomsViews: () => void;
   crdtOperationJournal: { resume: (roomId: string) => void };
+  crdtSessionManager?: { resumeRoom: (roomId: string) => void };
 };
 
 function setUp(persistedBlock: boolean, relayBlock: boolean) {
@@ -111,10 +112,14 @@ describe("a pushed Block programs and scripts change", () => {
     // The member's room list is stale: it still says the room blocks.
     const { internals, roomState, retryPending } = setUp(true, true);
     const refreshRoom = vi.fn();
+    const resumeRoom = vi.fn();
     internals.syncSocket = { refreshRoom };
+    internals.crdtSessionManager = { resumeRoom };
     internals.renderOpenRoomsViews = vi.fn();
 
     internals.applyRoomFilePolicy("room_1", false);
+    // Open notes send what was typed while they were blocked.
+    expect(resumeRoom).toHaveBeenCalledWith("room_1");
     expect(roomState.blockExecutables).toBe(false);
     expect(internals.visibleRooms[0]!.blockExecutables).toBe(false);
     expect(internals.saveSettings).toHaveBeenCalledTimes(1);
@@ -131,6 +136,7 @@ describe("a pushed Block programs and scripts change", () => {
     expect(roomState.blockExecutables).toBe(true);
     expect(retryPending).toHaveBeenCalledTimes(1);
     expect(refreshRoom).toHaveBeenCalledTimes(1);
+    expect(resumeRoom).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -356,6 +356,17 @@ export class CrdtSessionManager implements CrdtWsBridge {
     this.pendingHandshake.clear();
   }
 
+  /** Re-runs the handshake for a room's open sessions after its blocked file types were relaxed. Edits made
+   *  while a note was blocked stay in its document unsent, and the relay holds later updates that depend on
+   *  them; the handshake's server step1 asks for exactly those. */
+  resumeRoom(roomId: string): void {
+    if (this.disposed) return;
+    for (const session of this.sessions.values()) {
+      if (session.roomId !== roomId || this.deps.isPathProtectedByJournal?.(session.roomId, session.relativePath)) continue;
+      this.startHandshake(session);
+    }
+  }
+
   isSessionOpen(roomId: string, relativePath: string): boolean {
     return this.sessions.has(sessionKey(roomId, relativePath));
   }

@@ -110,6 +110,47 @@ describe("embedded TLS listeners", () => {
 });
 
 describe("embedded TLS startup state", () => {
+  it.each(["matching", "unreadable"] as const)("keeps legacy deletion safe when the vault backup is %s", async (backup) => {
+    const adapter = new FakeDataAdapter();
+    const dbPath = "plugins/vault-rooms/server-data/relay.sqlite";
+    const SQL = await initSqlJs({ wasmBinary: toArrayBuffer(sqlWasmBinary) });
+    const legacy = new SQL.Database();
+    legacy.exec(`${LEGACY_V01_SCHEMA}${LEGACY_V01_DATA}`);
+    const archived = toArrayBuffer(legacy.export());
+    legacy.close();
+    await adapter.writeBinary(dbPath, archived);
+
+    const db = await openObsidianSqlJsDb(asDataAdapter(adapter), dbPath, { wasmBinary: toArrayBuffer(sqlWasmBinary) });
+    const { repo } = createRelayCore(db);
+    db.exec("delete from audit_events where action = 'file.legacy_delete_baseline'");
+    const edited = repo.writeFile({
+      roomId: "room_a", relativePath: "note.md", actorUserId: "usr_owner", baseVersion: 1, content: "edited under 0.2"
+    });
+    await db.close();
+
+    if (backup === "unreadable") {
+      const readBinary = adapter.readBinary.bind(adapter);
+      vi.spyOn(adapter, "readBinary").mockImplementation(async path => {
+        if (path === `${dbPath}.bak-v1`) throw new Error("The backup is unavailable");
+        return readBinary(path);
+      });
+    }
+    const server = new EmbeddedRelayServer(asDataAdapter(adapter), dbPath);
+    embeddedServers.push(server);
+    const status = await server.start({ port: await findAvailablePortBlock(), maxFileBytes: 1024, autoStart: false });
+    if (!status.running) throw new Error(status.error);
+    const { deviceToken } = await server.recoverOwnerDevice("QA old client");
+    const api = new RelayApiClient(status.localUrl, deviceToken, undefined, status.pinnedInfo);
+    const deleteFile = api.deleteFile("room_a", "note.md", edited.version);
+    if (backup === "matching") {
+      await expect(deleteFile).resolves.toMatchObject({ ok: true });
+    } else {
+      await expect(deleteFile).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+      expect((await api.readFile("room_a", "note.md")).content).toBe("edited under 0.2");
+    }
+    expect(adapter.store.get(`${dbPath}.bak-v1`)).toEqual(archived);
+  });
+
   it("keeps three concurrent vault relays isolated when they advertise the same hostname", async () => {
     const vaultA = new EmbeddedRelayServer(
       asDataAdapter(new FakeDataAdapter()),

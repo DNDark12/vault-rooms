@@ -1,6 +1,6 @@
 import { normalizePath, type DataAdapter } from "obsidian";
 import initSqlJs, { type Database as SqlJsDatabase, type SqlJsStatic } from "sql.js/dist/sql-wasm-browser.js";
-import type { PreparedStatement, RelayDb, SqlJsLocator, SqlRow } from "vault-rooms-relay/embedded-core";
+import { inspectSqlJsImage, type PreparedStatement, type RelayDb, type RelayDbReader, type SqlJsLocator, type SqlRow } from "vault-rooms-relay/embedded-core";
 import {
   createDataAdapterFile,
   recoverDataAdapterFileReplacement,
@@ -278,6 +278,17 @@ export async function openObsidianSqlJsDb(
   };
 }
 
+export async function inspectObsidianLegacyBackup<T>(
+  adapter: DataAdapter,
+  dbPath: string,
+  inspect: (db: RelayDbReader) => T
+): Promise<T | undefined> {
+  const backupPath = `${normalizePath(dbPath)}.bak-v1`;
+  if (!(await adapter.exists(backupPath))) return;
+  const bytes = new Uint8Array(await adapter.readBinary(backupPath));
+  return inspectSqlJsImage(await loadSqlJs(), bytes, inspect);
+}
+
 export async function restoreObsidianLegacyV01Backup(
   adapter: DataAdapter,
   dbPath: string,
@@ -324,9 +335,10 @@ async function nextAvailableBackupPath(adapter: DataAdapter, basePath: string): 
 async function loadInitialDatabaseBytes(adapter: DataAdapter, dbPath: string, SQL: SqlJsStatic): Promise<Uint8Array | undefined> {
   const backupPath = `${dbPath}.bak-v1`;
   const activeBytes = (await adapter.exists(dbPath)) ? new Uint8Array(await adapter.readBinary(dbPath)) : undefined;
-  const backupBytes = (await adapter.exists(backupPath)) ? new Uint8Array(await adapter.readBinary(backupPath)) : undefined;
-
   const activeInspection = activeBytes ? inspectRawDatabaseSafe(SQL, activeBytes) : undefined;
+  if (activeBytes && !activeInspection?.v01 && !activeInspection?.emptyCurrent) return activeBytes;
+
+  const backupBytes = (await adapter.exists(backupPath)) ? new Uint8Array(await adapter.readBinary(backupPath)) : undefined;
   const backupInspection = backupBytes ? inspectRawDatabaseSafe(SQL, backupBytes) : undefined;
 
   if (backupBytes && backupInspection?.v01) {

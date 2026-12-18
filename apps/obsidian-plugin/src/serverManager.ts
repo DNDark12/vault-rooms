@@ -5,6 +5,7 @@ import {
   certPemToDerBase64Url,
   createRelayCore,
   ensureServerIdentity,
+  recordLegacyDeleteOrigins,
   resolveServerIdForIdentityStore,
   rotateServerIdentity,
   scheduleStorageBackfill,
@@ -22,7 +23,7 @@ import { requestUrlWithTimeout } from "./apiClient.js";
 import { createEmbeddedRelayApp, type EmbeddedOwnerRecoveryResult, type EmbeddedRelayApp } from "./embeddedRelayApp.js";
 import { createDataAdapterBlobStore } from "./dataAdapterBlobStore.js";
 import { createObsidianIdentityStore } from "./obsidianIdentityStore.js";
-import { openObsidianSqlJsDb, restoreObsidianLegacyV01Backup } from "./obsidianSqlJsDb.js";
+import { inspectObsidianLegacyBackup, openObsidianSqlJsDb, restoreObsidianLegacyV01Backup } from "./obsidianSqlJsDb.js";
 import { withPort } from "./publicUrl.js";
 import { isRestrictedPort } from "./restrictedPorts.js";
 // Bundled directly into main.js by esbuild's "binary" loader - see esbuild.config.mjs. This
@@ -125,6 +126,7 @@ export class EmbeddedRelayServer {
         // Keep blobs beside the relay database in plugin-private storage.
         blobStore: createDataAdapterBlobStore(this.adapter, `${parentDirectory(this.dbPath)}/blobs`)
       });
+      await recordLegacyDeleteOrigins(db, inspect => inspectObsidianLegacyBackup(this.adapter, this.dbPath, inspect));
       // Run resumable storage maintenance off the startup path.
       this.storageBackfillHandle = scheduleStorageBackfill(core.repo, windowStorageTimerHost, core.contentWriteService);
       // A legacy schema migration is an integrity boundary: persist the fully migrated image
