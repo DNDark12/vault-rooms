@@ -1,7 +1,7 @@
-import { portablePathKey } from "@vault-rooms/protocol";
+import { isCrdtEligiblePath, portablePathKey } from "@vault-rooms/protocol";
 import type { RenameHint } from "./fileWatcher.js";
 import { userFacingError } from "./errorMessages.js";
-import { getMountedFileEntry, isMountedPathBlocked, localPortablePathError, isConflictCopyPath, type MountedRoomState, VaultSyncEngine } from "./syncClient.js";
+import { getMountedFileEntry, isMountedPathBlocked, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, type MountedRoomState, VaultSyncEngine } from "./syncClient.js";
 import { PANEL_COPY } from "./views/panelCopy.js";
 import { pausedPathModel } from "./views/pausedPathModel.js";
 
@@ -41,6 +41,7 @@ export class RoomPushCoordinator {
   private readonly pendingTimers = new Map<string, number>();
   private readonly invalidNamesNotified = new Set<string>();
   private readonly blockedPathsNotified = new Set<string>();
+  private readonly blockedFileTypesNotified = new Set<string>();
   private readonly pushChains = new Map<string, Promise<void>>();
   private readonly schedule: (fn: () => void, ms: number) => number;
   private readonly cancel: (id: number) => void;
@@ -56,7 +57,16 @@ export class RoomPushCoordinator {
     if (relativePath.split("/").some((part) => part.startsWith(".")) || isConflictCopyPath(relativePath) || this.notifyBlockedPath(relativePath)) {
       return;
     }
+    if (this.notifyBlockedFileType(relativePath, type)) {
+      this.holdBlockedFileChange(relativePath, type);
+      return;
+    }
     const renamedTo = renameHint && "renamedToRelativePath" in renameHint ? renameHint.renamedToRelativePath : undefined;
+    if (renamedTo && this.notifyBlockedFileType(renamedTo, "create")) {
+      // Renamed into a type the room refuses: the shared file leaves the room, the renamed copy stays here.
+      this.handleLocalChange("delete", relativePath);
+      return;
+    }
     const tracked = getMountedFileEntry(this.deps.room, relativePath)?.[1];
     if (renamedTo && this.notifyBlockedPath(renamedTo)) return;
     if (renamedTo && !this.isValidNewName(renamedTo)) return;
@@ -76,6 +86,47 @@ export class RoomPushCoordinator {
       return;
     }
     this.handleLocalEdit(relativePath);
+  }
+
+  /** A room that blocks programs and scripts keeps such a file on this computer only; says so once per path. */
+  private notifyBlockedFileType(relativePath: string, type: "create" | "modify" | "delete"): boolean {
+    if (!isRoomBlockedFileType(this.deps.room, relativePath)) return false;
+    if (type !== "delete" && !this.blockedFileTypesNotified.has(relativePath)) {
+      this.blockedFileTypesNotified.add(relativePath);
+      // Surfaces as `couldn't sync "<path>" - <message>`, with the same wording a relay rejection gets.
+      const message = userFacingError({ code: "BLOCKED_FILE_TYPE", message: "BLOCKED_FILE_TYPE" }, "this room doesn't share this file type.");
+      this.deps.onError(relativePath, Object.assign(new Error(message), { code: "BLOCKED_FILE_TYPE" }));
+    }
+    return true;
+  }
+
+  /**
+   * A file this room shared before it started blocking its type is still tracked here. A local edit or delete keeps
+   * that intent without pushing it. Existing Markdown in a live room needs a CRDT handshake after unblock,
+   * while deletes and other edits keep their usual REST retry state.
+   * A file that was never shared stays untracked.
+   */
+  private holdBlockedFileChange(relativePath: string, type: "create" | "modify" | "delete"): void {
+    const { room } = this.deps;
+    const entry = getMountedFileEntry(room, relativePath);
+    if (!entry?.[1].serverSha256) return;
+    const [trackedPath, tracked] = entry;
+    const key = portablePathKey(trackedPath);
+    const pending = room.pendingCrdtTextPaths?.some((path) => portablePathKey(path) === key);
+    if (type !== "delete" && room.crdtEnabled && isCrdtEligiblePath(trackedPath)) {
+      if (pending && !tracked.dirty && !tracked.localDeleted) return;
+      if (!pending) (room.pendingCrdtTextPaths ??= []).push(trackedPath);
+      room.files[trackedPath] = { ...tracked, dirty: false, localDeleted: false, syncError: undefined };
+      this.deps.onPersist();
+      return;
+    }
+    if (pending) room.pendingCrdtTextPaths = room.pendingCrdtTextPaths?.filter((path) => portablePathKey(path) !== key);
+    const held = type === "delete"
+      ? { ...tracked, localDeleted: true, syncError: undefined }
+      : { ...tracked, dirty: true, localDeleted: false, syncError: undefined };
+    if (!pending && held.dirty === tracked.dirty && held.localDeleted === tracked.localDeleted) return;
+    room.files[trackedPath] = held;
+    this.deps.onPersist();
   }
 
   /** Shared with the watcher so its CRDT early return also explains the paused edit. */
@@ -107,6 +158,13 @@ export class RoomPushCoordinator {
       if (state.syncError || isMountedPathBlocked(this.deps.room, relativePath)) {
         continue;
       }
+      // An older pending bundle edit may have been saved as dirty before the room enabled live editing.
+      if (state.dirty && state.serverSha256 && !state.localDeleted && !state.renamedToRelativePath &&
+        this.deps.room.crdtEnabled && isCrdtEligiblePath(relativePath) && isRoomListedFileType(this.deps.room, relativePath)) {
+        this.holdBlockedFileChange(relativePath, "modify");
+        continue;
+      }
+      if (isRoomBlockedFileType(this.deps.room, relativePath)) continue;
       if (state.renamedToRelativePath) {
         this.enqueue(relativePath, () => this.pushPendingRename(relativePath, state.renamedToRelativePath!));
       } else if (state.localDeleted) {
@@ -214,7 +272,8 @@ export class RoomPushCoordinator {
     const next = previous
       .catch(() => undefined)
       .then(() => {
-        if (this.disposed || !this.deps.isStillMounted() || isMountedPathBlocked(this.deps.room, relativePath)) {
+        if (this.disposed || !this.deps.isStillMounted() || isMountedPathBlocked(this.deps.room, relativePath) ||
+          isRoomBlockedFileType(this.deps.room, relativePath)) {
           return;
         }
         return push();
@@ -228,7 +287,12 @@ export class RoomPushCoordinator {
         if (this.disposed || !this.deps.isStillMounted()) {
           return;
         }
-        if (isTerminalSyncError(error)) {
+        if ((error as { code?: unknown } | null)?.code === "BLOCKED_FILE_TYPE") {
+          // The relay saw a newer room policy. Hold this and subsequent writes until a room refresh
+          // authoritatively permits them again, even if we missed the entire blocked interval.
+          this.deps.room.blockExecutables = true;
+          this.deps.onPersist();
+        } else if (isTerminalSyncError(error)) {
           const entry = getMountedFileEntry(this.deps.room, relativePath);
           const state = entry?.[1];
           if (state) {

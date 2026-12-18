@@ -1,5 +1,5 @@
 import { isCrdtEligiblePath, normalizeRelativePath, type SecurityMode } from "@vault-rooms/protocol";
-import type { MountedRoomState, PendingCrdtOperation } from "./syncClient.js";
+import type { HeldJournalDelete, MountedRoomState, PendingCrdtOperation } from "./syncClient.js";
 
 /** One entry per SERVER (a device identity on that relay), not per team - a user can belong to many teams on the same server. */
 export type ServerConnection = {
@@ -26,6 +26,10 @@ export type ServerConnection = {
   serverOwnerDisplayName?: string;
   securityState?: "ok" | "pin_mismatch" | "migrating";
   appliedRotationIds?: string[];
+  /** Runtime only: the token was kept in Obsidian's SecretStorage and isn't there any more (see deviceTokenStorage). */
+  credentialsMissing?: boolean;
+  /** Runtime only: `status` became "revoked" because of `credentialsMissing`, not because the server refused a token. */
+  revokedForMissingCredentials?: boolean;
 };
 
 export type EmbeddedServerSettings = {
@@ -232,6 +236,15 @@ export function migrateVaultRoomsSettings(
   };
 }
 
+/** A held delete only means something after an acknowledged operation that the user then deleted. */
+function sanitizedHeldDelete(value: Record<string, unknown>): { heldDelete?: HeldJournalDelete } {
+  const held = value.heldDelete;
+  if (!isRecord(held) || value.deleteAfterAck !== true || typeof value.attemptedAt !== "string") return {};
+  if (held.reason !== "relay-upgrade" && held.reason !== "unverifiable") return {};
+  const relativePath = sanitizedJournalPath(held.relativePath);
+  return relativePath ? { heldDelete: { reason: held.reason, relativePath } } : {};
+}
+
 function sanitizePendingCrdtOperation(value: unknown): PendingCrdtOperation | null {
   if (!isRecord(value)) return null;
   if (
@@ -252,10 +265,11 @@ function sanitizePendingCrdtOperation(value: unknown): PendingCrdtOperation | nu
     relativePath,
     queuedAt: value.queuedAt,
     ...(typeof value.attemptedAt === "string" ? { attemptedAt: value.attemptedAt } : {}),
-    ...(value.deleteAfterAck === true ? { deleteAfterAck: true as const } : {})
+    ...(value.deleteAfterAck === true ? { deleteAfterAck: true as const } : {}),
+    ...sanitizedHeldDelete(value)
   };
   if (value.kind === "create") {
-    return { ...common, kind: "create" };
+    return { ...common, kind: "create", ...(value.adoptIfExists === true ? { adoptIfExists: true as const } : {}) };
   }
   if (value.kind === "rename") {
     const oldRelativePath = sanitizedJournalPath(value.oldRelativePath);

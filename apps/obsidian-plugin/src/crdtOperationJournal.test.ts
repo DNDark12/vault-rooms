@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { MountedRoomState } from "./syncClient.js";
-import { CrdtOperationJournal, type CrdtOperationJournalDeps } from "./crdtOperationJournal.js";
+import { CrdtOperationJournal, JournalDeleteHeldError, type CrdtOperationJournalDeps } from "./crdtOperationJournal.js";
 import { CrdtRejectedError } from "./crdtSession.js";
 
 function room(): MountedRoomState {
@@ -20,6 +20,8 @@ function harness(initialRoom = room(), overrides: Partial<CrdtOperationJournalDe
   const existingPaths = new Set<string>();
   const sends: Array<{ kind: "create" | "rename"; operationId: string; oldRelativePath?: string; relativePath: string }> = [];
   const deletes: string[] = [];
+  const kept: Array<{ relativePath: string; movedTo: string }> = [];
+  const held = vi.fn();
   const reconciled: string[] = [];
   const persistSnapshots: string[] = [];
   const unsupported = vi.fn();
@@ -47,6 +49,11 @@ function harness(initialRoom = room(), overrides: Partial<CrdtOperationJournalDe
     queueDelete: async (_roomId, relativePath) => {
       deletes.push(relativePath);
     },
+    keepSharedPath: async () => undefined,
+    onSharedPathKept: (_roomId, relativePath, movedTo) => {
+      kept.push({ relativePath, movedTo });
+    },
+    onDeleteHeld: held,
     convertToCas: async () => undefined,
     onUnsupported: unsupported,
     onReplayError: vi.fn(),
@@ -54,7 +61,7 @@ function harness(initialRoom = room(), overrides: Partial<CrdtOperationJournalDe
     now: () => `2026-08-03T00:00:0${sequence}.000Z`,
     ...overrides
   });
-  return { journal, initialRoom, existingPaths, sends, deletes, reconciled, persistSnapshots, unsupported };
+  return { journal, initialRoom, existingPaths, sends, deletes, kept, held, reconciled, persistSnapshots, unsupported };
 }
 
 describe("CrdtOperationJournal", () => {
@@ -74,6 +81,188 @@ describe("CrdtOperationJournal", () => {
     expect(h.sends).toEqual([{ kind: "create", operationId: "op_1", relativePath: "Offline.md" }]);
     expect(h.initialRoom.pendingCrdtOperations).toEqual([]);
     expect(h.persistSnapshots.some((snapshot) => snapshot.includes("attemptedAt"))).toBe(true);
+  });
+
+  it.each([true, false])("holds attempted bundle renames without deleting reused names or blocking unrelated work (live=%s)", async (live) => {
+    const state = room();
+    state.crdtEnabled = live;
+    state.blockExecutables = true;
+    const held = [
+      { kind: "rename" as const, oldRelativePath: "A.md", relativePath: "Kit.app/A.md", operationId: "into", queuedAt: "t", attemptedAt: "t1" },
+      { kind: "rename" as const, oldRelativePath: "Kit.app/B.md", relativePath: "B.md", operationId: "out", queuedAt: "t", attemptedAt: "t2" },
+      { kind: "rename" as const, oldRelativePath: "B.md", relativePath: "C.md", operationId: "later", queuedAt: "t" }
+    ];
+    state.pendingCrdtOperations = [...structuredClone(held),
+      { kind: "create", relativePath: "Independent.md", operationId: "safe", queuedAt: "t" }];
+    const convertToCas = vi.fn().mockResolvedValue(undefined);
+    const resolveRename = vi.fn(async (_id: string, _old: string, path: string) => ({ relativePath: path }));
+    const h = harness(state, { convertToCas, resolveRename });
+    for (const path of ["Kit.app/A.md", "C.md", "Independent.md"]) h.existingPaths.add(path);
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(h.deletes).toEqual([]);
+    expect(state.pendingCrdtOperations).toEqual(held);
+    expect(resolveRename).not.toHaveBeenCalled();
+    if (live) expect(h.sends.map((op) => op.operationId)).toEqual(["safe"]);
+    else expect(convertToCas).toHaveBeenCalledTimes(1);
+    state.blockExecutables = false;
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(h.deletes).toEqual([]);
+    expect(state.pendingCrdtOperations).toEqual([]);
+    if (live) expect(h.sends.map((op) => op.operationId)).toEqual(["safe", "into", "out", "later"]);
+    else expect(resolveRename).toHaveBeenCalledWith("room_1", "A.md", "Kit.app/A.md", "into");
+  });
+
+  it("retains the receipt ID when the relay blocks a replay before the policy refresh", async () => {
+    const state = room();
+    const attempted = { kind: "rename" as const, oldRelativePath: "A.md", relativePath: "Kit.app/A.md", operationId: "lost", queuedAt: "t", attemptedAt: "t1" };
+    state.pendingCrdtOperations = [{ ...attempted }, { kind: "create", relativePath: "Safe.md", operationId: "safe", queuedAt: "t" }];
+    const rename = vi.fn().mockRejectedValue(new CrdtRejectedError("BLOCKED_FILE_TYPE", "blocked"));
+    const h = harness(state, { rename });
+    h.existingPaths.add("Kit.app/A.md");
+    h.existingPaths.add("Safe.md");
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(state.pendingCrdtOperations).toEqual([attempted]);
+    expect(h.sends.map((op) => op.operationId)).toEqual(["safe"]);
+    expect(h.deletes).toEqual([]);
+  });
+
+  it.each([true, false])("keeps the journal retryable when a guarded delete fails (live=%s)", async (live) => {
+    const state = room();
+    state.crdtEnabled = live;
+    state.blockExecutables = live;
+    const move = {
+      operationId: "move", kind: "rename" as const, oldRelativePath: "A.md", queuedAt: "t",
+      relativePath: live ? "Kit.app/A.md" : "B.md",
+      ...(!live && { attemptedAt: "t1", deleteAfterAck: true as const })
+    };
+    state.pendingCrdtOperations = [{ ...move }];
+    const offline = new Error("offline");
+    const remove = vi.fn().mockRejectedValueOnce(offline).mockResolvedValue(undefined);
+    const onReplayError = vi.fn();
+    const h = harness(state, { keepSharedPath: remove, convertToCas: remove, onReplayError });
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(onReplayError).toHaveBeenCalledWith("room_1", move, offline);
+    expect(state.pendingCrdtOperations).toEqual([move]);
+    expect(h.kept).toEqual([]);
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(state.pendingCrdtOperations).toEqual([]);
+    expect(h.kept).toEqual(live ? [{ relativePath: "A.md", movedTo: "Kit.app/A.md" }] : []);
+  });
+
+  it("settles queued operations for file types the room refuses instead of holding up the notes behind them", async () => {
+    const blockingRoom = room();
+    blockingRoom.blockExecutables = true;
+    blockingRoom.pendingCrdtOperations = [
+      // Queued before the room started blocking: a note inside an app bundle, then an ordinary note.
+      { operationId: "q_1", kind: "create", relativePath: "Tool.app/Readme.md", queuedAt: "2026-08-03T00:00:00.000Z" },
+      { operationId: "q_2", kind: "create", relativePath: "Plan.md", queuedAt: "2026-08-03T00:00:01.000Z" },
+      // A shared note moved into a bundle leaves the room; a note moved out of one is a plain create.
+      { operationId: "q_3", kind: "rename", oldRelativePath: "Shared.md", relativePath: "Kit.app/Shared.md", queuedAt: "2026-08-03T00:00:02.000Z" },
+      { operationId: "q_4", kind: "rename", oldRelativePath: "Kit.app/Old.md", relativePath: "Old.md", queuedAt: "2026-08-03T00:00:03.000Z" }
+    ];
+    const onReplayError = vi.fn();
+    const h = harness(blockingRoom, { onReplayError });
+    for (const path of ["Tool.app/Readme.md", "Plan.md", "Kit.app/Shared.md", "Old.md"]) h.existingPaths.add(path);
+
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+
+    expect(h.sends).toEqual([
+      { kind: "create", operationId: "q_2", relativePath: "Plan.md" },
+      { kind: "create", operationId: "op_1", relativePath: "Old.md" }
+    ]);
+    // The unsent move never reached the relay, so the shared note stays in the room.
+    expect(h.deletes).toEqual([]);
+    expect(h.kept).toEqual([{ relativePath: "Shared.md", movedTo: "Kit.app/Shared.md" }]);
+    expect(onReplayError).not.toHaveBeenCalled();
+    expect(h.initialRoom.pendingCrdtOperations).toEqual([]);
+  });
+
+  it.each([true, false])("holds an unverifiable delete while dependent work waits and independent work replays (live=%s)", async (live) => {
+    const state = room();
+    state.crdtEnabled = live;
+    state.pendingCrdtOperations = [
+      { operationId: "gone", kind: "rename", oldRelativePath: "A.md", relativePath: "B.md", queuedAt: "t0", attemptedAt: "t1", deleteAfterAck: true },
+      { operationId: "again", kind: "create", relativePath: "B.md", queuedAt: "t2" },
+      { operationId: "plan", kind: "create", relativePath: "Plan.md", queuedAt: "t3" }
+    ];
+    const hold = vi.fn().mockRejectedValue(new JournalDeleteHeldError("unverifiable"));
+    const converted: string[] = [];
+    const h = harness(state, live ? { queueDelete: hold } : {
+      convertToCas: async (_roomId, operation) => {
+        if (operation.operationId === "gone") throw new JournalDeleteHeldError("unverifiable");
+        converted.push(operation.operationId);
+      },
+      queueDelete: hold
+    });
+    h.existingPaths.add("B.md");
+    h.existingPaths.add("Plan.md");
+
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+
+    expect(state.pendingCrdtOperations).toEqual([
+      expect.objectContaining({ operationId: "gone", heldDelete: { reason: "unverifiable", relativePath: "B.md" } }),
+      expect.objectContaining({ operationId: "again" })
+    ]);
+    if (live) expect(h.sends.map((send) => send.operationId)).toEqual(["gone", "plan"]);
+    else expect(converted).toEqual(["plan"]);
+    expect(h.held).toHaveBeenCalledTimes(1);
+
+    // A later replay retries the held delete first; once it settles, the waiting create follows.
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(h.held).toHaveBeenCalledTimes(1);
+    hold.mockResolvedValue(undefined);
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(state.pendingCrdtOperations).toEqual([]);
+    if (live) expect(h.sends.map((send) => send.operationId)).toEqual(["gone", "plan", "again"]);
+    else expect(converted).toEqual(["plan", "again"]);
+  });
+
+  it("preserves the adopt flag only for creates that already carry it in the legacy journal", async () => {
+    const recoveredRoom = room();
+    recoveredRoom.pendingCrdtOperations = [
+      { operationId: "new_1", kind: "create", relativePath: "Offline.md", queuedAt: "2026-08-03T00:00:00.000Z", adoptIfExists: true },
+      { operationId: "new_2", kind: "create", relativePath: "Fresh.md", queuedAt: "2026-08-03T00:00:01.000Z" }
+    ];
+    const createOptions: Array<{ relativePath: string; options?: { adoptIfExists?: boolean } }> = [];
+    const h = harness(recoveredRoom, {
+      create: async (_roomId, relativePath, _operationId, options) => {
+        createOptions.push({ relativePath, ...(options ? { options } : {}) });
+        return { relativePath };
+      }
+    });
+    h.existingPaths.add("Offline.md");
+    h.existingPaths.add("Fresh.md");
+
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+
+    expect(createOptions).toEqual([
+      { relativePath: "Offline.md", options: { adoptIfExists: true } },
+      { relativePath: "Fresh.md" }
+    ]);
+  });
+
+  it("resolves the same create payload if live editing was disabled before replay", async () => {
+    const disabled = room();
+    disabled.crdtEnabled = false;
+    disabled.pendingCrdtOperations = [
+      { kind: "create", operationId: "old", relativePath: "Held.md", queuedAt: "t0", attemptedAt: "t1", adoptIfExists: true }
+    ];
+    const resolveCreate = vi.fn().mockResolvedValue({ relativePath: "Held.md" });
+    const h = harness(disabled, { resolveCreate });
+    h.existingPaths.add("Held.md");
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(resolveCreate).toHaveBeenCalledWith("room_1", "Held.md", "old", true);
   });
 
   it("converts an unattempted create to the CAS lane when live editing was disabled", async () => {
@@ -165,7 +354,7 @@ describe("CrdtOperationJournal", () => {
     h.journal.markSnapshotReady("room_1", true);
     await h.journal.drain("room_1");
 
-    expect(resolveCreate).toHaveBeenCalledWith("room_1", "A.md", "op_attempted");
+    expect(resolveCreate).toHaveBeenCalledWith("room_1", "A.md", "op_attempted", undefined);
     expect(convertToCas).toHaveBeenCalledOnce();
     expect(convertToCas).toHaveBeenCalledWith(
       "room_1",
@@ -644,5 +833,20 @@ describe("portable journal identity", () => {
     await h.journal.drain("room_1");
     expect(h.sends).toEqual([]);
     expect(h.initialRoom.pendingCrdtOperations?.[0]?.attemptedAt).toBeUndefined();
+  });
+});
+
+describe("policy rejections the client cannot explain yet", () => {
+  it("retains an attempted receipt ID when a custom extension is blocked before the client sees the new list", async () => {
+    const state = room();
+    state.blockExecutables = true;
+    state.blockedFileExtensions = ["exe"];
+    const attempted = { kind: "create" as const, relativePath: "A.md", operationId: "committed-without-ack", queuedAt: "t", attemptedAt: "t1" };
+    state.pendingCrdtOperations = [{ ...attempted }];
+    const h = harness(state, { create: vi.fn().mockRejectedValue(new CrdtRejectedError("BLOCKED_FILE_TYPE", "blocked by newer policy")) });
+    h.existingPaths.add("A.md");
+    h.journal.markSnapshotReady(state.roomId, true);
+    await h.journal.drain(state.roomId);
+    expect(state.pendingCrdtOperations).toEqual([attempted]);
   });
 });

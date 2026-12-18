@@ -75,6 +75,81 @@ beforeEach(() => {
 });
 
 describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
+  function journalDeletePlugin(options: { guarded: boolean; readFile: ReturnType<typeof vi.fn>; deleteJournalFile?: ReturnType<typeof vi.fn> }) {
+    const active = server();
+    const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;
+    plugin.settings = settings(active);
+    plugin.settings.mountedRooms.r = { roomId: "r", serverId: active.id, mountPath: "Shared", files: {
+      "Old.md": { serverVersion: 2, serverSha256: "old", localSha256: "old", dirty: false }
+    } };
+    const deleteJournalFile = options.deleteJournalFile ?? vi.fn().mockResolvedValue({ ok: true });
+    const handleLocalChange = vi.fn();
+    const saveSettings = vi.fn();
+    Object.assign(plugin, {
+      getActiveServer: () => active, apiFor: () => ({ readFile: options.readFile, deleteJournalFile }),
+      vaultAdapter: { exists: async () => false }, roomCoordinators: new Map([["r", { handleLocalChange }]]),
+      syncSocket: { supportsGuardedJournalDeletes: () => options.guarded },
+      saveSettings
+    });
+    const internals = plugin as unknown as {
+      queueJournalResolvedDelete(roomId: string, path: string, operationId?: string): Promise<void>;
+    };
+    return { plugin, internals, deleteJournalFile, handleLocalChange, saveSettings };
+  }
+
+  it("guards journal deletes with the server's current version, since live edits never update the tracked one", async () => {
+    const readFile = vi.fn().mockResolvedValue({ version: 7, sha256: "new" });
+    const { internals, deleteJournalFile } = journalDeletePlugin({ guarded: true, readFile });
+    await internals.queueJournalResolvedDelete("r", "Old.md", "receipt");
+    expect(deleteJournalFile).toHaveBeenCalledWith("r", "Old.md", 7, "receipt");
+    // An untracked note still leaves the room instead of being dropped from the queue.
+    await internals.queueJournalResolvedDelete("r", "Assigned.md", "receipt");
+    expect(deleteJournalFile).toHaveBeenCalledWith("r", "Assigned.md", 7, "receipt");
+  });
+
+  it("retries a guarded delete after a live edit moves the version between read and delete", async () => {
+    const readFile = vi.fn().mockResolvedValueOnce({ version: 7, sha256: "a" }).mockResolvedValueOnce({ version: 8, sha256: "b" });
+    const deleteJournalFile = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error("changed"), { code: "VERSION_CONFLICT" }))
+      .mockResolvedValueOnce({ ok: true });
+    const { plugin, internals } = journalDeletePlugin({ guarded: true, readFile, deleteJournalFile });
+    await internals.queueJournalResolvedDelete("r", "Old.md", "receipt");
+    expect(deleteJournalFile).toHaveBeenLastCalledWith("r", "Old.md", 8, "receipt");
+    expect(plugin.settings.mountedRooms.r!.files["Old.md"]).toBeUndefined();
+  });
+
+  it("holds instead of deleting when the relay cannot verify an older rename receipt", async () => {
+    const readFile = vi.fn().mockResolvedValue({ version: 4, sha256: "a" });
+    const deleteJournalFile = vi.fn().mockRejectedValue(Object.assign(new Error("unverifiable"), { code: "CRDT_RECEIPT_UNVERIFIABLE" }));
+    const { plugin, internals } = journalDeletePlugin({ guarded: true, readFile, deleteJournalFile });
+    await expect(internals.queueJournalResolvedDelete("r", "Old.md", "legacy_rename"))
+      .rejects.toEqual(expect.objectContaining({ code: "JOURNAL_DELETE_HELD", reason: "unverifiable" }));
+    // Never retried without the receipt.
+    expect(deleteJournalFile).toHaveBeenCalledTimes(1);
+    expect(deleteJournalFile).toHaveBeenCalledWith("r", "Old.md", 4, "legacy_rename");
+    expect(plugin.settings.mountedRooms.r!.files["Old.md"]).toBeDefined();
+  });
+
+  it("holds the delete when the relay does not accept guarded deletes", async () => {
+    const readFile = vi.fn().mockResolvedValue({ version: 9, sha256: "current" });
+    const { plugin, internals, deleteJournalFile, handleLocalChange } = journalDeletePlugin({ guarded: false, readFile });
+    await expect(internals.queueJournalResolvedDelete("r", "Old.md", "receipt"))
+      .rejects.toEqual(expect.objectContaining({ code: "JOURNAL_DELETE_HELD", reason: "relay-upgrade" }));
+    // Reading is harmless; only the delete waits for the upgrade.
+    expect(readFile).toHaveBeenCalledWith("r", "Old.md");
+    expect(deleteJournalFile).not.toHaveBeenCalled();
+    expect(handleLocalChange).not.toHaveBeenCalled();
+    expect(plugin.settings.mountedRooms.r!.files["Old.md"]).toMatchObject({ serverVersion: 2 });
+  });
+
+  it("settles a delete held for a relay upgrade once the note is already gone", async () => {
+    const readFile = vi.fn().mockRejectedValue(Object.assign(new Error("deleted"), { code: "FILE_DELETED" }));
+    const { plugin, internals, deleteJournalFile } = journalDeletePlugin({ guarded: false, readFile });
+    await internals.queueJournalResolvedDelete("r", "Old.md", "receipt");
+    expect(deleteJournalFile).not.toHaveBeenCalled();
+    expect(plugin.settings.mountedRooms.r!.files["Old.md"]).toBeUndefined();
+  });
+
   function retiringConnection(dispose: ReturnType<typeof vi.fn>) {
     const active = server();
     const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;

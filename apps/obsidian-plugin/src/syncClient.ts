@@ -1,4 +1,7 @@
-import { assertPortablePath, isCrdtEligiblePath, isEligibleBinaryPath, portablePathKey } from "@vault-rooms/protocol";
+import {
+  assertPortablePath, EXECUTABLE_FILE_EXTENSIONS, isBlockedFileType, isCrdtEligiblePath, isEligibleBinaryPath,
+  normalizeBlockedFileExtensions, portablePathKey
+} from "@vault-rooms/protocol";
 
 export type VaultChangeEvent = { type: "create" | "modify" | "delete"; path: string } | { type: "rename"; path: string; oldPath: string };
 
@@ -61,6 +64,13 @@ export type MountedFileState = {
   syncError?: string;
 };
 
+/**
+ * A delete after an acknowledged operation that waits instead of guessing which document it targets.
+ * `relay-upgrade`: the relay cannot check the operation receipt yet. `unverifiable`: the receipt
+ * predates file IDs, so only removing the remote file (or recreating the local one) settles it.
+ */
+export type HeldJournalDelete = { reason: "relay-upgrade" | "unverifiable"; relativePath: string };
+
 export type PendingCrdtOperation =
   | {
       operationId: string;
@@ -69,6 +79,9 @@ export type PendingCrdtOperation =
       queuedAt: string;
       attemptedAt?: string;
       deleteAfterAck?: true;
+      heldDelete?: HeldJournalDelete;
+      /** Legacy journal entries only. Preserve this flag on replay because the receipt hash includes it. */
+      adoptIfExists?: true;
     }
   | {
       operationId: string;
@@ -78,12 +91,40 @@ export type PendingCrdtOperation =
       queuedAt: string;
       attemptedAt?: string;
       deleteAfterAck?: true;
+      heldDelete?: HeldJournalDelete;
     };
 
 export type LocalPathRepairOptions = {
   preserveCrdt(paths: string[]): Promise<void>;
   persist(): Promise<void>;
 };
+
+const DEFAULT_BLOCKED_EXTENSIONS: ReadonlySet<string> = new Set(EXECUTABLE_FILE_EXTENSIONS);
+const blockedExtensionSets = new WeakMap<readonly string[], ReadonlySet<string>>();
+
+/** The room's own list of blocked extensions, or the built-in list when the relay has not sent one. */
+function roomBlockedExtensions(room: Pick<MountedRoomState, "blockedFileExtensions">): ReadonlySet<string> {
+  const list = room.blockedFileExtensions;
+  if (!Array.isArray(list)) return DEFAULT_BLOCKED_EXTENSIONS;
+  let set = blockedExtensionSets.get(list);
+  if (!set) {
+    // Saved settings are not trusted blindly; a list that does not parse falls back to the built-in one.
+    const normalized = normalizeBlockedFileExtensions(list);
+    set = normalized ? new Set(normalized) : DEFAULT_BLOCKED_EXTENSIONS;
+    blockedExtensionSets.set(list, set);
+  }
+  return set;
+}
+
+/** True when the type is on the room's blocked list, whether or not blocking is on right now. */
+export function isRoomListedFileType(room: Pick<MountedRoomState, "blockedFileExtensions">, relativePath: string): boolean {
+  return isBlockedFileType(relativePath, roomBlockedExtensions(room));
+}
+
+/** True when the room refuses this file type (its blocked list, while blocking is on): it stays on this computer only. */
+export function isRoomBlockedFileType(room: Pick<MountedRoomState, "blockExecutables" | "blockedFileExtensions">, relativePath: string): boolean {
+  return Boolean(room.blockExecutables) && isRoomListedFileType(room, relativePath);
+}
 
 export type MountedRoomState = {
   roomId: string;
@@ -104,6 +145,10 @@ export type MountedRoomState = {
   unmounted?: boolean;
   /** Last known CRDT mode, available before the first room refresh completes. */
   crdtEnabled?: boolean;
+  /** Last known "block programs and scripts" setting of the room (RoomSummary.blockExecutables). */
+  blockExecutables?: boolean;
+  /** Last known list that setting applies (RoomSummary.blockedFileExtensions). Missing: the built-in list. */
+  blockedFileExtensions?: string[];
   /** Last known `sync:push` permission. Unknown defaults to false. */
   canPushLocalEdits?: boolean;
   /** Durable structural intent for CRDT create/rename operations that have not yet received an ACK.
@@ -378,6 +423,8 @@ export class VaultSyncEngine {
     recoveringCollision = false
   ): Promise<void> {
     if (isMountedPathBlocked(room, remote.relativePath, recoveringCollision)) return;
+    // The relay never sends these for a blocking room; refuse them here too rather than trust that.
+    if (isRoomBlockedFileType(room, remote.relativePath)) return;
     const entry = getMountedFileEntry(room, remote.relativePath);
     const trackedPath = entry?.[0] ?? remote.relativePath;
     const existingState = entry?.[1];
@@ -388,16 +435,7 @@ export class VaultSyncEngine {
     if (existingState && (remote.version < existingState.serverVersion || (!allowSameVersion && remote.version === existingState.serverVersion))) {
       return;
     }
-    // Read-only local divergence never creates a conflict copy.
-    if (!recoveringCollision && (room.canPushLocalEdits ?? false) && existingState?.dirty && (await this.vault.exists(path))) {
-      const local = await this.readContent(path, remote.relativePath);
-      await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), remote.relativePath, local);
-    }
-    if (recoveringCollision) {
-      await this.replaceRecoveredFile(path, remote.relativePath, deviceName, remote);
-    } else {
-      await this.writeContent(path, remote.relativePath, remote.content, remote.contentEncoding);
-    }
+    await this.applyRemoteContent(room, existingState, path, remote.relativePath, deviceName, recoveringCollision, remote);
     room.files[trackedPath] = {
       serverVersion: remote.version,
       serverSha256: remote.sha256,
@@ -414,6 +452,8 @@ export class VaultSyncEngine {
     recoveringCollision = false
   ): Promise<void> {
     if (isMountedPathBlocked(room, remote.relativePath, recoveringCollision)) return;
+    // Same as applyRemoteChange: a type this room refuses keeps its local copy and tracking untouched.
+    if (isRoomBlockedFileType(room, remote.relativePath)) return;
     const entry = getMountedFileEntry(room, remote.relativePath);
     const trackedPath = entry?.[0] ?? remote.relativePath;
     const path = mountedPath(room, trackedPath);
@@ -421,23 +461,45 @@ export class VaultSyncEngine {
     if (existingState && (remote.version < existingState.serverVersion || (!allowSameVersion && remote.version === existingState.serverVersion))) {
       return;
     }
-    // Same defense-in-depth as applyRemoteChange above: never fork a conflict copy for a room this
-    // device can't push to, regardless of a possibly-stale `dirty` flag.
-    if (!recoveringCollision && (room.canPushLocalEdits ?? false) && existingState?.dirty && (await this.vault.exists(path))) {
-      const local = await this.readContent(path, remote.relativePath);
-      await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), remote.relativePath, local);
-    }
-    if (recoveringCollision) {
-      await this.replaceRecoveredFile(path, remote.relativePath, deviceName);
-    } else if (await this.vault.exists(path)) {
-      await this.vault.delete(path);
-    }
+    await this.applyRemoteContent(room, existingState, path, remote.relativePath, deviceName, recoveringCollision);
     room.files[trackedPath] = {
       serverVersion: remote.version,
       serverSha256: null,
       localSha256: null,
       dirty: false
     };
+  }
+
+  private async applyRemoteContent(
+    room: MountedRoomState,
+    state: MountedFileState | undefined,
+    path: string,
+    relativePath: string,
+    deviceName: string,
+    recoveringCollision: boolean,
+    replacement?: { content: string; contentEncoding?: "utf8" | "base64" }
+  ): Promise<void> {
+    if (recoveringCollision) return this.replaceRecoveredFile(path, relativePath, deviceName, replacement);
+
+    // A file with no live server baseline here never came from the relay, so the relay's version cannot
+    // replace or delete it: a writer's script created while its type was blocked has no dirty flag, and its
+    // type may leave the room's list before our next mount discovers it.
+    const localOnly = state?.serverSha256 == null;
+    // Read-only divergence never forks a conflict copy, even with a stale dirty flag.
+    if (room.canPushLocalEdits && (state?.dirty || localOnly)) {
+      const local = await this.vault.exists(path) ? await this.readContent(path, relativePath) : undefined;
+      if (localOnly && local !== undefined && local === replacement?.content) return;
+      // Move the current file and create exclusively, even if it was absent at the initial check.
+      if (localOnly && this.vault.recoverFile) return this.replaceRecoveredFile(path, relativePath, deviceName, replacement);
+      if (local !== undefined) {
+        await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), relativePath, local);
+      }
+    }
+    if (replacement) {
+      await this.writeContent(path, relativePath, replacement.content, replacement.contentEncoding);
+    } else if (await this.vault.exists(path)) {
+      await this.vault.delete(path);
+    }
   }
 
   private async replaceRecoveredFile(path: string, relativePath: string, deviceName: string,
@@ -602,7 +664,7 @@ export class VaultSyncEngine {
   }
 
   async pushLocalChange(room: MountedRoomState, relativePath: string, deviceName: string): Promise<void> {
-    if (isConflictCopyPath(relativePath) || isMountedPathBlocked(room, relativePath)) {
+    if (isConflictCopyPath(relativePath) || isMountedPathBlocked(room, relativePath) || isRoomBlockedFileType(room, relativePath)) {
       return;
     }
     const path = mountedPath(room, relativePath);
@@ -757,7 +819,7 @@ export function base64ToArrayBuffer(base64: string): ArrayBuffer {
   return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
 }
 
-function mountedPath(room: MountedRoomState, relativePath: string): string {
+export function mountedPath(room: MountedRoomState, relativePath: string): string {
   const mountPath = stripSlashes(room.mountPath);
   const filePath = stripSlashes(relativePath);
   return mountPath ? `${mountPath}/${filePath}` : filePath;

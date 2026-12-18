@@ -1,0 +1,44 @@
+name: Feature request
+description: Suggest something Vault Rooms should do, or do differently.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [ROADMAP.md](https://github.com/DNDark12/vault-rooms/blob/main/ROADMAP.md) first: your idea may already be planned. Describing the problem
+        you hit is more useful than a finished solution.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The situation and the problem you run into today.
+      placeholder: "My team shares a Kanban board, and when ..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help?
+      description: What you'd like Vault Rooms to do. Optional if you're not sure.
+  - type: textarea
+    id: workaround
+    attributes:
+      label: How do you handle it now?
+      description: Any workaround you use, or why there isn't one.
+  - type: dropdown
+    id: setup
+    attributes:
+      label: How do you use Vault Rooms?
+      options:
+        - Just me, across my own computers
+        - A small team (2-5 people)
+        - A larger team (6+ people)
+        - Not using it yet
+  - type: dropdown
+    id: importance
+    attributes:
+      label: How much does this matter to you?
+      options:
+        - Nice to have
+        - Important, I work around it often
+        - "Blocking: I can't use Vault Rooms without it"

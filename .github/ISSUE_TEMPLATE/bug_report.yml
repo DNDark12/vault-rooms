@@ -1,0 +1,102 @@
+name: Bug report
+description: Something in Vault Rooms doesn't work as described in the README.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this.
+
+        **Do not paste invite links, device tokens (`tr_dev_...`), `data.json`, `identity.json` or note contents you
+        don't want public.** For a security problem, use the repository's **Security** tab → **Report a
+        vulnerability** instead of this form.
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Vault Rooms version
+      description: Settings → Community plugins → Vault Rooms.
+      placeholder: "0.2.9"
+    validations:
+      required: true
+  - type: input
+    id: obsidian-version
+    attributes:
+      label: Obsidian version
+      description: Settings → General → Current version (both the app and the installer version if they differ).
+      placeholder: "1.15.1 (installer 1.12.7)"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system of the affected computer(s)
+      multiple: true
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: dropdown
+    id: role
+    attributes:
+      label: Which side shows the problem?
+      options:
+        - The hosting computer (runs the relay)
+        - A teammate's computer (joined with an invite)
+        - Both
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Setup, invites or joining
+        - Connection (can't connect, keeps going offline)
+        - File sync (missing, duplicated or conflicting files)
+        - Live editing / cursors in a note
+        - Permissions (someone can see or edit what they shouldn't, or can't when they should)
+        - Panel or settings UI
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the exact text of any notice or error shown in Obsidian.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. On the host, ...
+        2. On the teammate's computer, ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Connection test result (for connection problems)
+      description: Panel → Connection details → **Test connection**, or Settings → Vault Rooms → Servers → **Test**. Remove addresses you don't want public.
+      render: text
+  - type: textarea
+    id: console
+    attributes:
+      label: Developer console output
+      description: Optional. View → Toggle Developer Tools → Console; copy lines that mention Vault Rooms. Remove tokens and file names you don't want public.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked the README's "Troubleshooting" and "Known limitations" sections.
+          required: true
+        - label: This report contains no invite links, tokens or private note contents.
+          required: true

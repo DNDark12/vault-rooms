@@ -1,6 +1,6 @@
 import { Notice } from "obsidian";
 import { createInviteAcceptanceProof, type IdentityRotationRecord, type MigrationMode } from "@vault-rooms/protocol";
-import { verifyRotationRecord } from "vault-rooms-relay/embedded-core";
+import { verifyRotationRecord, type OwnerRecoveryOperation } from "vault-rooms-relay/embedded-core";
 import { RelayApiClient } from "../apiClient.js";
 import { runConnectionDiagnostics, type ConnectionDiagnosticsReport } from "../connectionDiagnostics.js";
 import {
@@ -49,6 +49,8 @@ export type ServerActionOptions = { notify?: boolean };
 
 /** Owns the embedded relay server lifecycle and per-server RelayApiClient construction/revocation. */
 export class ServerConnectionManager {
+  /** Connections whose missing SecretStorage token was already reported this session. */
+  private readonly credentialsMissingNotified = new Set<string>();
   private embeddedServer: EmbeddedRelayServer | null = null;
   private readonly lanShareReachability: LanShareReachabilityMonitor;
   private suppressLanShareRender = false;
@@ -221,7 +223,7 @@ export class ServerConnectionManager {
   }
 
   findInviteServer(baseUrl: string, serverId?: string): ServerConnection | undefined {
-    const activeServers = this.ctx.settings.servers.filter((server) => server.status === "active");
+    const activeServers = this.ctx.settings.servers.filter((server) => server.status === "active" && !server.credentialsMissing);
     if (serverId) {
       return activeServers.find((server) => server.serverId === serverId);
     }
@@ -351,7 +353,7 @@ export class ServerConnectionManager {
       return direct;
     }
 
-    const legacyCandidates = this.ctx.settings.servers.filter((server) => server.status === "active" && !server.serverId);
+    const legacyCandidates = this.ctx.settings.servers.filter((server) => server.status === "active" && !server.credentialsMissing && !server.serverId);
     for (const server of legacyCandidates) {
       let identity: Awaited<ReturnType<RelayApiClient["me"]>>;
       try {
@@ -605,8 +607,8 @@ export class ServerConnectionManager {
     return this.getOrCreateEmbeddedServer().getBootstrapPin();
   }
 
-  recoverEmbeddedOwnerDevice(deviceName: string) {
-    return this.getOrCreateEmbeddedServer().recoverOwnerDevice(deviceName);
+  recoverEmbeddedOwnerDevice(deviceName: string, pending?: OwnerRecoveryOperation[]) {
+    return this.getOrCreateEmbeddedServer().recoverOwnerDevice(deviceName, pending);
   }
 
   revokeRecoveredEmbeddedOwnerDevice(deviceId: string): Promise<void> {
@@ -638,11 +640,14 @@ export class ServerConnectionManager {
   }
 
   ownEmbeddedServerId(): string | undefined {
+    // A connection whose token is missing from SecretStorage can't act as the owner: leaving it out lets the panel
+    // offer Recover access for this computer's own relay.
+    const usable = this.ctx.settings.servers.filter((server) => !server.credentialsMissing);
     const markedId = this.ctx.settings.embeddedServerConnectionId;
-    if (markedId && this.ctx.settings.servers.some((server) => server.id === markedId)) {
+    if (markedId && usable.some((server) => server.id === markedId)) {
       return markedId;
     }
-    return this.ctx.settings.servers.find(isOwnEmbeddedServerConnection)?.id;
+    return usable.find(isOwnEmbeddedServerConnection)?.id;
   }
 
   async testConnection(baseUrl: string, pin?: PinnedServerInfo): Promise<void> {
@@ -729,6 +734,24 @@ export class ServerConnectionManager {
    */
   private markServerRevoked(server: ServerConnection): void {
     const current = this.currentConnection(server);
+    if (current.credentialsMissing) {
+      // The token was kept in Obsidian's SecretStorage and couldn't be read: the server never saw a bad login. The
+      // panel shows "No access" for this session, but it isn't saved as revoked - if the storage was only
+      // unavailable, the next start reads the token again (see persistSettingsWithDeviceTokens).
+      if (current.status !== "revoked") {
+        current.status = "revoked";
+        current.revokedForMissingCredentials = true;
+        if (server !== current) server.status = "revoked";
+      }
+      if (this.credentialsMissingNotified.has(current.id)) return;
+      this.credentialsMissingNotified.add(current.id);
+      this.ctx.renderOpenRoomsViews();
+      const nextStep = isOwnEmbeddedServerConnection(current)
+        ? "Use Recover access in the Vault Rooms panel to sign this computer in to its own server again."
+        : "If the login is lost, back up unsynced edits first. In Vault Rooms settings, choose Forget for this connection. Join with a new invite and choose Add to this computer for each room.";
+      new Notice(`"${server.baseUrl}" - this computer's saved login couldn't be read from Obsidian's secret storage (app data was cleared, the storage isn't available right now, or this vault's settings came from another computer). ${nextStep}`, 15000);
+      return;
+    }
     if (current.status === "revoked") {
       return;
     }

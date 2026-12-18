@@ -228,7 +228,7 @@ describe("CRDT sync flow (Phase 4)", () => {
 
     expect(await nextMessage(socket, "hello_ok")).toMatchObject({
       requestId: "h-capabilities",
-      capabilities: { crdtOperationReceipts: true }
+      capabilities: { crdtOperationReceipts: true, guardedJournalDeletes: true }
     });
 
     socket.sendJson({
@@ -240,7 +240,7 @@ describe("CRDT sync flow (Phase 4)", () => {
     });
     expect(await nextMessage(socket, "hello_ok")).toMatchObject({
       requestId: "h-capabilities-again",
-      capabilities: { crdtOperationReceipts: true }
+      capabilities: { crdtOperationReceipts: true, guardedJournalDeletes: true }
     });
   });
 

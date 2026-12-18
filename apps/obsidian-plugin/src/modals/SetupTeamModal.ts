@@ -49,10 +49,12 @@ export class SetupTeamModal extends Modal {
           new Notice("Display name is required.");
           return;
         }
+        button.setDisabled(true);
         try {
           await this.plugin.setupServer(this.displayName || "Existing owner", this.deviceName || "Obsidian desktop", this.teamName || undefined);
           this.close();
         } catch (error) {
+          button.setDisabled(false);
           new Notice(userFacingError(error, "Server setup failed"));
         }
       })

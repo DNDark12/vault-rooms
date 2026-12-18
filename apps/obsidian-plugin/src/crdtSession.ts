@@ -87,6 +87,8 @@ export type CrdtSessionManagerDeps = {
   /** Persist unique quarantined text before discarding its old identity. Recovery refuses to
    * remove any cached/live document when this callback is absent. */
   preserveRecoveredText?: (roomId: string, relativePath: string, text: string, expectedSha256: string | null) => Promise<void>;
+  /** A held disk edit has no shared Y.Doc history to merge against when adopting an uncached note. */
+  preserveUncachedDiskText?: (roomId: string, relativePath: string, text: string) => Promise<void>;
   isPathBlocked?: (roomId: string, relativePath: string) => boolean;
   /** Pending structural journal paths must not adopt a reconnect snapshot before their receipt is
    *  resolved, or an unrelated server document can overwrite the offline local note. */
@@ -349,6 +351,12 @@ export class CrdtSessionManager implements CrdtWsBridge {
     return this.sessions.has(sessionKey(roomId, relativePath));
   }
 
+  /** True when the relay already has a document at this path (an open session, a snapshot or an announce). */
+  hasKnownDocument(roomId: string, relativePath: string): boolean {
+    const key = sessionKey(roomId, relativePath);
+    return this.sessions.has(key) || this.knownEpoch.has(key);
+  }
+
   /** Presence half of main.ts's "Diagnose live editing" command - undefined when no session is open
    *  for this target, so the caller can distinguish "no session" from "session but no cursors". */
   describePresence(roomId: string, relativePath: string): ReturnType<CrdtPresenceSession["describe"]> | undefined {
@@ -477,9 +485,10 @@ export class CrdtSessionManager implements CrdtWsBridge {
   async resolveCreateOperation(
     roomId: string,
     relativePath: string,
-    operationId: string
+    operationId: string,
+    adoptIfExists = false
   ): Promise<{ relativePath: string }> {
-    const resolved = await this.ensureEpoch(roomId, relativePath, true, operationId);
+    const resolved = await this.ensureEpoch(roomId, relativePath, !adoptIfExists, operationId);
     return { relativePath: resolved.relativePath };
   }
 
@@ -730,6 +739,10 @@ export class CrdtSessionManager implements CrdtWsBridge {
     this.assertOpenCurrent(roomId, requestedPath, requestedKey, requestedGeneration);
     this.assertOpenCurrent(roomId, relativePath, key, assignedGeneration);
     const diskText = await this.deps.readDiskText(roomId, relativePath);
+    if (!persisted && !created.documentCreatedNow && diskText !== null) {
+      // Step 2 can materialize the server document before reconciliation reads disk again.
+      await this.deps.preserveUncachedDiskText?.(roomId, relativePath, diskText);
+    }
     this.assertOpenCurrent(roomId, requestedPath, requestedKey, requestedGeneration);
     this.assertOpenCurrent(roomId, relativePath, key, assignedGeneration);
     const doc = new Y.Doc();

@@ -219,7 +219,7 @@ async function handleMessage(
           requestId: message.requestId,
           userId: current.userId,
           deviceId: current.deviceId,
-          capabilities: { crdtOperationReceipts: true, portablePaths: true }
+          capabilities: { crdtOperationReceipts: true, portablePaths: true, guardedJournalDeletes: true }
         });
         return;
       }
@@ -249,7 +249,7 @@ async function handleMessage(
         requestId: message.requestId,
         userId: principal.userId,
         deviceId: principal.deviceId,
-        capabilities: { crdtOperationReceipts: true, portablePaths: true }
+        capabilities: { crdtOperationReceipts: true, portablePaths: true, guardedJournalDeletes: true }
       });
     } catch {
       // A malformed/missing token, or any other unexpected failure - treat it the same as an

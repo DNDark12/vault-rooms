@@ -17,8 +17,8 @@ any team. A room's access list grants or denies a user or a team, per path patte
 ## What it is not
 
 Not cloud sync, not NAT traversal, not mobile, and not a sandbox for other Obsidian plugins. It syncs every
-regular file in a shared folder - text as text, everything else as binary - except dotfiles and dotfolders (see
-"Known limitations"). Character-level co-editing applies only to Markdown notes (see "CRDT sync"); it starts on
+regular file in a shared folder - text as text, everything else as binary - except dotfiles and dotfolders, and,
+in rooms that block them, programs and scripts (see "Known limitations"). Character-level co-editing applies only to Markdown notes (see "CRDT sync"); it starts on
 for new rooms and can be changed per room.
 
 ## Quick start
@@ -201,6 +201,20 @@ Vault Rooms never grants permission to run someone else's plugin code.
 
 - No end-to-end encryption and no encrypted-at-rest database. The relay and authorized clients see plaintext.
 - No cloud relay, NAT traversal, or mobile support. Desktop, one LAN.
+- **Programs and scripts.** New rooms start with **Manage → Block programs and scripts** on: files that can run
+  code when opened - programs and installers (`.exe`, `.msi`, `.pkg`, `.app` bundles, ...), scripts (`.bat`,
+  `.ps1`, `.sh`, `.js`, `.py`, ...), shortcuts (`.lnk`, `.url`), disk images (`.iso`, `.dmg`), web pages (`.html`)
+  and Office documents that can carry macros (`.docm`, `.xlsm`, legacy `.doc`/`.xls`/`.ppt`) - are not shared.
+  They stay on the computer they were created on, with a notice; the relay refuses them for everyone, including
+  the room owner. The built-in list is `EXECUTABLE_FILE_EXTENSIONS` in `packages/protocol/src/paths.ts`; a room
+  manager can edit it per room under **Blocked file types** (add or remove extensions, or restore the built-in list).
+  An edited list is the room's own and does not pick up extensions added to the built-in list later. Rooms created
+  before this setting existed keep sharing every file type until a manager turns it on; turning it on hides such files
+  already in the room (they stay stored on the relay) and turning it off shares them again. Once the plugin sees
+  that sharing has resumed, it retries edits and deletes for previously shared files. Markdown inside an app bundle
+  uses live editing when enabled. If the plugin lacks the cached document needed to merge a held edit, it saves
+  the changed text as a conflict copy. In writable rooms, files created while blocked are picked up at the next
+  mount. If a different file arrives at the same path first, the plugin keeps the local file as a conflict copy.
 - Synced file types: every regular file in a room's folder, with one exception (below). Markdown, `.txt`,
   `.canvas`, `.json`, `.csv`, and `.excalidraw` sync as UTF-8 text; every other extension (images, PDFs, audio,
   video, Office documents, anything unlisted) uses base64 on the current sync wire. The relay decodes it before
@@ -311,6 +325,8 @@ Build with `pnpm build:plugin`, then copy root `manifest.json`, `main.js` and `s
 
 1. Update both manifests, every workspace package version and `versions.json` together. The current prepared
    version is **0.2.9**; see [release notes and verification](docs/superpowers/specs/2026-10-02-release-0.2.9.md).
+   Unreleased changes since then, with deploy notes, are in
+   [owner recovery and blocked files](docs/superpowers/specs/2026-12-17-owner-recovery-and-blocked-files.md).
 2. Run `pnpm typecheck`, `pnpm test`, `pnpm build:plugin` and `pnpm audit --prod`. The build includes the bundle
    scan. Commit the regenerated root assets and verify that a rebuild leaves them unchanged.
 3. Push `develop` and check its CI, then integrate into `main` and check that CI too. Branch CI validates

@@ -19,10 +19,13 @@ const BY_CODE = {
   CRDT_CAPABILITY_REQUIRED: "This connection doesn't support live editing - reconnect, or update the plugin.",
   CRDT_OPERATION_DEVICE_MISMATCH: "That offline change belongs to another device and was not replayed.",
   CRDT_STALE_EPOCH: "This note was reset on the server - reopen it.",
+  CRDT_RECEIPT_UNVERIFIABLE: "This server could not confirm which note an earlier offline change named.",
   CRDT_INVALID_UPDATE: "A live-editing update couldn't be applied.",
   CRDT_WRITE_UNSUPPORTED: "This note uses live editing - update the plugin to edit it.",
   STORAGE_QUOTA_EXCEEDED:
-    "The store on the hosting device is full - delete files in this room, then run the reclaim command on that device."
+    "The store on the hosting device is full - delete files in this room, then run the reclaim command on that device.",
+  BLOCKED_FILE_TYPE:
+    "This room doesn't share this file type - the file stays on this computer only."
 } satisfies Record<ErrorCode, string>;
 
 /** `SCREAMING_SNAKE` with no lowercase and no spaces is never prose a human wrote for a user. Used

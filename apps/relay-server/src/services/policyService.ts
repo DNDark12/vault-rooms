@@ -1,7 +1,7 @@
-import { AppError, type AclRule, type Permission } from "@vault-rooms/protocol";
+import { AppError, isBlockedFileType as matchesBlockedFileType, type AclRule, type Permission } from "@vault-rooms/protocol";
 import { evaluatePolicy } from "@vault-rooms/policy";
 import type { DevicePrincipal, RelayRepository } from "../db/repositories/relayRepository.js";
-import type { RoomRow } from "../db/schema.js";
+import { roomBlockedFileTypes, type RoomRow } from "../db/schema.js";
 import type { ConnectionRegistry } from "../sync/connectionRegistry.js";
 import { describePermission } from "./userFacingMessages.js";
 
@@ -23,6 +23,7 @@ export function hasRoomPermission(input: {
   // other caller keeps the previous behavior by omitting it.
   teamIds?: string[];
 }): boolean {
+  if (isBlockedFileType(input.room, input.permission, input.relativePath)) return false;
   const resource = input.permission.startsWith("room:")
     ? { type: "room" as const, roomId: input.room.id, roomOwnerUserId: input.room.owner_user_id }
     : { type: "file" as const, roomId: input.room.id, roomOwnerUserId: input.room.owner_user_id, relativePath: input.relativePath ?? "" };
@@ -48,6 +49,7 @@ export function assertRoomPermission(input: {
   permission: Permission;
   relativePath?: string;
 }): void {
+  assertFileTypeAllowed(input.room, input.permission, input.relativePath);
   const resource = input.permission.startsWith("room:")
     ? { type: "room" as const, roomId: input.room.id, roomOwnerUserId: input.room.owner_user_id }
     : { type: "file" as const, roomId: input.room.id, roomOwnerUserId: input.room.owner_user_id, relativePath: input.relativePath ?? "" };
@@ -77,6 +79,26 @@ export function assertRoomPermission(input: {
     // The audit row above keeps the raw permission code for operators; the message a user reads names
     // the action instead.
     throw new AppError("PERMISSION_DENIED", `You don't have permission to ${describePermission(input.permission)}.`, 403);
+  }
+}
+
+/**
+ * A room with `block_executables` set refuses programs, scripts and other files that can run code, for everyone
+ * including its owner: they are not listed, read, written, renamed to or sent live. Checked ahead of the ACL so
+ * that no allow rule can reopen them.
+ */
+export function isBlockedFileType(room: RoomRow, permission: Permission, relativePath: string | undefined): boolean {
+  return Boolean(room.block_executables) && permission.startsWith("file:") && relativePath !== undefined &&
+    matchesBlockedFileType(relativePath, roomBlockedFileTypes(room).set);
+}
+
+export function assertFileTypeAllowed(room: RoomRow, permission: Permission, relativePath: string | undefined): void {
+  if (isBlockedFileType(room, permission, relativePath)) {
+    throw new AppError(
+      "BLOCKED_FILE_TYPE",
+      "This room doesn't share this file type. A room manager can change the blocked file types in Manage.",
+      422
+    );
   }
 }
 

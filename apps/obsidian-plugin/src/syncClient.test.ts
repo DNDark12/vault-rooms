@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canonicalPathForConflictCopy, createConflictCopyPath, mountPathForRoom, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type VaultAdapter } from "./syncClient.js";
+import { canonicalPathForConflictCopy, createConflictCopyPath, isRoomBlockedFileType, isRoomListedFileType, mountPathForRoom, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type VaultAdapter } from "./syncClient.js";
 
 class FakeVaultAdapter implements VaultAdapter {
   files = new Map<string, string>();
@@ -227,6 +227,79 @@ describe("plugin sync core", () => {
     expect(await vault.read("Vault Rooms/demo/Projects Demo/Board.md")).toBe("# server wins\n");
     expect(await vault.exists("Vault Rooms/demo/Projects Demo/Board (conflict B laptop 2026-07-06T120000).md")).toBe(false);
     expect(room.files["Board.md"]).toMatchObject({ serverVersion: 3, serverSha256: "newer", dirty: false });
+  });
+
+  it.each([
+    { allowSameVersion: false, recoverFile: true },
+    { allowSameVersion: true, recoverFile: true },
+    { allowSameVersion: false, recoverFile: false }
+  ])("preserves a never-shared script after unblock (allowSameVersion=$allowSameVersion, recoverFile=$recoverFile)", async ({ allowSameVersion, recoverFile }) => {
+    const vault = new FakeVaultAdapter();
+    if (!recoverFile) (vault as VaultAdapter).recoverFile = undefined;
+    const api = new FakeApi();
+    const engine = new VaultSyncEngine(vault, api, () => new Date("2026-07-06T12:00:00Z"));
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, blockExecutables: true, files: {} };
+    const local = Buffer.from([0xff, 0, 0x80]).toString("base64");
+    const content = Buffer.from("remote").toString("base64");
+    await vault.write("Room/new.sh", local);
+    await engine.pushLocalChange(room, "new.sh", "B");
+    expect(api.writes).toEqual([]);
+    expect(room.files).toEqual({});
+
+    room.blockExecutables = false;
+    const remote = { relativePath: "new.sh", version: 1, sha256: await VaultSyncEngine.sha256(content), content };
+    await engine.applyRemoteChange(room, remote, "B", allowSameVersion);
+
+    expect(await vault.read("Room/new.sh")).toBe(content);
+    expect(vault.files.get("Room/new (conflict B 2026-07-06T120000).sh")).toBe(local);
+    expect(room.files["new.sh"]).toMatchObject({ serverVersion: 1, serverSha256: remote.sha256, dirty: false });
+    expect(api.writes).toEqual([]);
+  });
+
+  it("preserves a writer's local script on remote delete, including a recreation over a tombstone", async () => {
+    const vault = new FakeVaultAdapter();
+    const engine = new VaultSyncEngine(vault, new FakeApi(), () => new Date("2026-07-06T12:00:00Z"));
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, blockExecutables: false, files: {} };
+    for (const version of [2, 4]) {
+      await vault.write("Room/new.sh", Buffer.from(`local ${version}`).toString("base64"));
+      await engine.applyRemoteDelete(room, { relativePath: "new.sh", version }, "B");
+      expect(await vault.exists("Room/new.sh")).toBe(false);
+      expect(room.files["new.sh"]).toMatchObject({ serverVersion: version, serverSha256: null, dirty: false });
+    }
+    expect([...vault.files.values()]).toEqual([Buffer.from("local 2").toString("base64"), Buffer.from("local 4").toString("base64")]);
+  });
+
+  it("preserves a file created in an app bundle between the initial disk check and a remote write", async () => {
+    const vault = new FakeVaultAdapter();
+    const engine = new VaultSyncEngine(vault, new FakeApi(), () => new Date("2026-07-06T12:00:00Z"));
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, files: {} };
+    const relativePath = "Tool.app/example.txt";
+    vault.exists = async (path) => {
+      const existed = vault.files.has(path);
+      if (path === "Room/Tool.app/example.txt" && !existed) vault.files.set(path, "local");
+      return existed;
+    };
+    await engine.applyRemoteChange(room, { relativePath, version: 1, sha256: "s1", content: "remote" }, "B");
+    expect(vault.files.get("Room/Tool.app/example (conflict B 2026-07-06T120000).txt")).toBe("local");
+    expect(vault.files.get("Room/Tool.app/example.txt")).toBe("remote");
+  });
+
+  it("avoids conflict copies for identical untracked scripts, clean tracked updates and read-only copies", async () => {
+    const vault = new FakeVaultAdapter();
+    const engine = new VaultSyncEngine(vault, new FakeApi());
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, files: {} };
+    const relativePath = "new.sh";
+    const content = Buffer.from("same").toString("base64");
+    await vault.write("Room/new.sh", content);
+    await engine.applyRemoteChange(room, { relativePath, version: 1, sha256: await VaultSyncEngine.sha256(content), content }, "B");
+    const next = Buffer.from("new").toString("base64");
+    await engine.applyRemoteChange(room, { relativePath, version: 2, sha256: await VaultSyncEngine.sha256(next), content: next }, "B");
+    expect([...vault.files.values()]).toEqual([next]);
+
+    room.canPushLocalEdits = false;
+    room.files = {};
+    await engine.applyRemoteChange(room, { relativePath, version: 3, sha256: await VaultSyncEngine.sha256(content), content }, "B");
+    expect([...vault.files.values()]).toEqual([content]);
   });
 
   it("ignores remote changes and deletes that are not newer than tracked state", async () => {
@@ -678,5 +751,42 @@ describe("collision recovery preservation", () => {
     await engine.applyRemoteChange(room, { relativePath: "note.md", version: 5, sha256: "survivor", content: "survivor" }, "server", true);
     expect(vault.files.get("Room/Note (conflict device 2026-10-01T000000).md")).toBe("quarantined local");
     expect(vault.files.get("Room/Note.md")).toBe("survivor");
+  });
+});
+
+describe("isRoomBlockedFileType", () => {
+  it("uses the room's own list, the built-in one without it, and only while blocking is on", () => {
+    expect(isRoomBlockedFileType({ blockExecutables: true }, "setup.exe")).toBe(true);
+    expect(isRoomBlockedFileType({ blockExecutables: false }, "setup.exe")).toBe(false);
+    const custom = { blockExecutables: true, blockedFileExtensions: ["xyz"] };
+    expect(isRoomBlockedFileType(custom, "export.XYZ")).toBe(true);
+    expect(isRoomBlockedFileType(custom, "setup.exe")).toBe(false);
+    const switchedOff = { ...custom, blockExecutables: false };
+    expect(isRoomListedFileType(switchedOff, "export.xyz")).toBe(true);
+    // A damaged saved list is not trusted: the built-in list applies.
+    expect(isRoomBlockedFileType({ blockExecutables: true, blockedFileExtensions: ["a/b"] }, "setup.exe")).toBe(true);
+  });
+});
+
+describe("local files a remote change cannot overwrite", () => {
+  it.each(["download", "delete"])("preserves local-only data when an extension leaves the block list before a remote %s", async (kind) => {
+    const roomState: MountedRoomState = {
+      roomId: "qa", serverId: "fake", mountPath: "Shared", files: {},
+      blockExecutables: true, blockedFileExtensions: ["sh", "exe"], canPushLocalEdits: true
+    };
+    const vault = new FakeVaultAdapter();
+    const sync = new VaultSyncEngine(vault, new FakeApi());
+    // The local watcher deliberately leaves new blocked files untracked.
+    vault.files.set("Shared/example.sh", "local unsynced work");
+    expect(isRoomBlockedFileType(roomState, "example.sh")).toBe(true);
+    roomState.blockedFileExtensions = ["exe"];
+    if (kind === "download") {
+      await sync.applyRemoteChange(roomState, {
+        relativePath: "example.sh", version: 1, sha256: "different", content: "already existed on relay", contentEncoding: "utf8"
+      }, "QA");
+    } else {
+      await sync.applyRemoteDelete(roomState, { relativePath: "example.sh", version: 2 }, "QA");
+    }
+    expect([...vault.files.values()]).toContain("local unsynced work");
   });
 });

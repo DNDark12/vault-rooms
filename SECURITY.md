@@ -90,7 +90,17 @@ per-path ACL checks.
   mutating or broadcasting again. Replay re-runs the full ACL check every time, so access revoked while a device
   was offline rejects the pending change rather than honouring it. A receipt is only ever returned to the device
   that created it. Replay requires the relay to advertise support; an older relay leaves the journal untouched
-  rather than accepting an unsafe retry.
+  rather than accepting an unsafe retry. A room policy that blocks a previously attempted operation pauses
+  that operation and its dependent paths until the policy allows replay. Deletes following an acknowledgement
+  require the same device, receipt, file ID, epoch, path and current version. When the relay cannot prove which
+  document such a delete targets, the plugin never falls back to deleting by name or version: it holds that
+  entry (saved, so it survives a restart), tells the user once that the note is still shared in the room, and
+  keeps replaying independent changes. A relay that does not advertise guarded deletes holds it until the relay
+  is upgraded; a rename receipt written before file IDs were recorded holds it until the remote file is gone or
+  the note is recreated locally. While held, the note's name is not downloaded again, and a teammate's delete
+  settles the entry at once. Moving a live note into a file type the room refuses, whether the move is queued
+  offline or seen directly, completes on this computer only: the relay would delete the old name without a
+  version check, so the shared note stays in the room, downloads again, and the user is told.
 - **A journal entry names files, and is not encrypted at rest.** See "Token storage" below - the same `data.json`
   caveats apply to the pending paths it records.
 
@@ -102,7 +112,11 @@ Live editing off from **Manage**.
 
 - Invite tokens (`tr_inv_...`) and device tokens (`tr_dev_...`) are generated with a CSPRNG (`crypto.randomBytes`).
 - The relay only ever stores a **SHA-256 hash** of each token, never the token itself - a stolen database dump cannot be used to reconstruct working tokens.
-- The **client** side is weaker: the plugin stores its own device token in Obsidian's plugin data JSON (`data.json` under the plugin's folder in `.obsidian/plugins/vault-rooms/`), in plaintext, unencrypted at rest. This is standard practice for Obsidian plugin settings generally, but it means anyone with filesystem access to that device (or a backup of it) can read the token and use it to impersonate that device against the relay until it's revoked.
+- On the **client**, the plugin keeps its device token in Obsidian's **secret storage** (Obsidian 1.11.4 and later), which Obsidian stores outside the vault folder, keyed to this vault. `data.json` under `.obsidian/plugins/vault-rooms/` keeps the rest of the connection with an empty token, so vault backups, Git repositories and a `.obsidian` folder synced to another computer no longer carry a working login. Tokens saved by 0.2.x in `data.json` are moved there the first time the new version loads. If secret storage is unavailable or refuses the write, the token stays in `data.json` as before rather than being lost.
+- The plugin stages a rotated token under a separate key and saves its reference together with the relay URL and TLS pin. An interrupted upgrade leaves the old HTTP settings unable to load the new TLS token. The plugin clears removed or replaced tokens after the settings save succeeds. If saving fails, it tries to clear the staged token. A crash can leave an unreferenced secret, and a previous token already revoked by the relay will require a new login.
+- Secret storage is not a sandbox: any plugin enabled in the same vault can read it, and anyone using the unlocked computer can too. A stolen or copied token still impersonates that device until it's revoked.
+- If the token is gone from secret storage (Obsidian's app data was cleared, or the vault's settings were copied from another computer), the plugin says so instead of reporting a revoked login. If the login is lost, a teammate should back up unsynced edits, choose **Forget** for the old connection in Vault Rooms settings, join with a new invite link, then choose **Add to this computer** for each room. Forgetting a connection removes its local sync tracking and pending operations but keeps the files. The hosting computer uses **Recover access** in the panel. Downgrading the plugin to 0.2.x after this change has the same effect, because 0.2.x only reads `data.json`.
+- During **Recover access**, the embedded relay checks pending create and rename requests against receipts for the same owner, device, room and request payload. It copies matching results to fresh operation IDs for the replacement device. This lets the plugin recover the assigned filename even if the original acknowledgement was lost. Network requests still require the device that owns each receipt.
 - A leaked/stolen device should be revoked individually (see "Revocation limitations" below) - this invalidates the specific token immediately, without affecting the same user's other devices.
 - The same `data.json` also holds mounted-room bookkeeping and, when a Markdown note was created or renamed while
   disconnected, the pending operation journal. Those entries contain **file and folder names** (old and new paths)
@@ -130,6 +144,20 @@ Treat revocation as "stop this person's future access," not "erase what they alr
 ## No plugin sandbox
 
 Vault Rooms does not, and cannot, sandbox other Obsidian community plugins. If another locally-installed plugin (yours or a teammate's) can read a file in the vault, it can read a Vault Rooms-synced file exactly the same as any other vault file - Vault Rooms' ACLs govern what syncs *between devices*, not what other local software on a device that already has legitimate read access can do with the content once it's there. This is a fundamental Obsidian platform constraint, not something Vault Rooms could fix from a plugin sandbox.
+
+### Plugins that run code written in notes
+
+The same constraint applies in the other direction, and it matters more: some plugins execute code that is written
+inside a note - for example Dataview JavaScript queries (`dataviewjs` blocks and inline JS), Templater user scripts
+and `<% %>` commands, or any plugin that evaluates scripts stored in the vault. When such a plugin is enabled on your
+device, **anyone who can write to a room you have mounted can run code on your computer** by putting it in a synced
+note, with the same access as Obsidian itself. Vault Rooms syncs the note like any other text; it does not and
+cannot tell code from content, and it cannot stop another plugin from running it.
+
+- In vaults that mount rooms, turn off JavaScript execution in those plugins (Dataview: *Enable JavaScript
+  queries* / *Enable inline JavaScript queries*; Templater: limit the template and user-script folders to folders
+  outside every room folder, and do not enable *Trigger Templater on new file creation* for room folders).
+- Only grant write access to a room to people you would also trust to run software on the computers that mount it.
 
 ## Bootstrap and other unauthenticated endpoints
 
@@ -167,6 +195,20 @@ the relay rejects it. That covers the vault's own config folder, `.git/`, `node_
 such as `.env` or a `.secrets/` folder. Sharing a folder therefore does not risk shipping local credentials that
 happen to sit inside it. This is a deliberate default, not a configurable filter: there is currently no way to
 opt a dotfile back into sync.
+
+Rooms with **Block programs and scripts** on (the default for new rooms) also refuse files that can run code when
+opened: programs, installers, scripts, shortcuts, disk images, web pages and Office documents that can carry
+macros (`EXECUTABLE_FILE_EXTENSIONS` in `packages/protocol/src/paths.ts`). A room manager can replace that list with
+the room's own under **Blocked file types**; removing an extension shares that type with every member, and an edited
+list does not gain extensions later added to the built-in one. The relay enforces the room's list ahead of the ACL,
+for every member including the room owner: such files are not listed, read, written, renamed to or sent live, and
+current plugins neither upload them nor write them to disk. It is matched by file extension, so it stops a writer
+from planting an installer or a script on other members' computers; it does not inspect file contents, and it does
+not cover plugins that run code written inside notes (see "Plugins that run code written in notes"). A saved
+change reaches connected members at once (`room_file_policy_changed`); plugins too old to know that message pick it
+up on their next room refresh, and the relay checks the current setting on every request either way. Plugins that
+predate per-room lists keep matching the built-in list on their side: they may try to send a type the room added
+(the relay refuses it) or not download a type the room removed.
 
 ## Reporting a vulnerability
 

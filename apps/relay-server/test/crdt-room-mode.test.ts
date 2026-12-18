@@ -162,6 +162,45 @@ describe("CRDT room mode (Phase 3)", () => {
     expect(modeChanged).toMatchObject({ roomId: room.id, crdtEnabled: false });
   });
 
+  it("saving Block programs and scripts broadcasts room_file_policy_changed to a subscribed connection", async () => {
+    const { app, owner, room } = await setup();
+    const socket = await connect(app);
+    socket.sendJson({
+      type: "hello",
+      requestId: "h1",
+      token: owner.deviceToken,
+      client: { kind: "obsidian-plugin", version: "0.3.0", deviceName: "Owner laptop" }
+    });
+    await nextMessage(socket, "hello_ok");
+    socket.sendJson({ type: "subscribe_room", requestId: "s1", roomId: room.id });
+    await nextMessage(socket, "room_snapshot");
+    const patch = (blockExecutables: boolean) => app.inject({
+      method: "PATCH",
+      url: `/api/rooms/${room.id}`,
+      headers: { authorization: `Bearer ${owner.deviceToken}` },
+      payload: { name: room.name, type: room.type, sourcePath: room.sourcePath, mountName: room.mountName, blockExecutables }
+    });
+
+    expect(room.blockExecutables).toBe(true);
+    const turnedOff = nextMessage(socket, "room_file_policy_changed");
+    expect((await patch(false)).statusCode).toBe(200);
+    expect(await turnedOff).toEqual({ type: "room_file_policy_changed", roomId: room.id, blockExecutables: false, blockedFileExtensions: room.blockedFileExtensions });
+    const turnedOn = nextMessage(socket, "room_file_policy_changed");
+    expect((await patch(true)).statusCode).toBe(200);
+    expect(await turnedOn).toEqual({ type: "room_file_policy_changed", roomId: room.id, blockExecutables: true, blockedFileExtensions: room.blockedFileExtensions });
+
+    // Editing only the list is a policy change too.
+    const listChanged = nextMessage(socket, "room_file_policy_changed");
+    const edited = await app.inject({
+      method: "PATCH",
+      url: `/api/rooms/${room.id}`,
+      headers: { authorization: `Bearer ${owner.deviceToken}` },
+      payload: { name: room.name, type: room.type, sourcePath: room.sourcePath, mountName: room.mountName, blockedFileExtensions: ["sh"] }
+    });
+    expect(edited.statusCode).toBe(200);
+    expect(await listChanged).toEqual({ type: "room_file_policy_changed", roomId: room.id, blockExecutables: true, blockedFileExtensions: ["sh"] });
+  });
+
   it("room_snapshot carries crdtEpoch for .md files in a CRDT-enabled room, and omits it otherwise", async () => {
     const { app, owner, room } = await setup();
     await app.inject({

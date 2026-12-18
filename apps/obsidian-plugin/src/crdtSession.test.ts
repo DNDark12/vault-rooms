@@ -196,6 +196,18 @@ describe("CrdtSessionManager - first create", () => {
     }));
   });
 
+  it("preserves the adopt flag on receipt lookup after a mode change", async () => {
+    const harness = createHarness({ isRoomCrdtEnabled: () => false });
+    const result = harness.manager.resolveCreateOperation("room_1", "Held.md", "op_old", true);
+    const sent = harness.sent.find((message) => message.type === "crdt_create")!;
+    await ack(harness, {
+      type: "crdt_created", requestId: sent.requestId, roomId: "room_1", relativePath: "Held.md",
+      documentId: "file_old", epoch: 0, adopted: true
+    });
+    await result;
+    expect(sent).toMatchObject({ operationId: "op_old", adoptIfExists: true });
+  });
+
   it("resolves structural receipts without opening a CRDT session after room mode changed", async () => {
     const harness = createHarness({ isRoomCrdtEnabled: () => false });
     const resolver = harness.manager as unknown as {
@@ -492,6 +504,25 @@ describe("CrdtSessionManager - bidirectional handshake and outbound recovery", (
     harness.manager.onConnected();
 
     expect(harness.sent.some((message) => message.type === "crdt_sync_step1")).toBe(false);
+  });
+
+  it("preserves an uncached held edit before the first handshake materializes the existing document", async () => {
+    const preserved: string[] = [];
+    const harness = createHarness({
+      preserveUncachedDiskText: async (_roomId, _path, text) => { preserved.push(text); }
+    });
+    const relativePath = "Tool.app/Readme.md";
+    harness.disk.set(`r/${relativePath}`, "held edit");
+    await harness.manager.handleRoomSnapshot("r", [{ relativePath, crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("r", relativePath, { brandNewNote: false });
+    const step1 = harness.sent.find((message) => message.type === "crdt_sync_step1")!;
+    const remote = new Y.Doc();
+    remote.getText(CRDT_TEXT_KEY).insert(0, "server text");
+    await ack(harness, { type: "crdt_sync_step2", requestId: step1.requestId, roomId: "r", relativePath,
+      epoch: 0, update: Buffer.from(Y.encodeStateAsUpdate(remote)).toString("base64") });
+    await session.initialSync;
+    expect(harness.disk.get(`r/${relativePath}`)).toBe("server text");
+    expect(preserved).toEqual(["held edit"]);
   });
 
   it("applies the server's step2 answer to our own step1 and merges it into the doc", async () => {

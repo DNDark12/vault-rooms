@@ -1,4 +1,4 @@
-import type { ContentType, TeamRole } from "@vault-rooms/protocol";
+import { EXECUTABLE_FILE_EXTENSIONS, normalizeBlockedFileExtensions, type ContentType, type TeamRole } from "@vault-rooms/protocol";
 
 export type TeamRow = {
   id: string;
@@ -73,7 +73,35 @@ export type RoomRow = {
   updated_at: string;
   /** SQLite CRDT opt-in flag; only eligible Markdown files use it. */
   crdt_enabled: 0 | 1;
+  /** Refuse programs, scripts and other files that can run code (isExecutableFileType). New rooms start at 1;
+   *  rooms created before this column existed keep sharing every file type (0). */
+  block_executables: 0 | 1;
+  /** JSON list of the extensions this room blocks while block_executables is on. Null: EXECUTABLE_FILE_EXTENSIONS. */
+  blocked_file_extensions: string | null;
 };
+
+const blockedTypeCache = new Map<string, { list: readonly string[]; set: ReadonlySet<string> }>();
+// Sorted like a saved list, so clients can compare the two directly.
+const DEFAULT_BLOCKED_TYPES = { list: [...EXECUTABLE_FILE_EXTENSIONS].sort(), set: new Set(EXECUTABLE_FILE_EXTENSIONS) };
+
+/** The extensions a room blocks while blocking is on. A stored list that no longer parses falls back to the default. */
+export function roomBlockedFileTypes(room: Pick<RoomRow, "blocked_file_extensions">): { list: readonly string[]; set: ReadonlySet<string> } {
+  const stored = room.blocked_file_extensions;
+  if (stored === null) return DEFAULT_BLOCKED_TYPES;
+  const cached = blockedTypeCache.get(stored);
+  if (cached) return cached;
+  let list: string[] | null = null;
+  try {
+    list = normalizeBlockedFileExtensions(JSON.parse(stored));
+  } catch {
+    list = null;
+  }
+  const parsed = list ? { list, set: new Set(list) } : DEFAULT_BLOCKED_TYPES;
+  // Few distinct lists exist at once; dropping them all keeps this bounded without bookkeeping.
+  if (blockedTypeCache.size >= 64) blockedTypeCache.clear();
+  blockedTypeCache.set(stored, parsed);
+  return parsed;
+}
 
 export type RoomCapabilityRow = {
   id: string;

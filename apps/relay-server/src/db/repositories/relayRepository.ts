@@ -75,6 +75,14 @@ export type BootstrapResult = {
   team?: { id: string; slug: string; name: string };
 };
 
+/** In-process owner recovery only. Ordinary network replays stay bound to the issuing device. */
+export type OwnerRecoveryOperation = {
+  roomId: string;
+  deviceId: string;
+  operationId: string;
+  relativePath: string;
+} & ({ kind: "create"; adoptIfExists?: boolean } | { kind: "rename"; oldRelativePath: string });
+
 type InviteCreateTarget =
   | { teamId: string; role: TeamRole; roomId?: undefined; permissionPreset?: undefined }
   | { roomId: string; permissionPreset: "reader" | "editor"; teamId?: undefined; role?: undefined }
@@ -297,7 +305,11 @@ export class RelayRepository {
     };
   }
 
-  recoverServerOwnerDevice(input: { deviceName: string; tokenSecurity: "plain" | "tls" }): BootstrapResult & { isServerOwner: true } {
+  recoverServerOwnerDevice(input: {
+    deviceName: string;
+    tokenSecurity: "plain" | "tls";
+    pending?: OwnerRecoveryOperation[];
+  }): BootstrapResult & { isServerOwner: true; receiptIds: Map<string, string> } {
     const recover = this.db.transaction(() => {
       const ownerUserId = this.getServerOwnerId();
       const owner = ownerUserId ? this.getUser(ownerUserId) : null;
@@ -321,12 +333,36 @@ export class RelayRepository {
         resourceId: deviceId,
         metadata: { tokenSecurity: input.tokenSecurity }
       });
+      // Copy only committed results for this owner's previous device. Keep the original receipt
+      // valid if saving the new login fails. A missing receipt leaves the original request intact.
+      const receiptIds = new Map<string, string>();
+      for (const operation of input.pending ?? []) {
+        if (this.authenticateDeviceById(operation.deviceId)?.userId !== owner.id) continue;
+        try {
+          const receipt = operation.kind === "create"
+            ? this.files.replayCrdtCreateReceipt(operation)
+            : this.files.replayCrdtRenameReceipt(operation);
+          if (!receipt) continue;
+        } catch (error) {
+          // Leave an unverifiable entry on its original ID. Storage failures still abort recovery.
+          if (error instanceof AppError && (error.code === "VALIDATION_ERROR" || error.code === "CRDT_OPERATION_DEVICE_MISMATCH")) continue;
+          throw error;
+        }
+        const replacementId = createId("req");
+        this.db.prepare(`
+          insert into crdt_operation_receipts(room_id, operation_id, device_id, operation_kind, payload_hash, result_json, created_at)
+          select room_id, ?, ?, operation_kind, payload_hash, result_json, ?
+          from crdt_operation_receipts where room_id = ? and operation_id = ? and device_id = ?
+        `).run(replacementId, deviceId, now, operation.roomId, operation.operationId, operation.deviceId);
+        receiptIds.set(operation.operationId, replacementId);
+      }
       return {
+        receiptIds,
         user: { id: owner.id, displayName: owner.display_name },
         device: { id: deviceId, displayName: input.deviceName },
         deviceToken,
         isServerOwner: true
-      } satisfies BootstrapResult & { isServerOwner: true };
+      } satisfies BootstrapResult & { isServerOwner: true; receiptIds: Map<string, string> };
     });
     return recover();
   }
@@ -776,6 +812,7 @@ export class RelayRepository {
     ownerUserId: string;
     conflictPolicy?: "keep_both" | "owner_wins";
     crdtEnabled?: boolean;
+    blockExecutables?: boolean;
     capabilities: Array<{ pluginId: string; displayName: string; mode: CapabilityMode; minVersion?: string }>;
   }): RoomRow {
     const now = new Date().toISOString();
@@ -784,7 +821,7 @@ export class RelayRepository {
     const create = this.db.transaction(() => {
       this.db
         .prepare(
-          "insert into rooms(id, name, type, source_path, mount_name, owner_user_id, conflict_policy, crdt_enabled, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+          "insert into rooms(id, name, type, source_path, mount_name, owner_user_id, conflict_policy, crdt_enabled, block_executables, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .run(
           roomId,
@@ -795,6 +832,7 @@ export class RelayRepository {
           input.ownerUserId,
           conflictPolicy,
           input.crdtEnabled === false ? 0 : 1,
+          input.blockExecutables === false ? 0 : 1,
           now,
           now
         );
@@ -872,6 +910,51 @@ export class RelayRepository {
       });
     });
     update();
+    const updated = this.getRoom(input.roomId);
+    if (!updated) {
+      throw new Error("Failed to update room");
+    }
+    return updated;
+  }
+
+  /** Turns refusing programs and scripts on or off for a room, audited like the other room settings. */
+  setRoomBlockExecutables(input: { roomId: string; actorUserId: string; enabled: boolean }): RoomRow {
+    const set = this.db.transaction(() => {
+      this.db.prepare("update rooms set block_executables = ?, updated_at = ? where id = ?").run(input.enabled ? 1 : 0, new Date().toISOString(), input.roomId);
+      this.audit({
+        teamId: null,
+        actorType: "user",
+        actorId: input.actorUserId,
+        action: input.enabled ? "room.executables_blocked" : "room.executables_allowed",
+        resourceType: "room",
+        resourceId: input.roomId,
+        metadata: {}
+      });
+    });
+    set();
+    const updated = this.getRoom(input.roomId);
+    if (!updated) {
+      throw new Error("Failed to update room");
+    }
+    return updated;
+  }
+
+  /** Saves the extensions a room blocks while blocking is on (null: the built-in list), audited like the switch. */
+  setRoomBlockedFileExtensions(input: { roomId: string; actorUserId: string; extensions: string[] | null }): RoomRow {
+    const set = this.db.transaction(() => {
+      this.db.prepare("update rooms set blocked_file_extensions = ?, updated_at = ? where id = ?")
+        .run(input.extensions === null ? null : JSON.stringify(input.extensions), new Date().toISOString(), input.roomId);
+      this.audit({
+        teamId: null,
+        actorType: "user",
+        actorId: input.actorUserId,
+        action: "room.blocked_file_types_changed",
+        resourceType: "room",
+        resourceId: input.roomId,
+        metadata: input.extensions === null ? { builtIn: true } : { count: input.extensions.length }
+      });
+    });
+    set();
     const updated = this.getRoom(input.roomId);
     if (!updated) {
       throw new Error("Failed to update room");
@@ -1172,13 +1255,7 @@ export class RelayRepository {
     return this.files.writeFile(input);
   }
 
-  deleteFile(input: {
-    roomId: string;
-    relativePath: string;
-    baseVersion: number;
-    actorUserId: string;
-    crdtAuthoritative?: boolean;
-  }): FileDeleteResult {
+  deleteFile(input: Parameters<RelayFileRepository["deleteFile"]>[0]): FileDeleteResult {
     return this.files.deleteFile(input);
   }
 

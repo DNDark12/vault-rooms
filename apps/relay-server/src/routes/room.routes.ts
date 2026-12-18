@@ -1,9 +1,11 @@
 import type { FastifyInstance } from "fastify";
-import { AppError, assertPortablePath, isCrdtEligiblePath, normalizeRelativePath, type CapabilityMode, type ConflictPolicy, type Permission, type SubjectType } from "@vault-rooms/protocol";
+import {
+  AppError, assertPortablePath, EXECUTABLE_FILE_EXTENSIONS, isCrdtEligiblePath, MAX_BLOCKED_FILE_EXTENSIONS,
+  normalizeBlockedFileExtensions, normalizeRelativePath, type CapabilityMode, type ConflictPolicy, type Permission, type SubjectType } from "@vault-rooms/protocol";
 import { evaluatePolicy, expandPreset, isPermissionPreset } from "@vault-rooms/policy";
 import type { DevicePrincipal, RelayRepository } from "../db/repositories/relayRepository.js";
 import { canManageRoom } from "../db/repositories/relayRepository.js";
-import type { FileRow, RoomRow } from "../db/schema.js";
+import { roomBlockedFileTypes, type FileRow, type RoomRow } from "../db/schema.js";
 import { getActivePrincipal } from "../services/authService.js";
 import { revalidateRoomAccess } from "../services/policyService.js";
 import type { ConnectionRegistry } from "../sync/connectionRegistry.js";
@@ -49,6 +51,7 @@ export function registerRoomRoutes(app: FastifyInstance, repo: RelayRepository, 
       mountName: string;
       conflictPolicy: ConflictPolicy;
       crdtEnabled: boolean;
+      blockExecutables: boolean;
       capabilities: Array<{ pluginId: string; displayName: string; mode: CapabilityMode; minVersion?: string }>;
     }>;
     validateRoomBody(body);
@@ -62,6 +65,7 @@ export function registerRoomRoutes(app: FastifyInstance, repo: RelayRepository, 
         ownerUserId: principal.userId,
         conflictPolicy: body.conflictPolicy,
         crdtEnabled: body.crdtEnabled,
+        blockExecutables: body.blockExecutables,
         capabilities: body.capabilities ?? []
       });
       return { room: toRoomResponse(repo, room) };
@@ -128,8 +132,11 @@ export function registerRoomRoutes(app: FastifyInstance, repo: RelayRepository, 
       conflictPolicy: ConflictPolicy;
       capabilities: Array<{ pluginId: string; displayName: string; mode: CapabilityMode; minVersion?: string }>;
       crdtEnabled: boolean;
+      blockExecutables: boolean;
+      blockedFileExtensions: string[] | null;
     }>;
     validateRoomBody(body, room);
+    const blockedFileExtensions = parseBlockedFileExtensions(body.blockedFileExtensions);
 
     if (body.crdtEnabled !== undefined && body.crdtEnabled !== Boolean(room.crdt_enabled) && repo.listPathCollisions(room.id).length) {
       throw new AppError("PATH_COLLISION", "Repair overlapping file names before changing Live editing.", 409);
@@ -146,6 +153,30 @@ export function registerRoomRoutes(app: FastifyInstance, repo: RelayRepository, 
         conflictPolicy: body.conflictPolicy,
         capabilities: body.capabilities ?? []
       });
+      const policyBefore = filePolicyKey(updated);
+      const toggleChanged = body.blockExecutables !== undefined && body.blockExecutables !== Boolean(updated.block_executables);
+      const listChanged = blockedFileExtensions !== undefined && blockedFileExtensions !== updated.blocked_file_extensions;
+      if (toggleChanged || listChanged) {
+        // One durable write: a failure restores both fields, so members never see half of a saved policy.
+        updated = await repo.durable(() => {
+          let row = updated;
+          if (toggleChanged) row = repo.setRoomBlockExecutables({ roomId, actorUserId: principal.userId, enabled: body.blockExecutables! });
+          if (listChanged) {
+            const extensions = blockedFileExtensions === null ? null : JSON.parse(blockedFileExtensions!) as string[];
+            row = repo.setRoomBlockedFileExtensions({ roomId, actorUserId: principal.userId, extensions });
+          }
+          return row;
+        });
+      }
+      if (filePolicyKey(updated) !== policyBefore) {
+        // Members apply the policy at once instead of on their next room refresh. Every write is still checked.
+        options.connectionRegistry?.broadcastToRoom(roomId, {
+          type: "room_file_policy_changed",
+          roomId,
+          blockExecutables: Boolean(updated.block_executables),
+          blockedFileExtensions: [...roomBlockedFileTypes(updated).list]
+        });
+      }
       // CRDT room-mode toggle (contract 1.11) - a distinct lifecycle transition from the settings
       // above, so it gets its own repo method/audit action; broadcast lets an already-subscribed
       // socket transition cleanly without forcing a reconnect. Turning CRDT ON for a room that
@@ -449,6 +480,9 @@ function toRoomResponse(repo: RelayRepository, room: RoomRow) {
     ownerUserId: room.owner_user_id,
     conflictPolicy: room.conflict_policy,
     crdtEnabled: Boolean(room.crdt_enabled),
+    blockExecutables: Boolean(room.block_executables),
+    // The list blocking applies, sent even while blocking is off so a manager can edit it before turning it on.
+    blockedFileExtensions: [...roomBlockedFileTypes(room).list],
     // Shared blobs are counted in each referencing room.
     storedBytes: repo.getRoomStorageBytes(room.id)
   };
@@ -469,6 +503,7 @@ function validateRoomBody(body: Partial<{
   mountName: string;
   conflictPolicy: ConflictPolicy;
   crdtEnabled: boolean;
+  blockExecutables: boolean;
 }>, previous?: { source_path: string; mount_name: string }): void {
   if (!body.name || !body.type || !body.sourcePath || !body.mountName) {
     throw new AppError("VALIDATION_ERROR", "Enter a room name, choose the shared folder, and enter its folder name.", 422);
@@ -496,6 +531,34 @@ function validateRoomBody(body: Partial<{
   if (body.crdtEnabled !== undefined && typeof body.crdtEnabled !== "boolean") {
     throw new AppError("VALIDATION_ERROR", "Choose whether Live editing is on for this room.", 422);
   }
+  if (body.blockExecutables !== undefined && typeof body.blockExecutables !== "boolean") {
+    throw new AppError("VALIDATION_ERROR", "Choose whether this room blocks programs and scripts.", 422);
+  }
+}
+
+/**
+ * The stored form of a requested list: undefined when unchanged, null for the built-in list (also when the request
+ * names exactly that list), otherwise normalized JSON.
+ */
+function parseBlockedFileExtensions(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  const extensions = normalizeBlockedFileExtensions(value);
+  if (!extensions) {
+    throw new AppError(
+      "VALIDATION_ERROR",
+      `List up to ${MAX_BLOCKED_FILE_EXTENSIONS} file extensions, each made of letters, digits, "-", "_" or "+".`,
+      422
+    );
+  }
+  const builtIn = [...EXECUTABLE_FILE_EXTENSIONS].sort();
+  return extensions.length === builtIn.length && extensions.every((extension, index) => extension === builtIn[index])
+    ? null
+    : JSON.stringify(extensions);
+}
+
+function filePolicyKey(room: RoomRow): string {
+  return `${room.block_executables ? 1 : 0}:${roomBlockedFileTypes(room).list.join(",")}`;
 }
 
 function isSubjectType(value: string): value is SubjectType {

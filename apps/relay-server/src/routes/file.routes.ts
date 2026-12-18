@@ -325,9 +325,17 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
   app.post("/api/rooms/:roomId/files/delete", async (request) => {
     const principal = getActivePrincipal(repo, request);
     const room = requireRoom(repo, (request.params as { roomId: string }).roomId);
-    const body = request.body as Partial<{ relativePath: string; baseVersion: number }>;
-    if (!body.relativePath || typeof body.baseVersion !== "number") {
-      throw new AppError("VALIDATION_ERROR", "This delete request was missing the file path or the version it was based on.", 422);
+    const body = request.body as Partial<{
+      relativePath: string;
+      baseVersion: number;
+      guard: { baseVersion: number; operationId?: string };
+    }>;
+    // Guarded requests omit the top-level version so older relays reject them safely.
+    const baseVersion = body.guard === undefined ? body.baseVersion : body.guard?.baseVersion;
+    const operationId = body.guard?.operationId;
+    if (!body.relativePath || typeof baseVersion !== "number" ||
+        (operationId !== undefined && (typeof operationId !== "string" || !operationId || operationId.length > 200))) {
+      throw new AppError("VALIDATION_ERROR", "Invalid delete path, version or operation ID.", 422);
     }
     const relativePath = normalizeRelativePath(body.relativePath);
     assertRoomPermission({ repo, principal, room, permission: "sync:push", relativePath });
@@ -340,10 +348,11 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
     const result = await options.contentWriteService.deleteFile({
       roomId: room.id,
       relativePath,
-      baseVersion: body.baseVersion,
+      baseVersion,
+      receipt: operationId ? { operationId, deviceId: principal.deviceId } : undefined,
       actorUserId: principal.userId,
       // Same reasoning as the WS file_delete branch - see deleteFile's `crdtAuthoritative` doc comment.
-      crdtAuthoritative: Boolean(room.crdt_enabled) && isCrdtEligiblePath(relativePath)
+      crdtAuthoritative: !body.guard && Boolean(room.crdt_enabled) && isCrdtEligiblePath(relativePath)
     });
     if (beforeDelete) {
       options.crdtDocManager?.evictDocument(beforeDelete.id, beforeDelete.crdt_epoch);

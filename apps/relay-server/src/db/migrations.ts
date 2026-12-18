@@ -211,6 +211,10 @@ export function runMigrations(db: RelayDb): void {
   addColumnIfMissing(db, "devices", "last_transport", "text");
   addColumnIfMissing(db, "devices", "token_security", "text not null default 'plain'");
   addColumnIfMissing(db, "rooms", "crdt_enabled", "integer not null default 0");
+  // Existing rooms keep sharing every file type; new rooms are created with blocking on (createRoom).
+  addColumnIfMissing(db, "rooms", "block_executables", "integer not null default 0");
+  // Null keeps the built-in list (EXECUTABLE_FILE_EXTENSIONS); a room manager can save its own.
+  addColumnIfMissing(db, "rooms", "blocked_file_extensions", "text");
   addColumnIfMissing(db, "files", "crdt_epoch", "integer not null default 0");
   // Nullable for legacy rows; the maintenance pass backfills it.
   addColumnIfMissing(db, "files", "raw_size_bytes", "integer");

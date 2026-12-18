@@ -32,13 +32,7 @@ export type ContentWriteService = {
     actorUserId: string;
   }): Promise<{ version: number; sha256: string } | null>;
   readFileContent(input: { roomId: string; relativePath: string }): Promise<{ file: FileRow; content: string }>;
-  deleteFile(input: {
-    roomId: string;
-    relativePath: string;
-    baseVersion: number;
-    actorUserId: string;
-    crdtAuthoritative?: boolean;
-  }): Promise<FileDeleteResult>;
+  deleteFile(input: Parameters<RelayRepository["deleteFile"]>[0]): Promise<FileDeleteResult>;
   collectOrphanedBlobKeys(keys: string[]): Promise<void>;
   migrateLegacyContentBatch(batchSize: number): Promise<{ processedCount: number; done: boolean }>;
   sweepOrphanedBlobStoreBatch(batchSize: number): Promise<{ processedCount: number; done: boolean }>;

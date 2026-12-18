@@ -17,9 +17,13 @@ export type ErrorCode =
   | "CRDT_CAPABILITY_REQUIRED"
   | "CRDT_OPERATION_DEVICE_MISMATCH"
   | "CRDT_STALE_EPOCH"
+  // A rename receipt written before receipts stored the file ID cannot prove which document it named.
+  | "CRDT_RECEIPT_UNVERIFIABLE"
   | "CRDT_INVALID_UPDATE"
   // Rejects whole-file writes to CRDT-owned paths.
-  | "CRDT_WRITE_UNSUPPORTED";
+  | "CRDT_WRITE_UNSUPPORTED"
+  // The room refuses programs, scripts and other files that can run code (rooms.block_executables).
+  | "BLOCKED_FILE_TYPE";
 
 export class AppError extends Error {
   constructor(

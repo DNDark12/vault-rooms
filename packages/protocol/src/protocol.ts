@@ -99,7 +99,8 @@ export type SyncServerMessage =
       userId: string;
       deviceId: string;
       /** Relay-owned capabilities. Optional so older hello_ok frames stay valid. */
-      capabilities?: { crdtOperationReceipts?: boolean; portablePaths?: boolean };
+      /** guardedJournalDeletes: POST files/delete accepts `guard` (receipt-checked journal deletes). */
+      capabilities?: { crdtOperationReceipts?: boolean; portablePaths?: boolean; guardedJournalDeletes?: boolean };
     }
   | {
       type: "hello_error";
@@ -151,6 +152,8 @@ export type SyncServerMessage =
   | { type: "crdt_sync_step2"; requestId: string; roomId: string; relativePath: string; epoch: number; update: string }
   | { type: "remote_crdt_update"; roomId: string; relativePath: string; epoch: number; update: string; updatedBy: { userId: string; displayName: string } }
   | { type: "room_mode_changed"; roomId: string; crdtEnabled: boolean }
+  /** Sent after the room's blocked file types are saved: the switch, and the list it applies. Older plugins ignore it. */
+  | { type: "room_file_policy_changed"; roomId: string; blockExecutables: boolean; blockedFileExtensions: string[] }
   | { type: "crdt_rejected"; requestId?: string; roomId: string; relativePath: string; code: string; message: string; currentEpoch?: number }
   // Atomic CRDT rename.
   | { type: "crdt_renamed"; requestId: string; roomId: string; oldRelativePath: string; relativePath: string; epoch: number }

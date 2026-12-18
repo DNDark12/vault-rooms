@@ -754,6 +754,21 @@ describe("RoomSyncSocket room_mode_changed", () => {
   });
 });
 
+describe("RoomSyncSocket room_file_policy_changed", () => {
+  it("hands the pushed policy to the plugin", async () => {
+    const onRoomFilePolicyChanged = vi.fn();
+    const socket = new RoomSyncSocket(createServer(), { ...createDeps(), onRoomFilePolicyChanged });
+    const handleMessage = (socket as unknown as { handleMessage: (raw: string) => Promise<void> }).handleMessage.bind(socket);
+
+    await handleMessage(JSON.stringify({ type: "room_file_policy_changed", roomId: "room_1", blockExecutables: true, blockedFileExtensions: ["sh"] }));
+    expect(onRoomFilePolicyChanged).toHaveBeenLastCalledWith("room_1", true, ["sh"]);
+
+    // A malformed list is dropped rather than trusted; the plugin keeps the list it knew.
+    await handleMessage(JSON.stringify({ type: "room_file_policy_changed", roomId: "room_1", blockExecutables: false, blockedFileExtensions: "sh" }));
+    expect(onRoomFilePolicyChanged).toHaveBeenLastCalledWith("room_1", false, undefined);
+  });
+});
+
 // Second-hardware-testing-round item 1: a device that never opens a CRDT file's editor never
 // received live updates for it, because the relay used to exclude every CRDT-capable connection
 // from the materialized remote_file_change fallback broadcast on the assumption the CRDT lane
@@ -855,11 +870,13 @@ describe("RoomSyncSocket remote_file_change CRDT session gating", () => {
     const engine = new VaultSyncEngine(vault, new FakeApi());
     const applyChange = vi.spyOn(engine, "applyRemoteChange");
     const applyDelete = vi.spyOn(engine, "applyRemoteDelete");
+    const onProtectedRemoteDelete = vi.fn();
     const socket = new RoomSyncSocket(createServer(), {
       ...createDeps(),
       getMountedRoom: () => room,
       syncEngine: engine,
-      isCrdtPathProtected: (_roomId, relativePath) => relativePath === "Board.md"
+      isCrdtPathProtected: (_roomId, relativePath) => relativePath === "Board.md",
+      onProtectedRemoteDelete
     });
     const handleMessage = (socket as unknown as { handleMessage: (raw: string) => Promise<void> }).handleMessage.bind(socket);
 
@@ -875,6 +892,8 @@ describe("RoomSyncSocket remote_file_change CRDT session gating", () => {
 
     expect(applyChange).not.toHaveBeenCalled();
     expect(applyDelete).not.toHaveBeenCalled();
+    // The journal still hears about it, so a delete it holds for that name can settle now.
+    expect(onProtectedRemoteDelete).toHaveBeenCalledWith("room_1", "Board.md");
     expect(vault.files.get("Vault Rooms/demo/Projects Demo/Board.md")).toBe("local offline note");
   });
 
@@ -996,6 +1015,7 @@ describe("RoomSyncSocket.reconcileSnapshot", () => {
       }
     });
     const handleMessage = (socket as unknown as { handleMessage: (raw: string) => Promise<void> }).handleMessage.bind(socket);
+    expect(socket.supportsGuardedJournalDeletes()).toBe(false);
     await handleMessage(JSON.stringify({
       type: "hello_ok",
       requestId: "hello_1",
@@ -1003,6 +1023,16 @@ describe("RoomSyncSocket.reconcileSnapshot", () => {
       deviceId: "device_1",
       capabilities: { crdtOperationReceipts: true }
     }));
+    // A relay that does not name guarded deletes keeps the CAS delete path.
+    expect(socket.supportsGuardedJournalDeletes()).toBe(false);
+    await handleMessage(JSON.stringify({
+      type: "hello_ok",
+      requestId: "hello_2",
+      userId: "user_1",
+      deviceId: "device_1",
+      capabilities: { crdtOperationReceipts: true, guardedJournalDeletes: true }
+    }));
+    expect(socket.supportsGuardedJournalDeletes()).toBe(true);
     await handleMessage(JSON.stringify({
       type: "room_snapshot",
       requestId: "snapshot_1",

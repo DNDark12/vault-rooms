@@ -12,6 +12,7 @@ import {
   type IdentityStore,
   type PersistedIdentity,
   type RelayDb,
+  type OwnerRecoveryOperation,
   type SecurityRuntime,
   type StorageBackfillHandle,
   type StorageMaintenanceTimerHost
@@ -273,10 +274,10 @@ export class EmbeddedRelayServer {
     this.status = { running: false };
   }
 
-  async recoverOwnerDevice(deviceName: string): Promise<EmbeddedOwnerRecoveryResult> {
+  async recoverOwnerDevice(deviceName: string, pending?: OwnerRecoveryOperation[]): Promise<EmbeddedOwnerRecoveryResult> {
     const running = this.requireRunningSecurityContext();
     const tokenSecurity = running.status.securityMode === "pinned-tls" ? "tls" : "plain";
-    return running.app.ownerAdmin.recoverOwnerDevice(deviceName, tokenSecurity);
+    return running.app.ownerAdmin.recoverOwnerDevice(deviceName, tokenSecurity, pending);
   }
 
   async revokeRecoveredOwnerDevice(deviceId: string): Promise<void> {

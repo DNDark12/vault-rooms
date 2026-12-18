@@ -15,6 +15,10 @@ export type RoomSummary = {
   capabilities: Array<{ pluginId: string; displayName: string; mode: string; minVersion?: string; installed: boolean | null }>;
   /** Selects CRDT or whole-file sync for eligible files. */
   crdtEnabled: boolean;
+  /** The room refuses programs, scripts and other files that can run code. Missing from relays that predate the setting. */
+  blockExecutables?: boolean;
+  /** The extensions blocking applies to. Missing from relays that predate per-room lists (they block the built-in list). */
+  blockedFileExtensions?: string[];
   /** Current bytes referenced by this room; shared blobs count in each room. */
   storedBytes: number;
   accessSummary?: {
@@ -388,6 +392,10 @@ export class RelayApiClient implements RelayFileApi {
       capabilities: Array<{ pluginId: string; displayName: string; mode: string; minVersion?: string }>;
       /** Omit to preserve the room's current sync mode. */
       crdtEnabled?: boolean;
+      /** Omit to keep the room's current setting. */
+      blockExecutables?: boolean;
+      /** Omit to keep the room's list; null restores the built-in list. */
+      blockedFileExtensions?: string[] | null;
     }
   ): Promise<{ room: RoomSummary }> {
     return this.request(`/api/rooms/${roomId}`, {
@@ -476,6 +484,14 @@ export class RelayApiClient implements RelayFileApi {
       bytes
     );
     return response.json as { ok: true; relativePath: string; version: number; sha256: string };
+  }
+
+  /** Keep the version inside the guard so legacy relays cannot silently ignore the precondition. */
+  async deleteJournalFile(roomId: string, relativePath: string, baseVersion: number, operationId?: string): Promise<void> {
+    await this.request(`/api/rooms/${roomId}/files/delete`, {
+      method: "POST",
+      body: { relativePath, guard: { baseVersion, operationId } }
+    });
   }
 
   async deleteFile(roomId: string, relativePath: string, baseVersion: number): Promise<{ ok: true; relativePath: string; version: number }> {

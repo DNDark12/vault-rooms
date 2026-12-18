@@ -115,6 +115,131 @@ describe("RoomPushCoordinator", () => {
     coordinator.dispose();
   });
 
+  it("keeps programs and scripts on this computer in a room that blocks them, saying so once per file", async () => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const room = createRoom();
+    room.blockExecutables = true;
+    room.files["Plan.md"] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false };
+    vault.files.set(`${room.mountPath}/tools/install.sh`, "echo hi");
+    vault.files.set(`${room.mountPath}/Plan.bat`, "# Plan");
+    vault.files.set(`${room.mountPath}/Notes.md`, "# Notes");
+    const timers: Array<() => void> = [];
+    const onError = vi.fn();
+    const coordinator = new RoomPushCoordinator({ room, syncEngine: new VaultSyncEngine(vault, api), deviceName: "Laptop",
+      onPersist: vi.fn(), onError, debounceMs: 50, isStillMounted: () => true,
+      schedule: (fn) => { timers.push(fn); return timers.length; }, cancel: vi.fn() });
+
+    coordinator.handleLocalChange("create", "tools/install.sh");
+    coordinator.handleLocalChange("modify", "tools/install.sh");
+    // A shared note renamed into a blocked type: the watcher sends delete-old (hinted) then create-new.
+    coordinator.handleLocalChange("delete", "Plan.md", { renamedToRelativePath: "Plan.bat" });
+    coordinator.handleLocalChange("create", "Plan.bat", { renamedFromRelativePath: "Plan.md" });
+    coordinator.handleLocalChange("create", "Notes.md");
+    while (timers.length) timers.shift()!();
+    await vi.waitFor(() => expect(api.writes.map((write) => write.relativePath)).toEqual(["Notes.md"]));
+    await vi.waitFor(() => expect(api.deletes.map((removed) => removed.relativePath)).toEqual(["Plan.md"]));
+
+    expect(onError.mock.calls.map((call) => call[0])).toEqual(["tools/install.sh", "Plan.bat"]);
+    expect(onError.mock.calls[0]?.[1]).toMatchObject({ code: "BLOCKED_FILE_TYPE", message: expect.stringContaining("doesn't share this file type") });
+    expect(room.files["tools/install.sh"]).toBeUndefined();
+    expect(room.files["Plan.bat"]).toBeUndefined();
+
+    room.blockExecutables = false;
+    coordinator.handleLocalChange("modify", "tools/install.sh");
+    while (timers.length) timers.shift()!();
+    await vi.waitFor(() => expect(api.writes.map((write) => write.relativePath)).toContain("tools/install.sh"));
+    coordinator.dispose();
+  });
+
+  it("holds local edits to a shared file in an app bundle while the room blocks it, so turning blocking off can't overwrite them", async () => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const engine = new VaultSyncEngine(vault, api);
+    const room = createRoom();
+    room.canPushLocalEdits = true;
+    room.blockExecutables = true;
+    const script = `${room.mountPath}/Tool.app/example.txt`;
+    const kept = `${room.mountPath}/Tool.app/kept.txt`;
+    // Both were shared before the room started blocking scripts.
+    room.files["Tool.app/example.txt"] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false };
+    room.files["Tool.app/kept.txt"] = { serverVersion: 1, serverSha256: "k1", localSha256: "k1", dirty: false };
+    vault.files.set(script, "echo mine");
+    vault.files.set(kept, "echo kept");
+    const timers: Array<() => void> = [];
+    const coordinator = new RoomPushCoordinator({ room, syncEngine: engine, deviceName: "Laptop",
+      onPersist: vi.fn(), onError: vi.fn(), debounceMs: 50, isStillMounted: () => true,
+      schedule: (fn) => { timers.push(fn); return timers.length; }, cancel: vi.fn() });
+
+    coordinator.handleLocalChange("modify", "Tool.app/example.txt");
+    while (timers.length) timers.shift()!();
+    expect(api.writes).toEqual([]);
+    expect(room.files["Tool.app/example.txt"]).toMatchObject({ dirty: true, serverVersion: 1 });
+
+    // Remote changes for a refused type are not applied while blocking is on - not even a delete.
+    await engine.applyRemoteDelete(room, { relativePath: "Tool.app/kept.txt", version: 2 }, "Laptop");
+    await engine.applyRemoteChange(room, { relativePath: "Tool.app/example.txt", version: 2, sha256: "s2", content: "echo theirs" }, "Laptop");
+    expect(vault.files.get(kept)).toBe("echo kept");
+    expect(vault.files.get(script)).toBe("echo mine");
+    coordinator.retryPending();
+    while (timers.length) timers.shift()!();
+    expect(api.writes).toEqual([]);
+
+    // Blocking turned off, and a teammate's newer copy arrives: the held edit survives as a conflict copy.
+    room.blockExecutables = false;
+    await engine.applyRemoteChange(room, { relativePath: "Tool.app/example.txt", version: 2, sha256: "s2", content: "echo theirs" }, "Laptop");
+    expect(vault.files.get(script)).toBe("echo theirs");
+    const copies = [...vault.files.entries()].filter(([path]) => path !== script && path.includes("example") && path.endsWith(".txt"));
+    expect(copies.map(([, content]) => content)).toEqual(["echo mine"]);
+    coordinator.dispose();
+  });
+
+  it("pushes an edit held while blocked once the room shares the type again", async () => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const room = createRoom();
+    room.blockExecutables = true;
+    room.files["Tool.app/example.txt"] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false };
+    vault.files.set(`${room.mountPath}/Tool.app/example.txt`, "echo mine");
+    const timers: Array<() => void> = [];
+    const coordinator = new RoomPushCoordinator({ room, syncEngine: new VaultSyncEngine(vault, api), deviceName: "Laptop",
+      onPersist: vi.fn(), onError: vi.fn(), debounceMs: 50, isStillMounted: () => true,
+      schedule: (fn) => { timers.push(fn); return timers.length; }, cancel: vi.fn() });
+
+    coordinator.handleLocalChange("modify", "Tool.app/example.txt");
+    room.blockExecutables = false;
+    coordinator.retryPending();
+    await vi.waitFor(() => expect(api.writes).toEqual([
+      { roomId: "room_1", relativePath: "Tool.app/example.txt", baseVersion: 1, content: "echo mine" }
+    ]));
+    coordinator.dispose();
+  });
+
+  it("moves previously persisted dirty bundle Markdown into pending CRDT text on retry", async () => {
+    const room = createRoom();
+    room.crdtEnabled = true;
+    const path = "Tool.app/Readme.md";
+    room.files[path] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: true };
+    const engine = new VaultSyncEngine(new FakeVaultAdapter(), new FakeApi());
+    const push = vi.spyOn(engine, "pushLocalChange");
+    const onPersist = vi.fn();
+    const coordinator = new RoomPushCoordinator({ room, syncEngine: engine, deviceName: "Laptop",
+      onPersist, onError: vi.fn(), debounceMs: 50, isStillMounted: () => true });
+    coordinator.retryPending();
+    coordinator.retryPending();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(push).not.toHaveBeenCalled();
+    expect(room.pendingCrdtTextPaths).toEqual([path]);
+    expect(room.files[path]?.dirty).toBe(false);
+    expect(onPersist).toHaveBeenCalled();
+    room.blockExecutables = true;
+    coordinator.handleLocalChange("delete", path);
+    expect(room.pendingCrdtTextPaths).toEqual([]);
+    expect(room.files[path]?.localDeleted).toBe(true);
+    coordinator.dispose();
+  });
+
   it("reports a local alias collision even when authoritative recovery is also pending", () => {
     const room = createRoom();
     room.pathRecoveryKeys = ["board.md"];

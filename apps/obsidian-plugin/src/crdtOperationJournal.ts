@@ -1,5 +1,5 @@
 import { portablePathKey } from "@vault-rooms/protocol";
-import { isMountedPathBlocked, type MountedRoomState, type PendingCrdtOperation } from "./syncClient.js";
+import { isMountedPathBlocked, isRoomBlockedFileType, type HeldJournalDelete, type MountedRoomState, type PendingCrdtOperation } from "./syncClient.js";
 import { CrdtRejectedError } from "./crdtSession.js";
 
 export type CrdtOperationJournalDeps = {
@@ -7,12 +7,19 @@ export type CrdtOperationJournalDeps = {
   persist: () => Promise<void>;
   canReplay: (room: MountedRoomState) => boolean;
   pathExists: (roomId: string, relativePath: string) => Promise<boolean>;
-  create: (roomId: string, relativePath: string, operationId: string) => Promise<{ relativePath: string }>;
+  create: (roomId: string, relativePath: string, operationId: string, options?: { adoptIfExists?: boolean }) => Promise<{ relativePath: string }>;
   rename: (roomId: string, oldRelativePath: string, relativePath: string, operationId: string) => Promise<{ relativePath: string }>;
-  resolveCreate: (roomId: string, relativePath: string, operationId: string) => Promise<{ relativePath: string }>;
+  resolveCreate: (roomId: string, relativePath: string, operationId: string, adoptIfExists?: boolean) => Promise<{ relativePath: string }>;
   resolveRename: (roomId: string, oldRelativePath: string, relativePath: string, operationId: string) => Promise<{ relativePath: string }>;
   reconcilePath: (roomId: string, relativePath: string) => Promise<void>;
-  queueDelete: (roomId: string, relativePath: string) => Promise<void>;
+  /** Deletes the document an acknowledged operation produced. Throws JournalDeleteHeldError to wait. */
+  queueDelete: (roomId: string, relativePath: string, operationId: string) => Promise<void>;
+  /** An unsent rename moved a shared note to a type the room refuses. Stop treating its source as a
+   *  local delete, so it stays shared. Must be safe to repeat. */
+  keepSharedPath: (roomId: string, relativePath: string) => Promise<void>;
+  /** Runs once the journal entry is gone: tell the user and fetch the source again. */
+  onSharedPathKept: (roomId: string, relativePath: string, movedTo: string) => void;
+  onDeleteHeld: (roomId: string, operation: PendingCrdtOperation, held: HeldJournalDelete) => void;
   convertToCas: (
     roomId: string,
     operation: PendingCrdtOperation,
@@ -30,10 +37,20 @@ export type JournalDeleteDisposition =
 
 type ReadyRoom = { receiptsSupported: boolean };
 
+/** The delete cannot prove which document it targets yet, so the journal keeps it and moves on. */
+export class JournalDeleteHeldError extends Error {
+  readonly code = "JOURNAL_DELETE_HELD";
+  constructor(readonly reason: HeldJournalDelete["reason"]) {
+    super(reason === "relay-upgrade"
+      ? "The server must be upgraded before this delete can be checked."
+      : "The server cannot confirm which note this delete targets.");
+  }
+}
+
 /**
  * Durable, per-room ordering for CRDT structural mutations. The journal deliberately owns only
- * create/rename intent; file content stays in Yjs and deletes ultimately return to the existing CAS
- * coordinator after any ambiguous structural attempt has been resolved through a relay receipt.
+ * create/rename intent. File content stays in Yjs. A follow-up delete uses the same operation ID
+ * so that the relay can verify the acknowledged document before deleting it.
  */
 export class CrdtOperationJournal {
   private readonly readyRooms = new Map<string, ReadyRoom>();
@@ -121,12 +138,27 @@ export class CrdtOperationJournal {
     return operations.some(
       (operation) =>
         samePath(operation.relativePath, relativePath) ||
-        (operation.kind === "rename" && samePath(operation.oldRelativePath, relativePath))
+        (operation.kind === "rename" && samePath(operation.oldRelativePath, relativePath)) ||
+        // The relay may have assigned another name, and a snapshot download there must not read as a recreate.
+        (operation.heldDelete !== undefined && samePath(operation.heldDelete.relativePath, relativePath))
     );
+  }
+
+  /** A teammate's delete can settle a held delete now instead of at the next reconnect. */
+  noteRemoteDelete(roomId: string, relativePath: string): void {
+    const operations = this.deps.getRoom(roomId)?.pendingCrdtOperations ?? [];
+    if (operations.some((operation) => operation.heldDelete && samePath(operation.heldDelete.relativePath, relativePath))) {
+      this.scheduleReplay(roomId);
+    }
   }
 
   markSnapshotReady(roomId: string, receiptsSupported: boolean): void {
     this.readyRooms.set(roomId, { receiptsSupported });
+    this.scheduleReplay(roomId);
+  }
+
+  /** Replays again after the room's file policy changed, e.g. once a type the relay refused is known to be blocked. */
+  resume(roomId: string): void {
     this.scheduleReplay(roomId);
   }
 
@@ -136,6 +168,109 @@ export class CrdtOperationJournal {
 
   async drain(roomId: string): Promise<void> {
     await (this.replayChains.get(roomId) ?? Promise.resolve());
+  }
+
+  /**
+   * The relay checks the current policy before looking up receipts. A blocked attempt may
+   * therefore already have committed. Keep its payload and every dependent rename intact,
+   * and only promote work that touches none of the deferred paths.
+   */
+  private selectReplayHead(room: MountedRoomState, operations: PendingCrdtOperation[]): boolean {
+    const held = new Set<string>();
+    for (const [index, op] of operations.entries()) {
+      const paths = op.kind === "rename" ? [op.oldRelativePath, op.relativePath] : [op.relativePath];
+      if (op.heldDelete) paths.push(op.heldDelete.relativePath);
+      const blockedAttempt = Boolean(op.attemptedAt) && paths.some((path) => isRoomBlockedFileType(room, path));
+      if (op.heldDelete || blockedAttempt || paths.some((path) => held.has(portablePathKey(path)))) {
+        for (const path of paths) held.add(portablePathKey(path));
+        continue;
+      }
+      if (index > 0) {
+        operations.splice(index, 1);
+        operations.unshift(op);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** Only unsent operations may be reduced to their shareable half. */
+  private async prepareReplayHead(roomId: string, room: MountedRoomState, operations: PendingCrdtOperation[]): Promise<"stop" | "continue" | "ready"> {
+    if (!this.selectReplayHead(room, operations)) return "stop";
+    const operation = operations[0]!;
+    const blocked = (path: string) => isRoomBlockedFileType(room, path);
+    if (operation.kind === "rename" && blocked(operation.oldRelativePath) && !blocked(operation.relativePath)) {
+      operations[0] = {
+        operationId: this.createOperationId(),
+        kind: "create",
+        relativePath: operation.relativePath,
+        queuedAt: operation.queuedAt,
+        ...(operation.deleteAfterAck ? { deleteAfterAck: true } : {})
+      };
+      await this.persist();
+      return "continue";
+    }
+    if (!blocked(operation.relativePath)) return "ready";
+    // The unsent move never reached the relay, and nothing proves the shared source is still the moved
+    // note. It stays shared; the move is complete on this computer only.
+    const keepsSource = operation.kind === "rename" && !blocked(operation.oldRelativePath);
+    if (keepsSource) {
+      try {
+        await this.deps.keepSharedPath(roomId, operation.oldRelativePath);
+      } catch (error) {
+        this.deps.onReplayError(roomId, operation, toError(error));
+        return "stop";
+      }
+    }
+    if (operations[0] === operation) operations.shift();
+    await this.persist();
+    if (keepsSource) this.deps.onSharedPathKept(roomId, operation.oldRelativePath, operation.relativePath);
+    return "continue";
+  }
+
+  /**
+   * "held": the room's known policy refuses this operation, so it waits while independent work replays.
+   * "stop": the relay refused a type this device does not know is blocked yet. The ID and payload stay exactly as
+   * sent, because the relay checks policy before receipts and the attempt may have committed; replay resumes once
+   * the room's policy is refreshed.
+   */
+  private async holdPolicyRejection(room: MountedRoomState, operation: PendingCrdtOperation, error: Error): Promise<"held" | "stop" | false> {
+    if (!(error instanceof CrdtRejectedError)) return false;
+    if (error.code === "BLOCKED_FILE_TYPE") room.blockExecutables = true;
+    const knownBlocked = isRoomBlockedFileType(room, operation.relativePath) ||
+      (operation.kind === "rename" && isRoomBlockedFileType(room, operation.oldRelativePath));
+    if (!knownBlocked && error.code !== "BLOCKED_FILE_TYPE") return false;
+    await this.persist();
+    this.deps.onReplayError(room.roomId, operation, error);
+    return knownBlocked ? "held" : "stop";
+  }
+
+  private async holdDelete(roomId: string, operation: PendingCrdtOperation, relativePath: string, error: JournalDeleteHeldError): Promise<void> {
+    // The held state is persisted, so an entry already held for this reason was announced before a restart.
+    const announced = operation.heldDelete?.reason === error.reason;
+    operation.heldDelete = { reason: error.reason, relativePath };
+    await this.persist();
+    if (!announced) this.deps.onDeleteHeld(roomId, operation, operation.heldDelete);
+  }
+
+  /** Each replay retries held deletes first: an upgraded relay, a removed remote file or a recreated local file releases them. */
+  private async retryHeldDeletes(roomId: string, operations: PendingCrdtOperation[]): Promise<void> {
+    for (const operation of operations.filter((candidate) => candidate.heldDelete)) {
+      const held = operation.heldDelete!;
+      try {
+        await this.deps.queueDelete(roomId, held.relativePath, operation.operationId);
+      } catch (error) {
+        if (error instanceof JournalDeleteHeldError) {
+          await this.holdDelete(roomId, operation, held.relativePath, error);
+        } else {
+          this.deps.onReplayError(roomId, operation, toError(error));
+        }
+        continue;
+      }
+      const index = operations.indexOf(operation);
+      if (index >= 0) operations.splice(index, 1);
+      await this.persist();
+    }
   }
 
   private scheduleReplay(roomId: string): void {
@@ -151,8 +286,12 @@ export class CrdtOperationJournal {
     const room = this.deps.getRoom(roomId);
     if (!ready || !room || !this.deps.canReplay(room)) return;
     const operations = operationsFor(room);
+    if (ready.receiptsSupported) await this.retryHeldDeletes(roomId, operations);
     if (room.crdtEnabled !== true) {
       while (operations.length > 0 && this.readyRooms.get(roomId) === ready && this.deps.canReplay(room)) {
+        const head = await this.prepareReplayHead(roomId, room, operations);
+        if (head === "stop") return;
+        if (head === "continue") continue;
         const operation = operations[0]!;
         const finalIntent = finalIntentForHead(operations);
         if (isMountedPathBlocked(room, finalIntent.relativePath) || isMountedPathBlocked(room, operation.relativePath) ||
@@ -181,12 +320,15 @@ export class CrdtOperationJournal {
           }
           try {
             const resolved = operation.kind === "create"
-              ? await this.deps.resolveCreate(roomId, operation.relativePath, operation.operationId)
+              ? await this.deps.resolveCreate(roomId, operation.relativePath, operation.operationId, operation.adoptIfExists)
               : await this.deps.resolveRename(roomId, operation.oldRelativePath, operation.relativePath, operation.operationId);
             committed = true;
             resolvedPath = resolved.relativePath;
           } catch (error) {
             const replayError = toError(error);
+            const policy = await this.holdPolicyRejection(room, operation, replayError);
+            if (policy === "stop") return;
+            if (policy) continue;
             // A receipt-capable relay checks an existing receipt before the current room mode. This
             // rejection therefore proves the old attempt never committed and may move to CAS safely.
             if (!(replayError instanceof CrdtRejectedError) || replayError.code !== "CRDT_DISABLED") {
@@ -223,7 +365,16 @@ export class CrdtOperationJournal {
             };
           }
         } else {
-          await this.deps.convertToCas(roomId, operation, { committed, relativePath: resolvedPath });
+          try {
+            await this.deps.convertToCas(roomId, operation, { committed, relativePath: resolvedPath });
+          } catch (error) {
+            if (committed && operation.deleteAfterAck && error instanceof JournalDeleteHeldError) {
+              await this.holdDelete(roomId, operation, resolvedPath, error);
+              continue;
+            }
+            this.deps.onReplayError(roomId, operation, toError(error));
+            return;
+          }
         }
         operations.shift();
         await this.persist();
@@ -239,6 +390,9 @@ export class CrdtOperationJournal {
     }
 
     while (operations.length > 0 && this.readyRooms.get(roomId) === ready && this.deps.canReplay(room)) {
+      const head = await this.prepareReplayHead(roomId, room, operations);
+      if (head === "stop") return;
+      if (head === "continue") continue;
       const operation = operations[0]!;
       const finalIntent = finalIntentForHead(operations);
       if (isMountedPathBlocked(room, finalIntent.relativePath) || isMountedPathBlocked(room, operation.relativePath) ||
@@ -262,10 +416,14 @@ export class CrdtOperationJournal {
           await this.persist();
         }
         resolved = operation.kind === "create"
-          ? await this.deps.create(roomId, operation.relativePath, operation.operationId)
+          ? await this.deps.create(roomId, operation.relativePath, operation.operationId,
+            operation.adoptIfExists ? { adoptIfExists: true } : undefined)
           : await this.deps.rename(roomId, operation.oldRelativePath, operation.relativePath, operation.operationId);
       } catch (error) {
         const replayError = toError(error);
+        const policy = await this.holdPolicyRejection(room, operation, replayError);
+        if (policy === "stop") return;
+        if (policy) continue;
         if (
           replayError instanceof CrdtRejectedError &&
           replayError.code !== "CRDT_OPERATION_DEVICE_MISMATCH"
@@ -285,7 +443,13 @@ export class CrdtOperationJournal {
       try {
         const hasFollower = hasLineageFollower(operations, operation.operationId, operation.relativePath);
         if (operation.deleteAfterAck) {
-          await this.deps.queueDelete(roomId, resolved.relativePath);
+          try {
+            await this.deps.queueDelete(roomId, resolved.relativePath, operation.operationId);
+          } catch (error) {
+            if (!(error instanceof JournalDeleteHeldError)) throw error;
+            await this.holdDelete(roomId, operation, resolved.relativePath, error);
+            continue;
+          }
         } else if (!hasFollower) {
           // A restart can leave no live session at the final local path. This is especially important
           // when an attempted create at A is followed by an offline rename to B: the receipt must be

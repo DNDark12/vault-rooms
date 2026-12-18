@@ -523,6 +523,20 @@ describe("pinned invite connection updates", () => {
     expect(manager.findInviteServer(existing.baseUrl, "srv_different_server")).toBeUndefined();
   });
 
+  it("skips a missing login for both server ID and URL matches before the first 401", async () => {
+    const missing = connection({ credentialsMissing: true, deviceToken: "" });
+    const { manager } = createManager([missing]);
+    expect(manager.findInviteServer(missing.baseUrl)).toBeUndefined();
+    await expect(manager.resolveInviteServer(missing.baseUrl, missing.serverId)).resolves.toBeUndefined();
+  });
+
+  it("does not probe a legacy connection whose token is missing", async () => {
+    const missing = connection({ serverId: undefined, credentialsMissing: true, deviceToken: "" });
+    const { manager } = createManager([missing]);
+    await expect(manager.resolveInviteServer(missing.baseUrl, "srv_new")).resolves.toBeUndefined();
+    expect(requestUrl).not.toHaveBeenCalled();
+  });
+
   it("backfills a legacy connection's stable serverId from its own authenticated server before strict invite matching", async () => {
     const existing = connection({ serverId: undefined });
     const { manager, saveSettings } = createManager([existing]);

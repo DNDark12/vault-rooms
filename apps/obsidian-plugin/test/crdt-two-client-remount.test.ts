@@ -290,6 +290,9 @@ function buildDevice(input: {
       const session = await crdt.ensureSession(roomId, relativePath);
       await session.initialSync;
     },
+    keepSharedPath: async () => undefined,
+    onSharedPathKept: () => undefined,
+    onDeleteHeld: () => undefined,
     queueDelete: async () => undefined,
     convertToCas: async () => undefined,
     onUnsupported: () => {

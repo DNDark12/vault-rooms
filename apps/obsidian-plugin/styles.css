@@ -1015,6 +1015,52 @@
   justify-content: space-between;
 }
 
+/* The heading is the first child of its row, so Obsidian drops its top padding: space the row from the
+ * card above instead, and keep the count on the heading's line. */
+.vault-rooms-settings-scroll .vault-rooms-section-heading-row {
+  flex-wrap: nowrap;
+  margin-top: 18px;
+}
+
+.vault-rooms-section-heading-row > .setting-item {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Blocked file types in Room settings: wrapped tags, scrolling once the list is long. */
+.vault-rooms-blocked-types {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding-bottom: 10px;
+}
+
+.vault-rooms-blocked-type {
+  align-items: center;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  display: inline-flex;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  gap: 2px;
+  padding: 1px 2px 1px 6px;
+}
+
+.vault-rooms-blocked-type-remove {
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  height: auto;
+  padding: 0 4px;
+}
+
+.vault-rooms-blocked-type-remove:hover {
+  color: var(--text-error);
+}
+
 .vault-rooms-empty-state {
   color: var(--text-muted);
   font-size: var(--font-ui-small);

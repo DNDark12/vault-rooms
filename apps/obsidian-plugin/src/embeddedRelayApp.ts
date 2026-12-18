@@ -31,6 +31,7 @@ import {
   reclaimDatabaseSpace,
   CrdtDocManager,
   type RelayDb,
+  type OwnerRecoveryOperation,
   type InviteSecurityContext,
   type RequestTransport,
   type SecurityRuntime,
@@ -287,8 +288,8 @@ export async function createEmbeddedRelayApp(db: RelayDb, options: EmbeddedRelay
   };
   app.ownerAdmin = {
     isBootstrapped: () => repo.getServerOwnerId() !== null,
-    recoverOwnerDevice: (deviceName, tokenSecurity) =>
-      repo.withExclusiveAccess(() => repo.durable(() => repo.recoverServerOwnerDevice({ deviceName, tokenSecurity }))),
+    recoverOwnerDevice: (deviceName, tokenSecurity, pending) =>
+      repo.withExclusiveAccess(() => repo.durable(() => repo.recoverServerOwnerDevice({ deviceName, tokenSecurity, pending }))),
     revokeRecoveredOwnerDevice: (deviceId) =>
       repo.withExclusiveAccess(() => repo.durable(() => repo.revokeRecoveredOwnerDevice(deviceId)))
   };
@@ -581,6 +582,7 @@ export type EmbeddedSecurityAdmin = {
 };
 
 export type EmbeddedOwnerRecoveryResult = {
+  receiptIds: Map<string, string>;
   user: { id: string; displayName: string };
   device: { id: string; displayName: string };
   deviceToken: string;
@@ -589,7 +591,7 @@ export type EmbeddedOwnerRecoveryResult = {
 
 export type EmbeddedOwnerAdmin = {
   isBootstrapped(): boolean;
-  recoverOwnerDevice(deviceName: string, tokenSecurity: "plain" | "tls"): Promise<EmbeddedOwnerRecoveryResult>;
+  recoverOwnerDevice(deviceName: string, tokenSecurity: "plain" | "tls", pending?: OwnerRecoveryOperation[]): Promise<EmbeddedOwnerRecoveryResult>;
   revokeRecoveredOwnerDevice(deviceId: string): Promise<void>;
 };
 

@@ -1,5 +1,5 @@
 import { ButtonComponent, Modal, Notice, Setting } from "obsidian";
-import { assertPortablePath } from "@vault-rooms/protocol";
+import { assertPortablePath, EXECUTABLE_FILE_EXTENSIONS, MAX_BLOCKED_FILE_EXTENSIONS, normalizeBlockedFileExtensions } from "@vault-rooms/protocol";
 import type { AclRuleSummary, PathCollisionGroup, RoomSummary } from "../apiClient.js";
 import { EDITOR_PERMISSION_SET, accessRulePresentation } from "../accessPresentation.js";
 import { userFacingError } from "../errorMessages.js";
@@ -40,6 +40,13 @@ export class RoomSettingsModal extends Modal {
   private mountNameTouched = false;
   private conflictPolicy: "keep_both" | "owner_wins";
   private crdtEnabled: boolean;
+  /** Undefined when the relay predates the setting: the toggle is hidden and nothing is sent. */
+  private blockExecutables: boolean | undefined;
+  /** Draft of the room's blocked extensions. Undefined when the relay predates per-room lists: the editor is hidden. */
+  private blockedFileExtensions: string[] | undefined;
+  private blockedTypeInput = "";
+  /** The policy this modal last loaded. A pushed change mutates `room` in place, so drafts are compared with this. */
+  private loadedPolicy: { blockExecutables: boolean | undefined; blockedFileExtensions: string[] | undefined };
   private capabilities: CapabilityDraft[];
   private aclRules: AclRuleSummary[] = [];
   private pathCollisions: PathCollisionGroup[] = [];
@@ -71,6 +78,9 @@ export class RoomSettingsModal extends Modal {
     this.mountName = room.mountName;
     this.conflictPolicy = room.conflictPolicy;
     this.crdtEnabled = room.crdtEnabled;
+    this.blockExecutables = room.blockExecutables;
+    this.blockedFileExtensions = room.blockedFileExtensions ? [...room.blockedFileExtensions] : undefined;
+    this.loadedPolicy = { blockExecutables: this.blockExecutables, blockedFileExtensions: this.blockedFileExtensions };
     this.localMountPath = plugin.settings.roomMountPaths[room.id] ?? plugin.roomMountPathFor(room);
     this.capabilities = room.capabilities.map((capability) => ({
       pluginId: capability.pluginId,
@@ -176,6 +186,85 @@ export class RoomSettingsModal extends Modal {
         })
       );
 
+    if (this.blockExecutables !== undefined) {
+      new Setting(sharing)
+        .setName("Block programs and scripts")
+        .setDesc(
+          "Don't share files that can run code when opened - programs, installers, scripts, shortcuts, web pages and Office documents with macros. They stay on the computer they came from. Notes, images, PDFs and other documents still sync."
+        )
+        .addToggle((toggle) =>
+          toggle.setValue(this.blockExecutables ?? false).onChange((value) => {
+            this.blockExecutables = value;
+          })
+        );
+      if (this.blockedFileExtensions !== undefined) this.renderBlockedFileTypes(sharing, this.blockedFileExtensions);
+    }
+
+  }
+
+  /** Edits the list the switch above applies. Changes are sent with "Save room settings". */
+  private renderBlockedFileTypes(parent: HTMLElement, extensions: string[]): void {
+    const isBuiltIn = sameExtensions(extensions, EXECUTABLE_FILE_EXTENSIONS);
+    new Setting(parent)
+      .setName("Blocked file types")
+      .setDesc(
+        `${extensions.length} file type${extensions.length === 1 ? "" : "s"}${isBuiltIn ? " (the built-in list)" : ""}. ` +
+        "Files ending in these stay on the computer they came from while the switch above is on. " +
+        "While app is listed, everything inside a folder ending in .app counts too."
+      )
+      .addButton((button) =>
+        button.setButtonText("Restore built-in list").setDisabled(isBuiltIn).onClick(() => {
+          this.blockedFileExtensions = [...EXECUTABLE_FILE_EXTENSIONS].sort();
+          this.render();
+        })
+      );
+
+    const list = parent.createDiv({ cls: "vault-rooms-blocked-types" });
+    if (extensions.length === 0) {
+      list.createSpan({ cls: "vault-rooms-setting-hint", text: "No file types are blocked." });
+    }
+    for (const extension of extensions) {
+      const chip = list.createSpan({ cls: "vault-rooms-blocked-type" });
+      chip.createSpan({ text: `.${extension}` });
+      const remove = chip.createEl("button", { cls: "vault-rooms-blocked-type-remove", text: "×" });
+      remove.setAttribute("aria-label", `Stop blocking .${extension}`);
+      remove.addEventListener("click", () => {
+        this.blockedFileExtensions = extensions.filter((candidate) => candidate !== extension);
+        this.render();
+      });
+    }
+
+    const add = () => {
+      const requested = this.blockedTypeInput.split(/[\s,;]+/).filter(Boolean);
+      if (requested.length === 0) return;
+      const invalid = requested.find((item) => normalizeBlockedFileExtensions([item]) === null);
+      if (invalid !== undefined) {
+        new Notice(`"${invalid}" isn't a file extension. Use letters, digits, "-", "_" or "+", like exe or .sh.`);
+        return;
+      }
+      const next = normalizeBlockedFileExtensions([...extensions, ...requested]);
+      if (!next) {
+        new Notice(`A room can block up to ${MAX_BLOCKED_FILE_EXTENSIONS} file types.`);
+        return;
+      }
+      this.blockedFileExtensions = next;
+      this.blockedTypeInput = "";
+      this.render();
+    };
+    new Setting(parent)
+      .setName("Block another file type")
+      .addText((text) => {
+        text.setPlaceholder("exe, .sh").setValue(this.blockedTypeInput).onChange((value) => {
+          this.blockedTypeInput = value;
+        });
+        text.inputEl.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            add();
+          }
+        });
+      })
+      .addButton((button) => button.setButtonText("Block").onClick(add));
   }
 
   private renderSaveActions(parent: HTMLElement): void {
@@ -656,7 +745,16 @@ export class RoomSettingsModal extends Modal {
           mountName: this.mountName,
           conflictPolicy: this.conflictPolicy,
           capabilities: this.capabilities,
-          crdtEnabled: this.crdtEnabled
+          crdtEnabled: this.crdtEnabled,
+          // Sent only when changed here: a stale modal must not undo another manager's newer choice
+          // when only the name or another setting was edited.
+          ...(this.blockExecutables === undefined || this.blockExecutables === this.loadedPolicy.blockExecutables
+            ? {}
+            : { blockExecutables: this.blockExecutables }),
+          ...(this.blockedFileExtensions === undefined || sameExtensions(this.blockedFileExtensions, this.loadedPolicy.blockedFileExtensions ?? [])
+            ? {}
+            // The built-in list is sent as null, so the room keeps following it.
+            : { blockedFileExtensions: sameExtensions(this.blockedFileExtensions, EXECUTABLE_FILE_EXTENSIONS) ? null : this.blockedFileExtensions })
         },
         this.localMountPath
       );
@@ -670,8 +768,13 @@ export class RoomSettingsModal extends Modal {
           ...capability,
           installed: this.room.capabilities.find((item) => item.pluginId === capability.pluginId)?.installed ?? null
         })),
-        crdtEnabled: this.crdtEnabled
+        crdtEnabled: this.crdtEnabled,
+        blockExecutables: this.blockExecutables,
+        blockedFileExtensions: this.blockedFileExtensions
       };
+      this.blockExecutables = this.room.blockExecutables;
+      this.blockedFileExtensions = this.room.blockedFileExtensions ? [...this.room.blockedFileExtensions] : undefined;
+      this.loadedPolicy = { blockExecutables: this.blockExecutables, blockedFileExtensions: this.blockedFileExtensions };
       new Notice("Room settings saved.");
       this.render();
     } catch (error) {
@@ -790,4 +893,10 @@ export class RoomSettingsModal extends Modal {
 
 function basename(path: string): string {
   return path.split("/").filter(Boolean).pop() ?? path;
+}
+
+function sameExtensions(left: readonly string[], right: readonly string[]): boolean {
+  const a = [...left].sort();
+  const b = [...right].sort();
+  return a.length === b.length && a.every((extension, index) => extension === b[index]);
 }

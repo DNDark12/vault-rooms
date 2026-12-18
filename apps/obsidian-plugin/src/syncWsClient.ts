@@ -47,11 +47,15 @@ export type RoomSyncSocketDeps = {
   onHelloOk?: () => void;
   /** Pending offline CRDT structural/content paths are not owned by snapshot CAS reconciliation. */
   isCrdtPathProtected?: (roomId: string, relativePath: string) => boolean;
+  /** A remote delete skipped because the path is protected. Must not block. */
+  onProtectedRemoteDelete?: (roomId: string, relativePath: string) => void;
   /** Fired after epoch registration and CAS reconciliation. Must stay synchronous/non-blocking:
    *  replay waits for later ACK frames, which this socket can only process after this handler returns. */
   onRoomSnapshotApplied?: (roomId: string, crdtOperationReceiptsSupported: boolean) => void;
   /** Applies a pushed room-mode change immediately. */
   onRoomModeChanged?: (roomId: string, crdtEnabled: boolean) => void;
+  /** Applies a pushed "Block programs and scripts" change, in order with remote file changes. */
+  onRoomFilePolicyChanged?: (roomId: string, blockExecutables: boolean, blockedFileExtensions: string[] | undefined) => void;
   /** Bridges CRDT messages and reconnect handshakes. */
   crdt?: CrdtWsBridge;
 };
@@ -81,11 +85,17 @@ export class RoomSyncSocket {
   private handlingPinnedFailure = false;
   private upgradeProbeRequested = false;
   private crdtOperationReceiptsSupported = false;
+  private guardedJournalDeletes = false;
 
   constructor(
     private readonly server: ServerConnection,
     private readonly deps: RoomSyncSocketDeps
   ) {}
+
+  /** False until hello_ok says the relay accepts `guard` on POST files/delete. */
+  supportsGuardedJournalDeletes(): boolean {
+    return this.guardedJournalDeletes;
+  }
 
   getState(): SyncConnectionState {
     return this.state;
@@ -127,6 +137,7 @@ export class RoomSyncSocket {
     this.helloAcked = false;
     this.upgradeProbeRequested = false;
     this.crdtOperationReceiptsSupported = false;
+    this.guardedJournalDeletes = false;
     this.setState("offline");
   }
 
@@ -251,6 +262,7 @@ export class RoomSyncSocket {
       this.helloAcked = false;
       this.upgradeProbeRequested = false;
       this.crdtOperationReceiptsSupported = false;
+      this.guardedJournalDeletes = false;
       // Announced here, not only from `setState`, because several paths below leave the state alone: the
       // pinned-transport branch returns early to let its classifier decide, and its `retry`/`normal`
       // decisions reopen the socket without ever leaving `"connected"`. The socket is gone either way, so
@@ -366,6 +378,7 @@ export class RoomSyncSocket {
         this.reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
         this.setState("connected");
         this.crdtOperationReceiptsSupported = message.capabilities?.crdtOperationReceipts === true;
+        this.guardedJournalDeletes = message.capabilities?.guardedJournalDeletes === true;
         this.deps.onHelloOk?.();
         if (this.server.securityMode === "plain" && !this.upgradeProbeRequested) {
           this.upgradeProbeRequested = true;
@@ -451,7 +464,10 @@ export class RoomSyncSocket {
         await this.enqueueRemoteApply(async () => {
           const room = this.deps.getMountedRoom(message.roomId);
           if (!room || isMountedPathBlocked(room, message.relativePath)) return;
-          if (this.deps.isCrdtPathProtected?.(message.roomId, message.relativePath)) return;
+          if (this.deps.isCrdtPathProtected?.(message.roomId, message.relativePath)) {
+            this.deps.onProtectedRemoteDelete?.(message.roomId, message.relativePath);
+            return;
+          }
           await this.deps.syncEngine.applyRemoteDelete(
             room,
             { relativePath: message.relativePath, version: message.version },
@@ -485,6 +501,13 @@ export class RoomSyncSocket {
         if (this.desiredSubscriptions.has(message.roomId)) {
           this.send({ type: "subscribe_room", requestId: createRequestId(), roomId: message.roomId });
         }
+        return;
+      }
+      case "room_file_policy_changed": {
+        await this.enqueueRemoteApply(async () => {
+          this.deps.onRoomFilePolicyChanged?.(message.roomId, message.blockExecutables,
+            Array.isArray(message.blockedFileExtensions) ? message.blockedFileExtensions : undefined);
+        });
         return;
       }
       case "crdt_created":

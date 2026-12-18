@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { AppError, assertPortablePath, contentTypeForPath, createId, isCrdtEligiblePath, normalizeRelativePath, portablePathKey, type ContentType } from "@vault-rooms/protocol";
-import type { CrdtOperationReceiptRow, FileRow, FileVersionWithContentRow, RoomRow } from "../schema.js";
+import { AppError, assertPortablePath, contentTypeForPath, createId, isBlockedFileType, isCrdtEligiblePath, normalizeRelativePath, portablePathKey, type ContentType } from "@vault-rooms/protocol";
+import { roomBlockedFileTypes, type CrdtOperationReceiptRow, type FileRow, type FileVersionWithContentRow, type RoomRow } from "../schema.js";
 import type { RelayDb } from "../sqlJsAdapter.js";
 
 export type FileWriteResult = {
@@ -20,6 +20,8 @@ export type FileDeleteResult = {
 };
 
 export type FileRenameResult = {
+  /** Absent from receipts created before guarded journal deletes. */
+  fileId?: string;
   ok: true;
   oldRelativePath: string;
   relativePath: string;
@@ -162,6 +164,7 @@ export class RelayFileRepository {
       if (input.wholeFileLane && isCrdtEligiblePath(input.relativePath) && this.getRoom(input.roomId)?.crdt_enabled) {
         throw new AppError("CRDT_WRITE_UNSUPPORTED", "This note uses live editing - update the plugin to edit it.", 409);
       }
+      this.assertFileTypeShared(input.roomId, input.relativePath);
       const existing = this.getFile(input.roomId, input.relativePath);
       if (input.baseVersion === 0) assertPortablePath(input.relativePath);
       else if (existing) input.relativePath = existing.relative_path;
@@ -233,6 +236,7 @@ export class RelayFileRepository {
     relativePath: string;
     baseVersion: number;
     actorUserId: string;
+    receipt?: { operationId: string; deviceId: string };
     /** Skips CAS version checks when CRDT owns the content version. */
     crdtAuthoritative?: boolean;
   }): FileDeleteResult {
@@ -240,6 +244,27 @@ export class RelayFileRepository {
       const existing = this.getFile(input.roomId, input.relativePath);
       if (!existing) {
         throw new AppError("NOT_FOUND", "File not found.", 404);
+      }
+      this.assertFileTypeShared(input.roomId, existing.relative_path);
+      if (input.receipt) {
+        const receipt = this.getCrdtOperationReceipt(input.roomId, input.receipt.operationId);
+        if (!receipt || receipt.device_id !== input.receipt.deviceId) {
+          throw new AppError("CRDT_OPERATION_DEVICE_MISMATCH", "No matching operation receipt for this device.", 409);
+        }
+        // A rename can free a name for a different file. Tombstone revival can even reuse
+        // the same file ID, so compare the epoch inside this transaction as well.
+        const result = receipt.operation_kind === "create"
+          ? (JSON.parse(receipt.result_json) as { result: CrdtCreateResult }).result
+          : JSON.parse(receipt.result_json) as FileRenameResult;
+        // Epochs are per file, so without a fileId another file at this path can match. Rename
+        // receipts written before fileId was stored must not be treated as proof of identity.
+        if (result.fileId === undefined) {
+          throw new AppError("CRDT_RECEIPT_UNVERIFIABLE", "This operation receipt does not identify a file.", 409);
+        }
+        if (result.fileId !== existing.id || result.epoch !== existing.crdt_epoch || existing.deleted_at ||
+            portablePathKey(result.relativePath) !== existing.path_key) {
+          throw new AppError("CRDT_STALE_EPOCH", "The acknowledged document is no longer at this path.", 409);
+        }
       }
       if (!input.crdtAuthoritative && existing.version !== input.baseVersion) {
         throw this.versionConflict(existing);
@@ -287,6 +312,18 @@ export class RelayFileRepository {
     })();
   }
 
+  /** Rechecked inside the write's transaction, so a room that started blocking mid-request still refuses it. */
+  private assertFileTypeShared(roomId: string, relativePath: string): void {
+    const room = this.getRoom(roomId);
+    if (room?.block_executables && isBlockedFileType(relativePath, roomBlockedFileTypes(room).set)) {
+      throw new AppError(
+        "BLOCKED_FILE_TYPE",
+        "This room doesn't share this file type. A room manager can change the blocked file types in Manage.",
+        422
+      );
+    }
+  }
+
   private renameFileStatements(input: CrdtRenameInput): FileRenameResult {
     const existing = input.resolveCollision && input.fileId ? this.getFileById(input.fileId) : this.getFile(input.roomId, input.oldRelativePath);
     if (!existing || existing.room_id !== input.roomId) {
@@ -297,6 +334,7 @@ export class RelayFileRepository {
     }
     const targetPath = normalizeRelativePath(input.relativePath);
     if (targetPath !== existing.relative_path) assertPortablePath(targetPath);
+    this.assertFileTypeShared(input.roomId, targetPath);
     if (input.resolveCollision && (contentTypeForPath(targetPath) !== existing.content_type || isCrdtEligiblePath(targetPath) !== isCrdtEligiblePath(existing.relative_path))) {
       throw new AppError("INVALID_PATH", "Keep the same file type when repairing this name.", 422);
     }
@@ -347,7 +385,7 @@ export class RelayFileRepository {
       }
     }
     this.auditFileEvent(input.roomId, input.actorUserId, "file.renamed", existing.id, targetPath, version);
-    return { ok: true, oldRelativePath: oldPath, relativePath: targetPath, epoch: existing.crdt_epoch };
+    return { ok: true, fileId: existing.id, oldRelativePath: oldPath, relativePath: targetPath, epoch: existing.crdt_epoch };
   }
 
   /** Creates an empty CRDT file row or revives its already-bumped epoch. */

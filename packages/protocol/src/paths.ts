@@ -122,3 +122,72 @@ const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/
 export function isValidBase64(content: string): boolean {
   return BASE64_PATTERN.test(content);
 }
+
+/**
+ * File types a room can refuse to share (`blockExecutables`): programs, installers, scripts, shortcuts, disk images
+ * that mount on double-click, web pages and Office documents that can carry macros. Opening one of these runs code
+ * or can be made to, so a writer of the room could otherwise plant it on every member's computer. Matched on the
+ * last extension of the file name, case-insensitively; a folder named like a macOS app bundle (`Name.app/...`)
+ * counts too. Notes, canvases, images, PDFs, audio, video and macro-free Office files are never matched.
+ */
+export const EXECUTABLE_FILE_EXTENSIONS: readonly string[] = [
+  // Windows programs, installers, scripts and shortcuts
+  "exe", "com", "scr", "pif", "msi", "msp", "mst", "msix", "msixbundle", "appx", "appxbundle", "appref-ms",
+  "application", "cpl", "dll", "sys", "drv", "ocx", "gadget", "msc", "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml",
+  "psc1", "vb", "vbs", "vbe", "js", "jse", "ws", "wsf", "wsc", "wsh", "sct", "hta", "chm", "reg", "inf", "lnk",
+  "url", "scf", "settingcontent-ms", "library-ms", "jar", "jnlp",
+  // Disk images that mount with a double-click
+  "iso", "img", "vhd", "vhdx", "dmg",
+  // macOS
+  "app", "command", "tool", "pkg", "mpkg", "terminal", "workflow", "scpt", "scptd", "applescript", "action",
+  // Linux and other Unix shells and packages
+  "sh", "bash", "zsh", "csh", "ksh", "fish", "run", "appimage", "deb", "rpm", "desktop",
+  // Interpreted scripts commonly associated with a double-click
+  "py", "pyw", "pyz", "pl", "rb", "php",
+  // Web pages
+  "html", "htm", "xhtml", "xht", "shtml", "mht", "mhtml", "svgz",
+  // Office documents that can carry macros
+  "docm", "dotm", "xlsm", "xltm", "xlam", "xlsb", "pptm", "potm", "ppam", "ppsm", "sldm",
+  "doc", "dot", "xls", "xlt", "xla", "ppt", "pot", "pps"
+];
+
+const EXECUTABLE_EXTENSION_SET = new Set(EXECUTABLE_FILE_EXTENSIONS);
+
+/** Upper bounds for a room's own list, so a room row and every room summary stay small. */
+export const MAX_BLOCKED_FILE_EXTENSIONS = 300;
+export const MAX_BLOCKED_FILE_EXTENSION_LENGTH = 32;
+const BLOCKED_FILE_EXTENSION_PATTERN = /^[a-z0-9][a-z0-9_+-]*$/;
+
+/**
+ * Normalizes a room's blocked-type list: lowercase, no leading dot, no duplicates, sorted. Returns null when
+ * the input is not a list of plain extensions (letters, digits, `_`, `+`, `-`) within the limits above.
+ */
+export function normalizeBlockedFileExtensions(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > MAX_BLOCKED_FILE_EXTENSIONS) return null;
+  const extensions = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string") return null;
+    const extension = item.trim().replace(/^\./, "").toLowerCase();
+    if (extension.length > MAX_BLOCKED_FILE_EXTENSION_LENGTH || !BLOCKED_FILE_EXTENSION_PATTERN.test(extension)) return null;
+    extensions.add(extension);
+  }
+  return [...extensions].sort();
+}
+
+/**
+ * True when `path` has an extension in `extensions` (the room's list, EXECUTABLE_FILE_EXTENSIONS by default).
+ * While `app` is listed, a folder named like a macOS app bundle (`Name.app/...`) counts for everything inside it.
+ */
+export function isBlockedFileType(path: string, extensions: ReadonlySet<string>): boolean {
+  const segments = path.replaceAll("\\", "/").split("/");
+  return segments.some((segment, index) => {
+    const dot = segment.lastIndexOf(".");
+    if (dot <= 0) return false;
+    const extension = segment.slice(dot + 1).toLowerCase();
+    return index === segments.length - 1 ? extensions.has(extension) : extension === "app" && extensions.has("app");
+  });
+}
+
+export function isExecutableFileType(path: string): boolean {
+  return isBlockedFileType(path, EXECUTABLE_EXTENSION_SET);
+}

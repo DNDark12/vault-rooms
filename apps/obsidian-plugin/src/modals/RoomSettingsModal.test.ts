@@ -17,6 +17,7 @@ vi.mock("obsidian", () => {
     setIcon(icon: string): this { this.buttonEl.dataset.icon = icon; return this; }
     setTooltip(text: string): this { this.buttonEl.title = text; return this; }
     setCta(): this { this.buttonEl.classList.add("mod-cta"); return this; }
+    setDisabled(disabled: boolean): this { this.buttonEl.disabled = disabled; return this; }
     onClick(callback: () => unknown): this {
       this.buttonEl.addEventListener("click", () => void callback());
       return this;
@@ -338,6 +339,70 @@ describe("RoomSettingsModal low-tech access contract", () => {
     );
   });
 
+  it("sends Block programs and scripts only when it was changed here, so a stale modal can't undo it", async () => {
+    const { modal, updateRoomSettings } = harness([acl()], { blockExecutables: false });
+    await open(modal);
+    const toggles = modal.contentEl.querySelectorAll<HTMLInputElement>("input[type=checkbox]");
+    expect(toggles).toHaveLength(2);
+
+    // Another manager turned blocking on meanwhile; this modal still shows it off and saves another setting.
+    button(modal.contentEl, "Save room settings").click();
+    await Promise.resolve();
+    expect(updateRoomSettings).toHaveBeenCalledTimes(1);
+    expect((updateRoomSettings.mock.calls[0] as unknown[] | undefined)?.[1]).not.toHaveProperty("blockExecutables");
+
+    const blockToggle = modal.contentEl.querySelectorAll<HTMLInputElement>("input[type=checkbox]")[1]!;
+    blockToggle.checked = true;
+    blockToggle.dispatchEvent(new Event("change", { bubbles: true }));
+    button(modal.contentEl, "Save room settings").click();
+    await Promise.resolve();
+    expect(updateRoomSettings).toHaveBeenLastCalledWith("daily", expect.objectContaining({ blockExecutables: true }), "Vault Rooms/Daily Report");
+  });
+
+  it("edits the blocked file types and sends the list only when it changed", async () => {
+    const { modal, updateRoomSettings } = harness([acl()], { blockExecutables: true, blockedFileExtensions: ["exe", "sh"] });
+    await open(modal);
+    expect(modal.contentEl.querySelector(".vault-rooms-blocked-types")?.textContent).toContain(".sh");
+
+    button(modal.contentEl, "Save room settings").click();
+    await Promise.resolve();
+    expect((updateRoomSettings.mock.calls[0] as unknown[] | undefined)?.[1]).not.toHaveProperty("blockedFileExtensions");
+
+    const input = modal.contentEl.querySelector<HTMLInputElement>("input[placeholder='exe, .sh']")!;
+    input.value = ".XYZ, bad/type";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    button(modal.contentEl, "Block").click();
+    // Nothing is added while one entry is not an extension.
+    expect(modal.contentEl.querySelector(".vault-rooms-blocked-types")?.textContent).not.toContain(".xyz");
+
+    const retry = modal.contentEl.querySelector<HTMLInputElement>("input[placeholder='exe, .sh']")!;
+    retry.value = ".XYZ";
+    retry.dispatchEvent(new Event("input", { bubbles: true }));
+    button(modal.contentEl, "Block").click();
+    modal.contentEl.querySelector<HTMLButtonElement>("button[aria-label='Stop blocking .exe']")!.click();
+    button(modal.contentEl, "Save room settings").click();
+    await Promise.resolve();
+    expect(updateRoomSettings).toHaveBeenLastCalledWith("daily", expect.objectContaining({ blockedFileExtensions: ["sh", "xyz"] }), "Vault Rooms/Daily Report");
+  });
+
+  it("sends the built-in list as null so the room keeps following it", async () => {
+    const { modal, updateRoomSettings } = harness([acl()], { blockExecutables: true, blockedFileExtensions: ["sh"] });
+    await open(modal);
+    button(modal.contentEl, "Restore built-in list").click();
+    button(modal.contentEl, "Save room settings").click();
+    await Promise.resolve();
+    expect(updateRoomSettings).toHaveBeenLastCalledWith("daily", expect.objectContaining({ blockedFileExtensions: null }), "Vault Rooms/Daily Report");
+  });
+
+  it("hides Block programs and scripts and never sends it to a relay that predates the setting", async () => {
+    const { modal, updateRoomSettings } = harness();
+    await open(modal);
+    expect(modal.contentEl.querySelectorAll("input[type=checkbox]")).toHaveLength(1);
+    button(modal.contentEl, "Save room settings").click();
+    await Promise.resolve();
+    expect((updateRoomSettings.mock.calls[0] as unknown[] | undefined)?.[1]).not.toHaveProperty("blockExecutables");
+  });
+
   it("gives exact editor access to everything through one confirmed action", async () => {
     const { modal, grantRoomAccess } = harness([]);
     await open(modal);
@@ -552,5 +617,22 @@ describe("RoomSettingsModal owner path recovery", () => {
 
     expect(modal.contentEl.childElementCount).toBe(0);
     expect(plugin.listRoomPathCollisions).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a policy pushed while Manage is open when saving an unrelated change", async () => {
+    const { modal, plugin, updateRoomSettings } = harness([acl()], { blockExecutables: false, blockedFileExtensions: ["exe"] });
+    await open(modal);
+    // applyRoomFilePolicy updates this same room object in place.
+    plugin.visibleRooms[0]!.blockExecutables = true;
+    plugin.visibleRooms[0]!.blockedFileExtensions = ["exe", "sh"];
+    const name = modal.contentEl.querySelector<HTMLInputElement>("input")!;
+    name.value = "Renamed room";
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    button(modal.contentEl, "Save room settings").click();
+    await Promise.resolve();
+    expect(updateRoomSettings).toHaveBeenCalledOnce();
+    const sent = (updateRoomSettings.mock.calls as unknown as Array<[string, Record<string, unknown>]>)[0]![1];
+    expect(sent).not.toHaveProperty("blockExecutables");
+    expect(sent).not.toHaveProperty("blockedFileExtensions");
   });
 });

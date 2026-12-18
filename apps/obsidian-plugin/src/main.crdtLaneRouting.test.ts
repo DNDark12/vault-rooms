@@ -36,7 +36,7 @@ class FakeVaultAdapter implements VaultAdapter {
   async read(): Promise<string> {
     return "";
   }
-  async write(): Promise<void> {}
+  async write(_path: string, _content?: string): Promise<void> {}
   async readBinary(): Promise<ArrayBuffer> {
     return new ArrayBuffer(0);
   }
@@ -102,7 +102,8 @@ type WatchMountedRoomInternals = {
     isPathProtected: ReturnType<typeof vi.fn>;
   };
   roomWatchers: Map<string, () => void>;
-  roomCoordinators: Map<string, unknown>;
+  roomCoordinators: Map<string, { retryPending(): void }>;
+  reconcilePendingCrdtText(roomId: string): Promise<void>;
   saveSettings: () => Promise<void>;
   getActiveServer: () => ServerConnection;
   watchMountedRoom: (roomId: string) => void;
@@ -183,6 +184,7 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
           initialSync: Promise.resolve()
         });
     const forgetLocalDelete = vi.fn().mockResolvedValue(undefined);
+    const knownDocuments = new Set<string>();
     const renameSession = options.renameSession ?? vi.fn().mockResolvedValue(undefined);
     const recordCreate = vi.fn().mockResolvedValue(undefined);
     const recordRename = vi.fn((roomId: string, oldRelativePath: string, relativePath: string) =>
@@ -205,7 +207,8 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
       ensureSession,
       forgetLocalDelete,
       renameSession,
-      isSessionOpen: vi.fn().mockReturnValue(false)
+      isSessionOpen: vi.fn().mockReturnValue(false),
+      hasKnownDocument: (_roomId: string, relativePath: string) => knownDocuments.has(relativePath)
     } as unknown as CrdtSessionManager;
     internals.crdtOperationJournal = {
       recordCreate,
@@ -220,8 +223,24 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
     internals.handleActiveEditorChanged = vi.fn();
     internals.renderOpenRoomsViews = vi.fn();
 
-    return { plugin, internals, roomState, vaultAdapter, ensureSession, forgetLocalDelete, renameSession, recordCreate, recordRename };
+    return { plugin, internals, roomState, vaultAdapter, ensureSession, forgetLocalDelete, renameSession, recordCreate, recordRename, knownDocuments };
   }
+
+  it("adopts a teammate's note written to disk instead of journaling it as a new note", async () => {
+    const { internals, roomState, vaultAdapter, ensureSession, recordCreate, knownDocuments } = setUp({ persistedCrdtEnabled: true });
+    // Obsidian reports the create while vault.create() is still running, before the file is tracked.
+    vaultAdapter.write = async (path: string) => {
+      vaultAdapter.emit({ type: "create", path });
+    };
+    vaultAdapter.exists = async () => false;
+    internals.watchMountedRoom("room_1");
+    // remote_file_change registers the document's epoch before writing (see syncWsClient).
+    knownDocuments.add("Two way.md");
+    await internals.syncEngine.applyRemoteChange(roomState, { relativePath: "Two way.md", version: 1, sha256: "", content: "" }, "Owner");
+
+    expect(recordCreate).not.toHaveBeenCalled();
+    expect(ensureSession).toHaveBeenCalledWith("room_1", "Two way.md", { brandNewNote: false });
+  });
 
   it("resolves an NFD mount alias without losing the start of the note name", () => {
     const { internals, roomState } = setUp({ persistedCrdtEnabled: true });
@@ -356,6 +375,67 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
 
     expect(recordCreate).toHaveBeenCalledWith("room_1", "Offline.md");
     expect(ensureSession).not.toHaveBeenCalled();
+  });
+
+  it("holds shared bundle notes for CRDT reconciliation and never retries the edit over REST", async () => {
+    const { plugin, internals, roomState, vaultAdapter, ensureSession } = setUp({ persistedCrdtEnabled: true, visibleRoomCrdtEnabled: true });
+    const path = "Tool.app/Readme.md";
+    const vaultPath = `${roomState.mountPath}/${path}`;
+    roomState.blockExecutables = true;
+    roomState.files[path] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false };
+    const push = vi.spyOn(internals.syncEngine, "pushLocalChange");
+    internals.watchMountedRoom("room_1");
+    vaultAdapter.emit({ type: "modify", path: vaultPath });
+    vaultAdapter.emit({ type: "modify", path: vaultPath });
+    expect(roomState.pendingCrdtTextPaths).toEqual([path]);
+    expect(internals.resolveCrdtTarget(vaultPath)).toBeUndefined();
+    await internals.reconcilePendingCrdtText("room_1");
+    expect(ensureSession).not.toHaveBeenCalled();
+
+    const refreshRoom = vi.fn();
+    Object.assign(internals, {
+      requireActiveServer: internals.getActiveServer,
+      apiFor: () => ({ listRooms: async () => ({ rooms: plugin.visibleRooms }) }),
+      scanMountedRoomLocalCollisions: vi.fn(),
+      syncSocket: { refreshRoom }
+    });
+    await plugin.refreshRooms({ notify: false });
+    expect(refreshRoom).toHaveBeenCalledWith("room_1");
+    await vi.waitFor(() => expect(roomState.pendingCrdtTextPaths).toEqual([]));
+    expect(ensureSession).toHaveBeenCalledWith("room_1", path, { brandNewNote: false });
+    expect(roomState.files[path]?.dirty).toBe(false);
+    internals.roomCoordinators.get("room_1")!.retryPending();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it("keeps a note inside an app bundle out of the CRDT journal in a room that blocks programs", async () => {
+    const { internals, roomState, vaultAdapter, ensureSession, forgetLocalDelete, recordCreate, recordRename } = setUp({ persistedCrdtEnabled: true });
+    roomState.blockExecutables = true;
+    roomState.files["Shared.md"] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false };
+    const recordDelete = (internals.crdtOperationJournal as unknown as { recordDelete: ReturnType<typeof vi.fn> }).recordDelete;
+    recordDelete.mockResolvedValue({ handled: false, relativePath: "Shared.md" });
+    const deleteFile = vi.spyOn((internals.syncEngine as unknown as { api: RelayFileApi }).api, "deleteFile");
+
+    internals.watchMountedRoom("room_1");
+    vaultAdapter.emit({ type: "create", path: "Vault Rooms/demo/Projects Demo/Tool.app/Readme.md" });
+    vaultAdapter.emit({ type: "modify", path: "Vault Rooms/demo/Projects Demo/Tool.app/Readme.md" });
+    // A shared note moved into a bundle: no receipt names the moved note, so the old name stays shared.
+    vaultAdapter.emit({ type: "rename", path: "Vault Rooms/demo/Projects Demo/Kit.app/Shared.md", oldPath: "Vault Rooms/demo/Projects Demo/Shared.md" });
+    // Moved back out: a plain create of an ordinary note.
+    vaultAdapter.emit({ type: "rename", path: "Vault Rooms/demo/Projects Demo/Readme.md", oldPath: "Vault Rooms/demo/Projects Demo/Tool.app/Readme.md" });
+
+    expect(recordCreate.mock.calls).toEqual([["room_1", "Readme.md"]]);
+    expect(recordRename).not.toHaveBeenCalled();
+    expect(recordDelete).toHaveBeenCalledWith("room_1", "Shared.md");
+    expect(ensureSession).not.toHaveBeenCalled();
+    expect(roomState.files["Tool.app/Readme.md"]).toBeUndefined();
+    expect(roomState.pendingCrdtOperations ?? []).toEqual([]);
+    await vi.waitFor(() => expect(roomState.files["Shared.md"]).toBeUndefined());
+    expect(forgetLocalDelete).toHaveBeenCalledWith("room_1", "Shared.md");
+    expect(vi.mocked(Notice).mock.calls.at(-1)?.[0]).toContain('"Shared.md" is still shared in this room');
+    expect(deleteFile).not.toHaveBeenCalled();
   });
 
   it("routes to the legacy CAS lane for a non-CRDT room (visibleRooms confirms crdtEnabled: false even though a stale persisted flag says true)", () => {

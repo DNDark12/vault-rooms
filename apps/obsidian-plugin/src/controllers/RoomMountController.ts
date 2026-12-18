@@ -8,6 +8,7 @@ import {
   collisionRecoveryPaths,
   completePathRecovery,
   isMountedPathBlocked,
+  isRoomBlockedFileType,
   updatePathCollisionKeys,
   localPortablePathError,
   canonicalPathForConflictCopy,
@@ -43,6 +44,7 @@ export type RoomMountControllerDeps = Pick<
 /** Owns local mount/unmount state, conflict discovery, and mount-time reconciliation. */
 export class RoomMountController {
   private readonly invalidNamesNotified = new Set<string>();
+  private readonly blockedFilesNotified = new Set<string>();
 
   constructor(private readonly deps: RoomMountControllerDeps) {}
 
@@ -92,11 +94,14 @@ export class RoomMountController {
     const canPushLocalEdits = room.permissions.includes("sync:push");
     state.canPushLocalEdits = canPushLocalEdits;
     state.crdtEnabled = room.crdtEnabled;
+    state.blockExecutables = Boolean(room.blockExecutables);
+    if (room.blockedFileExtensions) state.blockedFileExtensions = room.blockedFileExtensions;
 
     // Capture the engine once for this whole mount, so a mid-mount server switch cannot route the
     // remainder of the operation through the newly-active server's engine.
     const syncEngine = this.deps.getSyncEngine();
     let failedInitialFileCount = 0;
+    let blockedFileTypeCount = 0;
     // The watcher (which normally marks an edited file dirty - see pushCoordinator.ts) is off
     // while a room is unmounted, so an edit made during that window would otherwise be invisible
     // here: the listing loop below only compares against the server's version and would skip a
@@ -112,11 +117,14 @@ export class RoomMountController {
     await this.deps.handleCrdtRoomSnapshot?.(room.id, files.files, previousPaths);
     await syncEngine.reconcileLocalEdits(state);
     const knownRelativePaths = new Set(files.files.map((file) => portablePathKey(file.relativePath)));
+    // Leave unsynced Markdown on disk for the next CRDT handshake, as the socket snapshot does.
+    const pendingText = new Set(state.pendingCrdtTextPaths?.map(portablePathKey));
     const liveKeys = new Set(files.files.filter((file) => !file.deleted).map((file) => portablePathKey(file.relativePath)));
     for (const file of files.files) {
       if (file.deleted && liveKeys.has(portablePathKey(file.relativePath))) continue;
       const recovering = previousCollisions.has(portablePathKey(file.relativePath));
       if (isMountedPathBlocked(state, file.relativePath, recovering)) continue;
+      if (!recovering && pendingText.has(portablePathKey(file.relativePath))) continue;
       if (recovering) await syncEngine.preserveRecoveredLocalFile(state, file, server.deviceName);
       const tracked = getMountedFileEntry(state, file.relativePath)?.[1];
       if (file.deleted) {
@@ -150,7 +158,12 @@ export class RoomMountController {
       const pushablePaths: string[] = [];
       for (const localPath of localPaths) {
         const relativePath = relativePathWithinMount(localPath, mountPath);
-        if (relativePath === null || !isSyncableRelativePath(relativePath, configDir) || knownRelativePaths.has(portablePathKey(relativePath)) || isMountedPathBlocked(state, relativePath)) {
+        if (relativePath === null || !isSyncableRelativePath(relativePath, configDir) || knownRelativePaths.has(portablePathKey(relativePath)) ||
+          pendingText.has(portablePathKey(relativePath)) || isMountedPathBlocked(state, relativePath)) {
+          continue;
+        }
+        if (isRoomBlockedFileType(state, relativePath)) {
+          blockedFileTypeCount += 1;
           continue;
         }
         const error = localPortablePathError(relativePath);
@@ -196,6 +209,13 @@ export class RoomMountController {
         ? `Mounted ${room.name}`
         : `Mounted ${room.name}, but ${failedInitialFileCount} file${failedInitialFileCount === 1 ? "" : "s"} couldn't sync. Check the console for details.`
     );
+    if (blockedFileTypeCount > 0 && !this.blockedFilesNotified.has(room.id)) {
+      this.blockedFilesNotified.add(room.id);
+      new Notice(
+        `${room.name}: ${blockedFileTypeCount} file${blockedFileTypeCount === 1 ? "" : "s"} stay${blockedFileTypeCount === 1 ? "s" : ""} on this computer only - this room doesn't share ${blockedFileTypeCount === 1 ? "its file type" : "their file types"}.`,
+        10000
+      );
+    }
   }
 
   /**

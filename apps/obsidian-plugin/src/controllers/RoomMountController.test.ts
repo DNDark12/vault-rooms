@@ -71,6 +71,28 @@ class FakeVaultAdapter implements VaultAdapter {
 }
 
 describe("RoomMountController", () => {
+  it("shows the blocked file count once per room in a session", async () => {
+    notices.length = 0;
+    const vault = new FakeVaultAdapter();
+    vault.files.set("Room/setup.sh", "local");
+    const room: RoomSummary = { id: "r", name: "Room", type: "folder", sourcePath: "Room", mountName: "Room",
+      ownerUserId: "owner", conflictPolicy: "keep_both", permissions: ["sync:push"], capabilities: [],
+      crdtEnabled: false, blockExecutables: true, storedBytes: 0 };
+    const controller = new RoomMountController({
+      app: { vault: { configDir: ".obsidian" } } as App,
+      settings: { mountedRooms: {}, roomMountPaths: {}, mountRoot: "" } as RoomMountControllerDeps["settings"],
+      visibleRooms: [room], vaultAdapter: vault, getSyncEngine: () => new VaultSyncEngine(vault, {} as RelayFileApi),
+      ensureCrdtSession: vi.fn(), apiFor: () => ({ listFiles: async () => ({ files: [] }) }) as never,
+      requireActiveServer: () => ({ id: "s", userId: "owner", deviceName: "device" }) as never,
+      saveSettings: vi.fn(), renderOpenRoomsViews: vi.fn(), stopWatchingRoom: vi.fn(), watchMountedRoom: vi.fn(),
+      subscribeRoom: vi.fn(), unsubscribeRoom: vi.fn(), unbindCrdtRoom: vi.fn()
+    });
+    await controller.mountRoom(room);
+    await controller.mountRoom(room);
+    await controller.mountRoom({ ...room, id: "other" });
+    expect(notices.filter((message) => message.includes("stays on this computer only"))).toHaveLength(2);
+  });
+
   it("keeps root-mounted relative paths intact and skips the Obsidian config folder", async () => {
     const pushes: string[] = [];
     const settings: { mountedRooms: Record<string, MountedRoomState>; roomMountPaths: Record<string, string>; mountRoot: string } = {
@@ -639,6 +661,31 @@ describe("portable mount reconciliation", () => {
 
 
 describe("mount recovery edits during download", () => {
+  it("keeps held bundle Markdown on disk for CRDT reconciliation across a remount", async () => {
+    const vault = new FakeVaultAdapter();
+    const path = "Tool.app/Readme.md";
+    vault.files.set(`Room/${path}`, "held text");
+    const state: MountedRoomState = { roomId: "r", mountPath: "Room", pendingCrdtTextPaths: [path], files: {
+      [path]: { serverVersion: 1, serverSha256: "old", localSha256: "old", dirty: false }
+    } };
+    const room: RoomSummary = { id: "r", name: "Room", type: "folder", sourcePath: "Room", mountName: "Room",
+      ownerUserId: "owner", conflictPolicy: "keep_both", permissions: ["sync:push"], capabilities: [], crdtEnabled: true, storedBytes: 0 };
+    const file = { relativePath: path, version: 2, sha256: "new", deleted: false };
+    const api = { readFile: async () => ({ ...file, content: "server text" }), listFiles: async () => ({ files: [file] }) };
+    const controller = new RoomMountController({
+      app: { vault: { configDir: ".obsidian" } } as App,
+      settings: { mountedRooms: { r: state }, roomMountPaths: {}, mountRoot: "" } as unknown as RoomMountControllerDeps["settings"],
+      visibleRooms: [room], vaultAdapter: vault,
+      getSyncEngine: () => new VaultSyncEngine(vault, api as never), ensureCrdtSession: vi.fn(), apiFor: () => api as never,
+      requireActiveServer: () => ({ id: "s", userId: "owner", deviceName: "device" }) as never,
+      saveSettings: vi.fn(), renderOpenRoomsViews: vi.fn(), stopWatchingRoom: vi.fn(), watchMountedRoom: vi.fn(),
+      subscribeRoom: vi.fn(), unsubscribeRoom: vi.fn(), unbindCrdtRoom: vi.fn()
+    });
+    await controller.mountRoom(room);
+    expect(vault.files.get(`Room/${path}`)).toBe("held text");
+    expect(state.pendingCrdtTextPaths).toEqual([path]);
+  });
+
   it("keeps the edit made while awaiting the survivor on remount", async () => {
     const vault = new FakeVaultAdapter();
     vault.files.set("Room/Note.md", "initial text");

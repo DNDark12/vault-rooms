@@ -166,3 +166,41 @@ describe("file-sync and CRDT lane boundaries", () => {
     expect(isValidBase64("A===")).toBe(false);
   });
 });
+
+describe("isExecutableFileType", () => {
+  it("matches programs, scripts, shortcuts, web pages and macro documents by their last extension", async () => {
+    const { isExecutableFileType } = await import("./paths.js");
+    for (const path of ["setup.exe", "Tools/RUN.BAT", "a/b/script.ps1", "deploy.sh", "Install.pkg", "shortcut.lnk", "page.HTML", "budget.xlsm", "old.doc", "image.iso", "notes.tar.sh", "Tool.app/Contents/MacOS/Tool", "templater/helper.js"]) {
+      expect(isExecutableFileType(path), path).toBe(true);
+    }
+  });
+
+  it("leaves notes, attachments and macro-free documents alone", async () => {
+    const { isExecutableFileType } = await import("./paths.js");
+    for (const path of ["Daily/2026-12-17.md", "board.canvas", "photo.png", "scan.pdf", "report.docx", "sheet.xlsx", "deck.pptx", "data.json", "song.mp3", "archive.zip", "README", "exe", "notes/app/plan.md", "My.app.notes.md"]) {
+      expect(isExecutableFileType(path), path).toBe(false);
+    }
+  });
+});
+
+describe("room blocked-type lists", () => {
+  it("normalizes a list and refuses anything that is not a plain extension", async () => {
+    const { normalizeBlockedFileExtensions, MAX_BLOCKED_FILE_EXTENSIONS } = await import("./paths.js");
+    expect(normalizeBlockedFileExtensions([".SH", "exe", " exe ", "c++", "settingcontent-ms"])).toEqual(["c++", "exe", "settingcontent-ms", "sh"]);
+    expect(normalizeBlockedFileExtensions([])).toEqual([]);
+    for (const bad of [["a/b"], ["tar.gz"], [""], ["."], [".."], ["-x"], [1], "exe", null, ["x".repeat(33)]]) {
+      expect(normalizeBlockedFileExtensions(bad), JSON.stringify(bad)).toBeNull();
+    }
+    expect(normalizeBlockedFileExtensions(Array.from({ length: MAX_BLOCKED_FILE_EXTENSIONS + 1 }, (_, i) => `e${i}`))).toBeNull();
+  });
+
+  it("matches only the room's own list, and app bundles only while app is listed", async () => {
+    const { isBlockedFileType } = await import("./paths.js");
+    const list = new Set(["xyz", "sh"]);
+    expect(isBlockedFileType("data/file.XYZ", list)).toBe(true);
+    expect(isBlockedFileType("deploy.sh", list)).toBe(true);
+    expect(isBlockedFileType("setup.exe", list)).toBe(false);
+    expect(isBlockedFileType("Tool.app/Contents/run", list)).toBe(false);
+    expect(isBlockedFileType("Tool.app/Contents/run", new Set(["app"]))).toBe(true);
+  });
+});
