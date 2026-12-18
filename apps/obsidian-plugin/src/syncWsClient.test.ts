@@ -1016,6 +1016,7 @@ describe("RoomSyncSocket.reconcileSnapshot", () => {
     });
     const handleMessage = (socket as unknown as { handleMessage: (raw: string) => Promise<void> }).handleMessage.bind(socket);
     expect(socket.supportsGuardedJournalDeletes()).toBe(false);
+    expect(socket.supportsGuardedMarkdownDeletes()).toBe(false);
     await handleMessage(JSON.stringify({
       type: "hello_ok",
       requestId: "hello_1",
@@ -1033,6 +1034,15 @@ describe("RoomSyncSocket.reconcileSnapshot", () => {
       capabilities: { crdtOperationReceipts: true, guardedJournalDeletes: true }
     }));
     expect(socket.supportsGuardedJournalDeletes()).toBe(true);
+    expect(socket.supportsGuardedMarkdownDeletes()).toBe(false);
+    await handleMessage(JSON.stringify({
+      type: "hello_ok",
+      requestId: "hello_3",
+      userId: "user_1",
+      deviceId: "device_1",
+      capabilities: { crdtOperationReceipts: true, guardedJournalDeletes: true, guardedMarkdownDeletes: true }
+    }));
+    expect(socket.supportsGuardedMarkdownDeletes()).toBe(true);
     await handleMessage(JSON.stringify({
       type: "room_snapshot",
       requestId: "snapshot_1",

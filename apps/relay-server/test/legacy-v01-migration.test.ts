@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { runMigrations } from "../src/db/migrations.js";
+import { RelayRepository } from "../src/db/repositories/relayRepository.js";
 import { openSqlJsDb, type RelayDb } from "../src/db/sqlJsAdapter.js";
 import { LEGACY_V01_SCHEMA, RELEASED_V01_SCHEMA, seedLegacyV01Data } from "./fixtures/legacyV01.js";
 
@@ -8,6 +9,33 @@ function columnNames(db: RelayDb, table: string): string[] {
 }
 
 describe("v0.1 database migration", () => {
+  it("preserves the original version for legacy deletes after migrated notes receive live edits", async () => {
+    const db = await openSqlJsDb(":memory:");
+    try {
+      db.exec(LEGACY_V01_SCHEMA);
+      seedLegacyV01Data(db);
+      runMigrations(db);
+      const repo = new RelayRepository(db);
+      const actor = { roomId: "room_a", actorUserId: "usr_owner" };
+      const relativePath = "note.md";
+      const original = repo.getFile(actor.roomId, relativePath)!;
+      repo.setRoomCrdtEnabled({ ...actor, enabled: true });
+      const epoch = repo.bumpFileCrdtEpoch(original.id);
+      expect(repo.materializeCrdtContent({ ...actor, fileId: original.id, epoch, content: "edited" })?.version)
+        .toBe(original.version + 1);
+      runMigrations(db);
+      expect(repo.deleteFile({ ...actor, relativePath, baseVersion: original.version, legacyDelete: true }).version)
+        .toBe(original.version + 2);
+      const replacement = repo.createCrdtFile({ ...actor, relativePath });
+      const current = repo.getFile(actor.roomId, relativePath)!;
+      expect(() => repo.deleteFile({ ...actor, relativePath, baseVersion: current.version, legacyDelete: true }))
+        .toThrow(expect.objectContaining({ code: "VERSION_CONFLICT" }));
+      expect(repo.getFile(actor.roomId, relativePath)).toMatchObject({ id: replacement.fileId, deleted_at: null });
+    } finally {
+      await db.close();
+    }
+  });
+
   it("preserves shares-only v0.1 rows when no rooms table exists", async () => {
     const db = await openSqlJsDb(":memory:");
     db.exec(`${LEGACY_V01_SCHEMA}

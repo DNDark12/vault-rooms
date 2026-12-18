@@ -86,6 +86,7 @@ export class RoomSyncSocket {
   private upgradeProbeRequested = false;
   private crdtOperationReceiptsSupported = false;
   private guardedJournalDeletes = false;
+  private guardedMarkdownDeletes = false;
 
   constructor(
     private readonly server: ServerConnection,
@@ -95,6 +96,10 @@ export class RoomSyncSocket {
   /** False until hello_ok says the relay accepts `guard` on POST files/delete. */
   supportsGuardedJournalDeletes(): boolean {
     return this.guardedJournalDeletes;
+  }
+
+  supportsGuardedMarkdownDeletes(): boolean {
+    return this.guardedMarkdownDeletes;
   }
 
   getState(): SyncConnectionState {
@@ -138,6 +143,7 @@ export class RoomSyncSocket {
     this.upgradeProbeRequested = false;
     this.crdtOperationReceiptsSupported = false;
     this.guardedJournalDeletes = false;
+    this.guardedMarkdownDeletes = false;
     this.setState("offline");
   }
 
@@ -263,6 +269,7 @@ export class RoomSyncSocket {
       this.upgradeProbeRequested = false;
       this.crdtOperationReceiptsSupported = false;
       this.guardedJournalDeletes = false;
+      this.guardedMarkdownDeletes = false;
       // Announced here, not only from `setState`, because several paths below leave the state alone: the
       // pinned-transport branch returns early to let its classifier decide, and its `retry`/`normal`
       // decisions reopen the socket without ever leaving `"connected"`. The socket is gone either way, so
@@ -376,9 +383,10 @@ export class RoomSyncSocket {
         this.clearHelloAckTimer();
         this.helloAcked = true;
         this.reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
-        this.setState("connected");
         this.crdtOperationReceiptsSupported = message.capabilities?.crdtOperationReceipts === true;
         this.guardedJournalDeletes = message.capabilities?.guardedJournalDeletes === true;
+        this.guardedMarkdownDeletes = message.capabilities?.guardedMarkdownDeletes === true;
+        this.setState("connected");
         this.deps.onHelloOk?.();
         if (this.server.securityMode === "plain" && !this.upgradeProbeRequested) {
           this.upgradeProbeRequested = true;

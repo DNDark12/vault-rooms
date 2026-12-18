@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { isTerminalSyncError } from "./pushCoordinator.js";
 import { canonicalPathForConflictCopy, createConflictCopyPath, isRoomBlockedFileType, isRoomListedFileType, mountPathForRoom, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type VaultAdapter } from "./syncClient.js";
 
 class FakeVaultAdapter implements VaultAdapter {
@@ -813,5 +814,34 @@ describe("ordinary Markdown deletes", () => {
     expect(await vault.exists("Shared/Note.md")).toBe(false);
     await engine.pushLocalDelete(room, "Note.md");
     expect(remove).toHaveBeenCalledWith("room", "Note.md", 4, { identity: hasIdentity ? identity : undefined });
+  });
+
+  async function trackedDelete(crdtEnabled: boolean | undefined, guarded: { value: boolean }) {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const remove = vi.spyOn(api, "deleteFile");
+    const engine = new VaultSyncEngine(vault, api, undefined, { guardedDeletes: () => guarded.value });
+    const room: MountedRoomState = { roomId: "room", mountPath: "Shared", crdtEnabled, files: {} };
+    await engine.applyRemoteChange(room, {
+      relativePath: "Note.md", sha256: "sha", version: 4, content: "shared", fileIdentity: { fileId: "note", epoch: 1 }
+    }, "peer");
+    await vault.delete("Shared/Note.md");
+    room.files["Note.md"]!.localDeleted = true;
+    return { engine, room, remove };
+  }
+
+  it.each([true, false, undefined])("holds a Markdown delete when room mode may be stale (%s)", async (crdtEnabled) => {
+    const guarded = { value: false };
+    const { engine, room, remove } = await trackedDelete(crdtEnabled, guarded);
+    // The relay may now have live editing enabled and another note at this name.
+    await expect(engine.pushLocalDelete(room, "Note.md")).rejects.toMatchObject({ code: "DELETE_NEEDS_RELAY_UPGRADE" });
+    expect(remove).not.toHaveBeenCalled();
+    expect(room.files["Note.md"]).toMatchObject({ localDeleted: true, serverVersion: 4 });
+    expect(isTerminalSyncError(Object.assign(new Error(), { code: "DELETE_NEEDS_RELAY_UPGRADE" }))).toBe(false);
+
+    guarded.value = true;
+    await engine.pushLocalDelete(room, "Note.md");
+    expect(remove).toHaveBeenCalledWith("room", "Note.md", 4, { identity: { fileId: "note", epoch: 1 } });
+    expect(room.files["Note.md"]).toBeUndefined();
   });
 });

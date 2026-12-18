@@ -271,9 +271,12 @@ export class RelayFileRepository {
       if (input.identity && (existing.id !== input.identity.fileId || existing.crdt_epoch !== input.identity.epoch || existing.deleted_at)) {
         throw new AppError("CRDT_STALE_EPOCH", "The original note is no longer at this path.", 409);
       }
-      const liveNote = this.getRoom(input.roomId)?.crdt_enabled && isCrdtEligiblePath(existing.relative_path);
-      if (existing.version !== input.baseVersion &&
-          !(liveNote && (input.identity || (input.legacyDelete && this.isLegacyDeleteVersion(existing, input.baseVersion))))) {
+      const markdown = isCrdtEligiblePath(existing.relative_path);
+      const liveNote = markdown && Boolean(this.getRoom(input.roomId)?.crdt_enabled);
+      const versionMatches = input.legacyDelete && markdown
+        ? this.isLegacyDeleteVersion(existing, input.baseVersion, liveNote)
+        : existing.version === input.baseVersion || Boolean(liveNote && input.identity);
+      if (!versionMatches) {
         throw this.versionConflict(existing);
       }
       const version = Math.max(existing.version, this.versionFloor(input.roomId, input.relativePath)) + 1;
@@ -291,13 +294,12 @@ export class RelayFileRepository {
     return remove();
   }
 
-  /** An old client keeps the version it downloaded while CRDT materialization advances it.
-   * For a stale delete, require a recorded live revision at this name, then rule out any
-   * newer non-CRDT revision of this file and any intervening tombstone at this name.
-   * Read this history inside the same transaction as the delete. */
-  private isLegacyDeleteVersion(file: FileRow, baseVersion: number): boolean {
-    if (file.deleted_at || !Number.isSafeInteger(baseVersion) || baseVersion <= 0 || baseVersion >= file.version ||
-        baseVersion <= this.versionFloor(file.room_id, file.relative_path, file.id)) {
+  /** Old journal replay can fetch the replacement's version by name. Even an exact match is
+   * ambiguous after path reuse. Check both a different file's tombstone and revival of this ID
+   * inside the delete transaction. At a never-reused path only live materialization may lag. */
+  private isLegacyDeleteVersion(file: FileRow, baseVersion: number, liveNote: boolean): boolean {
+    if (file.deleted_at || !Number.isSafeInteger(baseVersion) || baseVersion <= 0 || baseVersion > file.version ||
+        this.versionFloor(file.room_id, file.relative_path, file.id) > 0) {
       return false;
     }
 
@@ -305,8 +307,12 @@ export class RelayFileRepository {
       select action, metadata_json from audit_events
       where resource_type = 'file' and action <> 'file.crdt_materialized' and resource_id = ?
     `).all(file.id) as Array<{ action: string; metadata_json: string }>;
+    if (baseVersion !== file.version && !liveNote) return false;
+
+    let knownOrigin = false;
     let sawLivePath = false;
     for (const { action, metadata_json } of boundaries) {
+      if (action === "file.deleted") return false;
       let metadata: { version?: number; roomId?: string; relativePath?: string } | null;
       try {
         metadata = JSON.parse(metadata_json);
@@ -315,15 +321,21 @@ export class RelayFileRepository {
       }
       const version = metadata?.version;
       if (typeof version !== "number" || !Number.isSafeInteger(version) || version <= 0 ||
-          version > baseVersion || (version === baseVersion && action === "file.deleted")) {
+          version > baseVersion) {
         return false;
       }
-      if (action !== "file.deleted" && metadata?.roomId === file.room_id &&
+      // A create can revive the tombstone left by a rename, so it can already carry an old
+      // path's history even when this ID has no prior delete audit. Its first version is > 1.
+      if (action === "file.legacy_delete_baseline" ||
+          (version === 1 && (action === "file.created" || action === "file.crdt_created"))) {
+        knownOrigin = true;
+      }
+      if (metadata?.roomId === file.room_id &&
           typeof metadata.relativePath === "string" && portablePathKey(metadata.relativePath) === file.path_key) {
         sawLivePath = true;
       }
     }
-    return sawLivePath;
+    return knownOrigin && sawLivePath;
   }
 
   /** Renames a CRDT file without changing its identity, epoch, or content version. */

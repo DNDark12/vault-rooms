@@ -228,7 +228,7 @@ describe("CRDT sync flow (Phase 4)", () => {
 
     expect(await nextMessage(socket, "hello_ok")).toMatchObject({
       requestId: "h-capabilities",
-      capabilities: { crdtOperationReceipts: true, guardedJournalDeletes: true }
+      capabilities: { crdtOperationReceipts: true, guardedJournalDeletes: true, guardedMarkdownDeletes: true }
     });
 
     socket.sendJson({
@@ -240,7 +240,7 @@ describe("CRDT sync flow (Phase 4)", () => {
     });
     expect(await nextMessage(socket, "hello_ok")).toMatchObject({
       requestId: "h-capabilities-again",
-      capabilities: { crdtOperationReceipts: true, guardedJournalDeletes: true }
+      capabilities: { crdtOperationReceipts: true, guardedJournalDeletes: true, guardedMarkdownDeletes: true }
     });
   });
 
@@ -666,6 +666,8 @@ describe("CRDT sync flow (Phase 4)", () => {
     await nextMessage(socket, "crdt_created");
     socket.sendJson({ type: "file_delete", requestId: "d3", roomId: room.id, relativePath: "note.md", baseVersion: 1 });
     expect(await nextMessage(socket, "file_change_rejected")).toMatchObject({ requestId: "d3", code: "VERSION_CONFLICT" });
+    socket.sendJson({ type: "file_delete", requestId: "d4", roomId: room.id, relativePath: "note.md", baseVersion: 4 });
+    expect(await nextMessage(socket, "file_change_rejected")).toMatchObject({ requestId: "d4", code: "VERSION_CONFLICT" });
     expect((await read()).json()).toMatchObject({ version: 4, content: "" });
   });
 

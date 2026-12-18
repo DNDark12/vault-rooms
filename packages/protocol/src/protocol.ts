@@ -102,8 +102,14 @@ export type SyncServerMessage =
       userId: string;
       deviceId: string;
       /** Relay-owned capabilities. Optional so older hello_ok frames stay valid. */
-      /** guardedJournalDeletes: POST files/delete accepts `guard` (receipt-checked journal deletes). */
-      capabilities?: { crdtOperationReceipts?: boolean; portablePaths?: boolean; guardedJournalDeletes?: boolean };
+      capabilities?: {
+        crdtOperationReceipts?: boolean;
+        portablePaths?: boolean;
+        /** POST files/delete accepts a receipt-checked journal delete. */
+        guardedJournalDeletes?: boolean;
+        /** POST files/delete checks the file ID and epoch on ordinary Markdown deletes. */
+        guardedMarkdownDeletes?: boolean;
+      };
     }
   | {
       type: "hello_error";

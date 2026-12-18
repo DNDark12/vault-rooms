@@ -41,7 +41,7 @@ import { InviteMemberModal } from "./modals/InviteMemberModal.js";
 import { JoinTeamModal } from "./modals/JoinTeamModal.js";
 import { RoomSettingsModal } from "./modals/RoomSettingsModal.js";
 import { SetupTeamModal } from "./modals/SetupTeamModal.js";
-import { collisionRecoveryPaths, getMountedFileEntry, isMountedPathBlocked, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation } from "./syncClient.js";
+import { collisionRecoveryPaths, getMountedFileEntry, isMountedPathBlocked, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation, type RelayDeleteSupport } from "./syncClient.js";
 import { RoomPushCoordinator } from "./pushCoordinator.js";
 import { pausedPathModel, type PausedPathGroup } from "./views/pausedPathModel.js";
 import { RoomSyncSocket, type SyncConnectionState } from "./syncWsClient.js";
@@ -132,6 +132,8 @@ export default class VaultRoomsPlugin extends Plugin {
    *  onStateChange to retry any dirty/pending-delete files once the live-sync socket reconnects. */
   private roomCoordinators = new Map<string, RoomPushCoordinator>();
   private syncSocket: RoomSyncSocket | null = null;
+  /** Deletes already reported as waiting for a relay upgrade, so each snapshot's retry stays quiet. */
+  private deletesAwaitingRelayUpgrade?: Set<string>;
   private syncState: SyncConnectionState = "offline";
   private syncConnectGeneration = 0;
   private crdtRetirementFailed = false;
@@ -214,7 +216,7 @@ export default class VaultRoomsPlugin extends Plugin {
   async onload(): Promise<void> {
     await this.loadSettings();
     this.vaultAdapter = new ObsidianVaultAdapter(this);
-    this.syncEngine = new VaultSyncEngine(this.vaultAdapter, new RelayApiClient("http://127.0.0.1:8787"));
+    this.syncEngine = new VaultSyncEngine(this.vaultAdapter, new RelayApiClient("http://127.0.0.1:8787"), undefined, this.relayDeleteSupport());
     this.roomMountController = new RoomMountController(this.ctx);
     // CRDT state persists independently of the active server connection.
     const pluginDir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
@@ -2073,6 +2075,15 @@ export default class VaultRoomsPlugin extends Plugin {
         if ((error as { code?: unknown } | null)?.code === "CRDT_DELETE_TARGET_CHANGED") {
           this.syncSocket?.refreshRoom(roomId);
         }
+        if ((error as { code?: unknown } | null)?.code === "DELETE_NEEDS_RELAY_UPGRADE") {
+          // Retried after every room snapshot; it goes through once the relay reports guarded deletes.
+          const key = `${roomId}\0${portablePathKey(relativePath)}`;
+          const reported = (this.deletesAwaitingRelayUpgrade ??= new Set());
+          if (reported.has(key)) return;
+          reported.add(key);
+          new Notice(`Vault Rooms: "${relativePath}" is still shared in this room. You deleted it here, but this server is too old to confirm the delete targets your note, so it waits until the server is upgraded.`, 15000);
+          return;
+        }
         console.error(`Vault Rooms: failed to sync "${relativePath}"`, error);
         new Notice(`Vault Rooms: couldn't sync "${relativePath}" - ${userFacingError(error, "the server rejected the change.")}`);
       },
@@ -2341,7 +2352,9 @@ export default class VaultRoomsPlugin extends Plugin {
       this.crdtEditorController.unbindAll();
       this.syncEngine = new VaultSyncEngine(
         this.vaultAdapter,
-        server ? this.apiFor(server) : new RelayApiClient("http://127.0.0.1:8787")
+        server ? this.apiFor(server) : new RelayApiClient("http://127.0.0.1:8787"),
+        undefined,
+        this.relayDeleteSupport()
       );
     }
     if (!server) {
@@ -2612,6 +2625,11 @@ export default class VaultRoomsPlugin extends Plugin {
 
   private apiFor(server: ServerConnection): RelayApiClient {
     return this.serverConnectionManager.apiFor(server);
+  }
+
+  /** Until the socket's hello says otherwise, assume a relay that cannot check Markdown deletes. */
+  private relayDeleteSupport(): RelayDeleteSupport {
+    return { guardedDeletes: () => this.syncSocket?.supportsGuardedMarkdownDeletes() ?? false };
   }
 
   private requireActiveServer(): ServerConnection {

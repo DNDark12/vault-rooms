@@ -103,12 +103,13 @@ per-path ACL checks.
   move has no receipt that identifies it. It downloads again and the user is told.
 - **Ordinary Markdown deletes use the tracked document identity or version.** The plugin sends the ID and
   CRDT epoch it recorded before the local delete. The relay compares them inside the delete transaction,
-  so a note that reused the old name stays shared even if its content version has changed. A legacy REST
-  or WebSocket delete may use an older version if the relay's file history ties it to the live note at that
-  name and only live editing advanced the version. A newer file revision outside live editing, a reused
-  name, or missing history still causes a conflict. Guarded requests without an identity must match the
-  tracked version. The plugin never fetches a new version by name to retry an ordinary delete. Relays that
-  predate guarded requests reject the request without deleting the file.
+  so a replacement at the old name stays shared. A legacy REST or WebSocket delete requires a recorded
+  origin and a path the relay can verify has never been reused. Only live editing may have advanced the
+  version since the client last saw it. A reused path requires a guard even if the request supplies the
+  current version, because old journal replay can fetch the version of a different note by name.
+  Guarded requests without an identity must match the tracked version. The plugin sends ordinary Markdown
+  deletes only after the relay's hello reports `guardedMarkdownDeletes`. Until then, deletes stay pending in
+  every room because the saved live-editing mode may be stale. The plugin retries after a room snapshot.
 - **A journal entry names files, and is not encrypted at rest.** See "Token storage" below - the same `data.json`
   caveats apply to the pending paths it records.
 

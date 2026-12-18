@@ -276,6 +276,9 @@ describe("deleting a previously synced Markdown file", () => {
         method: "POST", url: `/api/rooms/${room.id}/files/delete`, headers, payload: { relativePath: "A.md", ...body }
       });
       expect((await remove({ baseVersion: version })).json().error?.code).toBe("VERSION_CONFLICT");
+      const currentReplacementVersion = repo.getFile(room.id, "A.md")!.version;
+      // Older journal replay reads the current path, then sends this replacement's version.
+      expect((await remove({ baseVersion: currentReplacementVersion })).json().error?.code).toBe("VERSION_CONFLICT");
       expect((await remove({ guard: { baseVersion: version, identity: original } })).json().error?.code).toBe("CRDT_STALE_EPOCH");
       expect(repo.getFile(room.id, "A.md")).toMatchObject({ id: replacement.fileId, deleted_at: null });
 
@@ -285,8 +288,32 @@ describe("deleting a previously synced Markdown file", () => {
       expect(revived.fileId).toBe(replacement.fileId);
       repo.materializeCrdtContent({ ...actor, ...revived, content: "revived replacement" });
       expect((await remove({ baseVersion: replacementVersion })).json().error?.code).toBe("VERSION_CONFLICT");
+      expect((await remove({ baseVersion: repo.getFile(room.id, "A.md")!.version })).json().error?.code).toBe("VERSION_CONFLICT");
       expect((await remove({ guard: { baseVersion: 0, identity: replacement } })).json().error?.code).toBe("CRDT_STALE_EPOCH");
       expect(repo.getFile(room.id, "A.md")?.deleted_at).toBeNull();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("requires a guarded delete for a note revived at the same path and with the same file ID", async () => {
+    const { app, headers, room } = await setup({ crdtEnabled: true });
+    try {
+      const repo = (app as unknown as { testRepo: RelayRepository }).testRepo;
+      const actor = { roomId: room.id, actorUserId: room.ownerUserId };
+      const relativePath = "A.md";
+      const original = repo.createCrdtFile({ ...actor, relativePath });
+      const remove = (body: Record<string, unknown>) => app.inject({
+        method: "POST", url: `/api/rooms/${room.id}/files/delete`, headers, payload: { relativePath, ...body }
+      });
+      expect((await remove({ baseVersion: 1 })).statusCode).toBe(200);
+      const replacement = repo.createCrdtFile({ ...actor, relativePath });
+      expect(replacement).toMatchObject({ fileId: original.fileId, epoch: original.epoch + 1 });
+      const baseVersion = repo.getFile(room.id, relativePath)!.version;
+      repo.setRoomCrdtEnabled({ ...actor, enabled: false });
+      expect((await remove({ baseVersion })).json().error?.code).toBe("VERSION_CONFLICT");
+      expect(repo.getFile(room.id, relativePath)?.deleted_at).toBeNull();
+      expect((await remove({ guard: { baseVersion, identity: replacement } })).statusCode).toBe(200);
     } finally {
       await app.close();
     }

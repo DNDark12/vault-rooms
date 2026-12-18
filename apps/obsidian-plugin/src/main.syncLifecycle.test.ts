@@ -600,3 +600,17 @@ describe("pending CRDT edits after a room policy change", () => {
     }
   });
 });
+
+describe("ordinary Markdown deletes and the relay's capabilities", () => {
+  it("lets the sync engine check the current socket for guarded deletes", () => {
+    const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;
+    const support = (plugin as unknown as { relayDeleteSupport(): { guardedDeletes(): boolean } }).relayDeleteSupport();
+    // No socket yet: treat the relay as one that cannot check the delete.
+    expect(support.guardedDeletes()).toBe(false);
+    let guarded = false;
+    Object.assign(plugin, { syncSocket: { supportsGuardedMarkdownDeletes: () => guarded } });
+    expect(support.guardedDeletes()).toBe(false);
+    guarded = true;
+    expect(support.guardedDeletes()).toBe(true);
+  });
+});

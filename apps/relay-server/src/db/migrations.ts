@@ -1,4 +1,4 @@
-import { createId, type Permission } from "@vault-rooms/protocol";
+import { createId, isCrdtEligiblePath, type Permission } from "@vault-rooms/protocol";
 import { BLOCKED_PERMISSIONS, isExactPermissionSet, READER_PERMISSIONS } from "@vault-rooms/policy";
 import type { RelayDb, RelayDbReader } from "./sqlJsAdapter.js";
 import { migratePortablePaths } from "./portablePathsMigration.js";
@@ -230,8 +230,37 @@ export function runMigrations(db: RelayDb): void {
   }
   migrateReaderDenyRulesToBlocked(db);
   migratePortablePaths(db);
+  recordLegacyDeleteBaselines(db);
   // Quota accounting is exact before writes are accepted.
   recomputeStorageUsage(db);
+}
+
+/** Record the visible version at upgrade. Older versions cannot be inferred from this baseline. */
+function recordLegacyDeleteBaselines(db: RelayDb): void {
+  const migration = "legacy_delete_baselines";
+  if (db.prepare("select 1 from server_meta where key = ?").get(migration)) return;
+  db.transaction(() => {
+    const files = db.prepare(`
+      select f.id, f.room_id, f.relative_path, f.version
+      from files f
+      where f.deleted_at is null and f.path_collision = 0 and not exists (
+        select 1 from audit_events a where a.resource_type = 'file'
+          and a.action <> 'file.crdt_materialized' and a.resource_id = f.id
+      )
+    `).all() as Array<{ id: string; room_id: string; relative_path: string; version: number }>;
+    const insert = db.prepare(`
+      insert into audit_events(id, team_id, actor_type, actor_id, action, resource_type, resource_id, metadata_json, ip_address, created_at)
+      values (?, null, 'system', 'relay', 'file.legacy_delete_baseline', 'file', ?, ?, null, ?)
+    `);
+    const now = new Date().toISOString();
+    for (const file of files) {
+      if (!isCrdtEligiblePath(file.relative_path)) continue;
+      insert.run(createId("aud"), file.id, JSON.stringify({
+        roomId: file.room_id, relativePath: file.relative_path, version: file.version
+      }), now);
+    }
+    db.prepare("insert into server_meta(key, value) values (?, ?)").run(migration, now);
+  })();
 }
 
 /**

@@ -370,11 +370,18 @@ export function canonicalPathForConflictCopy(path: string): string | null {
   return path.replace(CONFLICT_SUFFIX, "");
 }
 
+export type RelayDeleteSupport = {
+  /** True once the relay confirms it validates identity on ordinary Markdown deletes. */
+  guardedDeletes(): boolean;
+};
+
 export class VaultSyncEngine {
   constructor(
     private readonly vault: VaultAdapter,
     private readonly api: RelayFileApi,
-    private readonly now: () => Date = () => new Date()
+    private readonly now: () => Date = () => new Date(),
+    // Without it, Markdown deletes are always guarded: a relay that predates them refuses rather than deletes.
+    private readonly relay: RelayDeleteSupport = { guardedDeletes: () => true }
   ) {}
 
   static async sha256(content: string): Promise<string> {
@@ -774,6 +781,13 @@ export class VaultSyncEngine {
       return;
     }
     if (isCrdtEligiblePath(trackedPath)) {
+      // The relay may have enabled live editing since the room mode was last read. Until it
+      // confirms guarded deletes, keep the original delete pending for any Markdown room.
+      if (!this.relay.guardedDeletes()) {
+        throw Object.assign(new Error("The server must be upgraded before this deleted note can be removed from the room."), {
+          code: "DELETE_NEEDS_RELAY_UPGRADE"
+        });
+      }
       // No fresh read by name here: the tracked version or identity belongs to the removed local note.
       try {
         await this.api.deleteFile(room.roomId, trackedPath, current.serverVersion, { identity: current.fileIdentity });

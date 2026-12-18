@@ -50,18 +50,25 @@ A room manager edits the room's whole list under **Manage → Sharing → Blocke
 - Ordinary Markdown deletes carry the applied file ID and CRDT epoch, or the tracked version when older settings lack an identity. For the legacy REST and WebSocket formats, the relay can accept a stale version after live edits. Inside the delete transaction, it checks the file's recorded create, rename and other version changes against the submitted version and the path's tombstones. This lets a queued legacy delete complete for the original note and preserves a replacement, including when a revived note has the same file ID. The current plugin clears a refused delete and requests a snapshot when the target changes.
 - This spec is included in Git's visible files. The README documents the standalone Docker relay.
 
+### Follow-up to the review of 4adff41
+
+- Legacy Markdown delete requests require a recorded origin and no path reuse. The relay applies this check inside the delete transaction even when the version matches. Old journal replay can read a replacement's current version. A different ID at the old name and revival of the same ID both require a guarded delete.
+- Ordinary Markdown deletes wait for `guardedMarkdownDeletes` from the connected relay in every room. An older relay can switch to deleting by name after the plugin last read the room mode. The plugin keeps the original intent and retries it after the relay upgrade. The existing `guardedJournalDeletes` capability still applies to receipt-checked journal deletes.
+- A one-time migration records the current version for live Markdown notes without a structural audit event. The baseline supports legacy deletes after subsequent live edits. It supplies no evidence for versions before the migration, and a reused path still requires a guard.
+
 ## Deploy and upgrade notes
 
 - The relay adds the nullable `blocked_file_extensions` column on start. Existing rooms read `NULL` and keep the built-in list. The earlier `block_executables` column defaults existing rooms to `0`, so they keep sharing every type until a manager turns blocking on. No manual migration step is needed. Back up the database before upgrading, as for every release, and do not downgrade a migrated database in place.
-- Update the host relay first, then clients. A new plugin against an older relay hides the blocked-types editor and the Block programs and scripts switch where the relay does not report them.
-- Rebuild and restart the standalone relay with the same data volume. The upgrade needs no new environment variable or port. The relay builds an index over existing file audit events on startup, so it can also check deletes queued before the upgrade. A relay that predates guarded requests rejects deletes in the new format. Older clients can still show a conflict when the note has been replaced or the relay lacks enough history to identify the original.
+- Update the host relay first, then clients. A teammate who updates first can keep working while ordinary Markdown deletes wait for the host upgrade. A new plugin against an older relay hides the blocked-types editor and the Block programs and scripts switch where the relay does not report them.
+- Rebuild and restart the standalone relay with the same data volume. The upgrade needs no new environment variable or port. The relay builds an index over file audit events and records missing baselines on startup. Older clients need to upgrade to delete Markdown at a reused path or when the relay lacks enough history to confirm a stale delete.
 - Rebuild the root `main.js` and `styles.css` with `pnpm build:plugin` and commit them; CI compares them with a fresh build.
 
 ## Verification
 
-- Full suite **1,426 tests / 106 files**, typecheck, plugin build with bundle scan, and whitespace checks pass.
+- Full suite **1,434 tests / 106 files**, typecheck, plugin build with bundle scan, and whitespace checks pass.
 - Each review fix has a regression test that failed before the fix. Removing each fix again (mutation check) makes a test fail: relay list enforcement in both write paths, plugin matching, loosened-policy detection, save payload, built-in list stored as `NULL`, atomic save, local-only protection, modal snapshot, journal ID retention, stale REST list, server switch, journal resume, and both recovery save orderings.
 - Legacy database: a copy of the QA database with both policy columns removed opens twice on the new relay. One room, 25 file records, 21 versions and 28 receipts are unchanged; the new columns read `0` and `NULL`.
 - Real Obsidian with two vaults: removing `.sh` from the list downloads the relay copy into the original name on the peer, keeps the local file as a conflict copy, and needs no Refresh. Renaming a room in an already open **Manage** while the other vault turned blocking on and added `.qaconcurrent` keeps the switch and the list.
+- Mixed Obsidian 1.15.1 and 1.12.7 on one Mac: plugin 0.2.9 replayed a journal delete with the replacement's current version, and the new relay kept that note. With a 0.2.9 relay, the new plugin held an offline Markdown delete despite a cached non-live room mode. After upgrading the host, it cleared the refused delete and downloaded the replacement.
 - The recommended production-source rules from `eslint-plugin-obsidianmd` 0.6.0 pass on TypeScript and JavaScript. Yjs `Y.Text.toJSON()` has a typed string result and delegates to the same text conversion. The temporary lint configuration applies the TypeScript project only to TypeScript paths, so both JavaScript vendor shims are parsed and checked.
 - Windows filesystem behavior and two physical machines on a real LAN remain release gates.
