@@ -1,6 +1,6 @@
 import {
   assertPortablePath, EXECUTABLE_FILE_EXTENSIONS, isBlockedFileType, isCrdtEligiblePath, isEligibleBinaryPath,
-  normalizeBlockedFileExtensions, portablePathKey
+  normalizeBlockedFileExtensions, portablePathKey, type FileIdentity
 } from "@vault-rooms/protocol";
 
 export type VaultChangeEvent = { type: "create" | "modify" | "delete"; path: string } | { type: "rename"; path: string; oldPath: string };
@@ -33,17 +33,28 @@ export interface VaultAdapter {
   onChange(cb: (event: VaultChangeEvent) => void): () => void;
 }
 
+export type RemoteFileContent = {
+  relativePath: string;
+  version: number;
+  sha256: string;
+  content: string;
+  contentEncoding?: "utf8" | "base64";
+  fileIdentity?: FileIdentity;
+};
+
 export type RelayFileApi = {
   readFile(
     roomId: string,
     relativePath: string
-  ): Promise<{ relativePath: string; version: number; sha256: string; content: string; contentEncoding?: "utf8" | "base64" }>;
+  ): Promise<RemoteFileContent>;
   writeFile(roomId: string, relativePath: string, baseVersion: number, content: string): Promise<{ ok: true; relativePath: string; version: number; sha256: string }>;
-  deleteFile(roomId: string, relativePath: string, baseVersion: number): Promise<{ ok: true; relativePath: string; version: number }>;
+  deleteFile(roomId: string, relativePath: string, baseVersion: number, guard?: { identity?: FileIdentity }): Promise<{ ok: true; relativePath: string; version: number }>;
 };
 
 export type MountedFileState = {
   serverVersion: number;
+  /** Identity of the applied server note. Keep it unchanged while a local delete is pending. */
+  fileIdentity?: FileIdentity;
   serverSha256: string | null;
   localSha256: string | null;
   dirty: boolean;
@@ -93,6 +104,27 @@ export type PendingCrdtOperation =
       deleteAfterAck?: true;
       heldDelete?: HeldJournalDelete;
     };
+
+/** Backfill an older client's tracking only when the relay confirms the exact synced version. */
+export function rememberSyncedFileIdentity(
+  state: MountedFileState | undefined,
+  remote: { version: number; sha256: string | null; fileIdentity?: FileIdentity }
+): boolean {
+  if (!state || state.localDeleted || state.fileIdentity || state.serverSha256 === null ||
+      state.serverVersion !== remote.version || state.serverSha256 !== remote.sha256 || !remote.fileIdentity) return false;
+  state.fileIdentity = remote.fileIdentity;
+  return true;
+}
+
+/** Both snapshots and remounts must leave structural operations to the durable journal. */
+export function isJournalPathProtected(room: Pick<MountedRoomState, "pendingCrdtOperations">, relativePath: string): boolean {
+  const key = portablePathKey(relativePath);
+  return room.pendingCrdtOperations?.some((operation) =>
+    portablePathKey(operation.relativePath) === key ||
+    (operation.kind === "rename" && portablePathKey(operation.oldRelativePath) === key) ||
+    (operation.heldDelete !== undefined && portablePathKey(operation.heldDelete.relativePath) === key)
+  ) ?? false;
+}
 
 export type LocalPathRepairOptions = {
   preserveCrdt(paths: string[]): Promise<void>;
@@ -417,7 +449,7 @@ export class VaultSyncEngine {
 
   async applyRemoteChange(
     room: MountedRoomState,
-    remote: { relativePath: string; version: number; sha256: string; content: string; contentEncoding?: "utf8" | "base64" },
+    remote: RemoteFileContent,
     deviceName: string,
     allowSameVersion = false,
     recoveringCollision = false
@@ -428,6 +460,7 @@ export class VaultSyncEngine {
     const entry = getMountedFileEntry(room, remote.relativePath);
     const trackedPath = entry?.[0] ?? remote.relativePath;
     const existingState = entry?.[1];
+    if (existingState?.localDeleted && isCrdtEligiblePath(remote.relativePath)) return;
     // A case-only CAS rename arrives as delete/create. Its tombstone may retain the old
     // spelling in tracking, but the recreated file must use the new server spelling on disk.
     const diskRelativePath = existingState?.serverSha256 === null ? remote.relativePath : trackedPath;
@@ -438,6 +471,7 @@ export class VaultSyncEngine {
     await this.applyRemoteContent(room, existingState, path, remote.relativePath, deviceName, recoveringCollision, remote);
     room.files[trackedPath] = {
       serverVersion: remote.version,
+      ...(remote.fileIdentity && { fileIdentity: remote.fileIdentity }),
       serverSha256: remote.sha256,
       localSha256: await VaultSyncEngine.sha256(remote.content),
       dirty: false
@@ -550,8 +584,7 @@ export class VaultSyncEngine {
     for (const key of [...(room.pathRecoveryKeys ?? [])]) {
       if (present.has(portablePathKey(key)) || isMountedPathBlocked(room, key, true)) continue;
       if (room.pendingCrdtTextPaths?.some(path => portablePathKey(path) === portablePathKey(key)) ||
-        room.pendingCrdtOperations?.some(operation => portablePathKey(operation.relativePath) === portablePathKey(key) ||
-          (operation.kind === "rename" && portablePathKey(operation.oldRelativePath) === portablePathKey(key)))) continue;
+        isJournalPathProtected(room, key)) continue;
       const path = getMountedFileEntry(room, key)?.[0] ?? room.pathCollisionPaths?.find(path => portablePathKey(path) === portablePathKey(key)) ?? key;
       try {
         await this.applyRemoteDelete(room, { relativePath: path, version: getMountedFileEntry(room, path)?.[1].serverVersion ?? 0 }, deviceName, true, true);
@@ -740,8 +773,29 @@ export class VaultSyncEngine {
       room.files[trackedPath] = { ...current, localDeleted: false };
       return;
     }
-    await this.api.deleteFile(room.roomId, trackedPath, current.serverVersion);
-    delete room.files[trackedPath];
+    if (isCrdtEligiblePath(trackedPath)) {
+      // No fresh read by name here: the tracked version or identity belongs to the removed local note.
+      try {
+        await this.api.deleteFile(room.roomId, trackedPath, current.serverVersion, { identity: current.fileIdentity });
+      } catch (error) {
+        const code = (error as { code?: unknown } | null)?.code;
+        if ((code === "FILE_DELETED" || code === "NOT_FOUND") && room.files[trackedPath] === current) {
+          delete room.files[trackedPath];
+          return;
+        }
+        if ((code === "CRDT_STALE_EPOCH" || code === "VERSION_CONFLICT") && room.files[trackedPath] === current) {
+          // The relay did not confirm the old target. Let the next snapshot bring back what is shared now.
+          if (!options.renamedToRelativePath) delete room.files[trackedPath];
+          throw Object.assign(new Error("The shared note changed before it could be deleted. Its current version stays in the room."), {
+            code: "CRDT_DELETE_TARGET_CHANGED", cause: error
+          });
+        }
+        throw error;
+      }
+    } else {
+      await this.api.deleteFile(room.roomId, trackedPath, current.serverVersion);
+    }
+    if (room.files[trackedPath] === current) delete room.files[trackedPath];
   }
 
   /**

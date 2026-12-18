@@ -1,5 +1,5 @@
 import { portablePathKey } from "@vault-rooms/protocol";
-import { isMountedPathBlocked, isRoomBlockedFileType, type HeldJournalDelete, type MountedRoomState, type PendingCrdtOperation } from "./syncClient.js";
+import { isJournalPathProtected, isMountedPathBlocked, isRoomBlockedFileType, type HeldJournalDelete, type MountedRoomState, type PendingCrdtOperation } from "./syncClient.js";
 import { CrdtRejectedError } from "./crdtSession.js";
 
 export type CrdtOperationJournalDeps = {
@@ -134,14 +134,8 @@ export class CrdtOperationJournal {
   }
 
   isPathProtected(roomId: string, relativePath: string): boolean {
-    const operations = this.deps.getRoom(roomId)?.pendingCrdtOperations ?? [];
-    return operations.some(
-      (operation) =>
-        samePath(operation.relativePath, relativePath) ||
-        (operation.kind === "rename" && samePath(operation.oldRelativePath, relativePath)) ||
-        // The relay may have assigned another name, and a snapshot download there must not read as a recreate.
-        (operation.heldDelete !== undefined && samePath(operation.heldDelete.relativePath, relativePath))
-    );
+    const room = this.deps.getRoom(roomId);
+    return room !== undefined && isJournalPathProtected(room, relativePath);
   }
 
   /** A teammate's delete can settle a held delete now instead of at the next reconnect. */

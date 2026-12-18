@@ -1,7 +1,7 @@
 import { requestUrl, type RequestUrlParam } from "obsidian";
-import type { SecurityUpgradeInfo } from "@vault-rooms/protocol";
+import type { FileIdentity, SecurityUpgradeInfo } from "@vault-rooms/protocol";
 import { pinnedRawRequest, pinnedRequest, type PinnedServerInfo } from "./pinnedTransport.js";
-import type { RelayFileApi } from "./syncClient.js";
+import type { RelayFileApi, RemoteFileContent } from "./syncClient.js";
 
 export type RoomSummary = {
   id: string;
@@ -444,14 +444,14 @@ export class RelayApiClient implements RelayFileApi {
   // that never sends this at all.
   private static readonly CAPABILITIES_QUERY = "capabilities=extendedBinarySync,portablePaths";
 
-  async listFiles(roomId: string): Promise<{ files: Array<{ relativePath: string; version: number; sha256: string | null; deleted: boolean; pathCollision?: boolean; fileId?: string }> }> {
+  async listFiles(roomId: string): Promise<{ files: Array<{ relativePath: string; version: number; sha256: string | null; deleted: boolean; pathCollision?: boolean; fileId?: string; crdtEpoch?: number; fileIdentity?: FileIdentity }> }> {
     return this.request(`/api/rooms/${roomId}/files?${RelayApiClient.CAPABILITIES_QUERY}`);
   }
 
   async readFile(
     roomId: string,
     relativePath: string
-  ): Promise<{ relativePath: string; version: number; sha256: string; content: string; contentEncoding?: "utf8" | "base64" }> {
+  ): Promise<RemoteFileContent> {
     return this.request(
       `/api/rooms/${roomId}/files/content?path=${encodeURIComponent(relativePath)}&${RelayApiClient.CAPABILITIES_QUERY}`
     );
@@ -494,10 +494,11 @@ export class RelayApiClient implements RelayFileApi {
     });
   }
 
-  async deleteFile(roomId: string, relativePath: string, baseVersion: number): Promise<{ ok: true; relativePath: string; version: number }> {
+  async deleteFile(roomId: string, relativePath: string, baseVersion: number, guard?: { identity?: FileIdentity }): Promise<{ ok: true; relativePath: string; version: number }> {
     return this.request(`/api/rooms/${roomId}/files/delete`, {
       method: "POST",
-      body: { relativePath, baseVersion }
+      // A relay that predates guarded deletes rejects the missing top-level version.
+      body: guard ? { relativePath, guard: { baseVersion, identity: guard.identity } } : { relativePath, baseVersion }
     });
   }
 

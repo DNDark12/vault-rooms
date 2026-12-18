@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { AppError, assertPortablePath, contentTypeForPath, createId, isBlockedFileType, isCrdtEligiblePath, normalizeRelativePath, portablePathKey, type ContentType } from "@vault-rooms/protocol";
+import { AppError, assertPortablePath, contentTypeForPath, createId, isBlockedFileType, isCrdtEligiblePath, normalizeRelativePath, portablePathKey, type ContentType, type FileIdentity } from "@vault-rooms/protocol";
 import { roomBlockedFileTypes, type CrdtOperationReceiptRow, type FileRow, type FileVersionWithContentRow, type RoomRow } from "../schema.js";
 import type { RelayDb } from "../sqlJsAdapter.js";
 
@@ -237,8 +237,10 @@ export class RelayFileRepository {
     baseVersion: number;
     actorUserId: string;
     receipt?: { operationId: string; deviceId: string };
-    /** Skips CAS version checks when CRDT owns the content version. */
-    crdtAuthoritative?: boolean;
+    /** Captured by the client before the local delete. */
+    identity?: FileIdentity;
+    /** Older wire format with no identity or receipt. */
+    legacyDelete?: boolean;
   }): FileDeleteResult {
     const remove = this.db.transaction(() => {
       const existing = this.getFile(input.roomId, input.relativePath);
@@ -266,7 +268,12 @@ export class RelayFileRepository {
           throw new AppError("CRDT_STALE_EPOCH", "The acknowledged document is no longer at this path.", 409);
         }
       }
-      if (!input.crdtAuthoritative && existing.version !== input.baseVersion) {
+      if (input.identity && (existing.id !== input.identity.fileId || existing.crdt_epoch !== input.identity.epoch || existing.deleted_at)) {
+        throw new AppError("CRDT_STALE_EPOCH", "The original note is no longer at this path.", 409);
+      }
+      const liveNote = this.getRoom(input.roomId)?.crdt_enabled && isCrdtEligiblePath(existing.relative_path);
+      if (existing.version !== input.baseVersion &&
+          !(liveNote && (input.identity || (input.legacyDelete && this.isLegacyDeleteVersion(existing, input.baseVersion))))) {
         throw this.versionConflict(existing);
       }
       const version = Math.max(existing.version, this.versionFloor(input.roomId, input.relativePath)) + 1;
@@ -282,6 +289,41 @@ export class RelayFileRepository {
       return { ok: true as const, relativePath: input.relativePath, version, ...(orphanedBlobKeys.length ? { orphanedBlobKeys } : {}) };
     });
     return remove();
+  }
+
+  /** An old client keeps the version it downloaded while CRDT materialization advances it.
+   * For a stale delete, require a recorded live revision at this name, then rule out any
+   * newer non-CRDT revision of this file and any intervening tombstone at this name.
+   * Read this history inside the same transaction as the delete. */
+  private isLegacyDeleteVersion(file: FileRow, baseVersion: number): boolean {
+    if (file.deleted_at || !Number.isSafeInteger(baseVersion) || baseVersion <= 0 || baseVersion >= file.version ||
+        baseVersion <= this.versionFloor(file.room_id, file.relative_path, file.id)) {
+      return false;
+    }
+
+    const boundaries = this.db.prepare(`
+      select action, metadata_json from audit_events
+      where resource_type = 'file' and action <> 'file.crdt_materialized' and resource_id = ?
+    `).all(file.id) as Array<{ action: string; metadata_json: string }>;
+    let sawLivePath = false;
+    for (const { action, metadata_json } of boundaries) {
+      let metadata: { version?: number; roomId?: string; relativePath?: string } | null;
+      try {
+        metadata = JSON.parse(metadata_json);
+      } catch {
+        return false;
+      }
+      const version = metadata?.version;
+      if (typeof version !== "number" || !Number.isSafeInteger(version) || version <= 0 ||
+          version > baseVersion || (version === baseVersion && action === "file.deleted")) {
+        return false;
+      }
+      if (action !== "file.deleted" && metadata?.roomId === file.room_id &&
+          typeof metadata.relativePath === "string" && portablePathKey(metadata.relativePath) === file.path_key) {
+        sawLivePath = true;
+      }
+    }
+    return sawLivePath;
   }
 
   /** Renames a CRDT file without changing its identity, epoch, or content version. */

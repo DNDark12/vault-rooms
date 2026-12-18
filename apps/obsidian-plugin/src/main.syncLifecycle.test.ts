@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Notice } from "obsidian";
+import * as Y from "yjs";
+import { CRDT_TEXT_KEY } from "vault-rooms-relay/embedded-core";
+import type { CrdtSessionManager } from "./crdtSession.js";
 import VaultRoomsPlugin from "./main.js";
 import type { EmbeddedServerStatus } from "./serverManager.js";
 import type { ServerConnection, VaultRoomsSettings } from "./settings.js";
@@ -363,7 +366,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     expect(saveSettings).toHaveBeenCalledOnce();
   });
 
-  it("converts an uncommitted offline rename into an ordered CAS delete and create", async () => {
+  it("converts an uncommitted offline rename using the original tracked baseline for the delete", async () => {
     const active = server();
     const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;
     plugin.settings = settings(active);
@@ -371,7 +374,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       roomId: "room_1",
       serverId: active.id,
       mountPath: "Shared",
-      files: {},
+      files: { "Old.md": { serverVersion: 3, serverSha256: "old-sha", localSha256: "old-sha", dirty: false } },
       crdtEnabled: false,
       canPushLocalEdits: true
     };
@@ -392,12 +395,8 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       handleLocalChange: (kind, path) => changes.push([kind, path])
     }]]);
     internals.getActiveServer = () => active;
-    internals.apiFor = () => ({
-      readFile: async (_roomId, path) => {
-        if (path !== "Old.md") throw Object.assign(new Error("missing"), { code: "NOT_FOUND" });
-        return { version: 3, sha256: "old-sha" };
-      }
-    });
+    const readFile = vi.fn().mockResolvedValue({ version: 5, sha256: "replacement-sha" });
+    internals.apiFor = () => ({ readFile });
     internals.saveSettings = saveSettings;
 
     await internals.convertJournalOperationToCas(
@@ -412,6 +411,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       { committed: false, relativePath: "Final.md" }
     );
 
+    expect(readFile).not.toHaveBeenCalled();
     expect(changes).toEqual([["delete", "Old.md"], ["create", "Final.md"]]);
     expect(plugin.settings.mountedRooms.room_1?.files["Old.md"]).toEqual(
       expect.objectContaining({ serverVersion: 3, serverSha256: "old-sha" })
@@ -536,5 +536,67 @@ describe("owner path collision integration", () => {
     await plugin.renameRoomFile("r", { fileId: "f", relativePath: "Recovered.md" });
     expect(renameRoomFile).toHaveBeenCalledWith("r", { fileId: "f", relativePath: "Recovered.md" });
     expect(refreshRoom).toHaveBeenCalledWith("r");
+  });
+});
+
+describe("pending CRDT edits after a room policy change", () => {
+  it("preserves a tracked cold Markdown edit when the room removes md from the block list", async () => {
+    (globalThis as unknown as { window: typeof globalThis }).window ??= globalThis;
+    const active = server();
+    const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;
+    plugin.visibleRooms = [];
+    plugin.settings = settings(active);
+    const text = "held unsynced local edit";
+    const disk = new Map([["Room/Note.md", text]]);
+    plugin.settings.mountedRooms.r = {
+      roomId: "r", serverId: active.id, mountPath: "Room", crdtEnabled: true, canPushLocalEdits: true,
+      blockExecutables: true, blockedFileExtensions: ["md"], pendingCrdtTextPaths: ["Note.md"],
+      files: { "Note.md": { serverVersion: 1, serverSha256: "previous", localSha256: "previous", dirty: false } }
+    };
+    Object.assign(plugin, {
+      syncSocket: null, syncState: "offline", crdtSessionManager: null,
+      crdtDocStore: { load: async () => null, save: async () => undefined, withRoomAccess: async (_id: string, cb: () => unknown) => cb() },
+      crdtEditorController: { unbindAll: vi.fn(), unbindTarget: vi.fn() },
+      crdtOperationJournal: { isPathProtected: () => false, markDisconnected: vi.fn() },
+      roomWatchers: new Map(), roomCoordinators: new Map(),
+      vaultAdapter: {
+        list: async () => [...disk.keys()], exists: async (path: string) => disk.has(path),
+        read: async (path: string) => disk.get(path),
+        write: async (path: string, value: string) => { disk.set(path, value); }
+      },
+      serverConnectionManager: { apiFor: () => ({}) },
+      getActiveServer: () => active, activeServerIsOwnStoppedServer: () => false,
+      handleActiveEditorChanged: vi.fn(), renderOpenRoomsViews: vi.fn(), watchMountedRoom: vi.fn(),
+      saveSettings: vi.fn().mockResolvedValue(undefined)
+    });
+    const internals = plugin as unknown as {
+      connectSyncSocket(): Promise<void>;
+      applyRoomFilePolicy(roomId: string, blockExecutables: boolean, extensions: string[]): void;
+    };
+    await internals.connectSyncSocket();
+    const manager = socketMocks.instances[0]!.deps.crdt as CrdtSessionManager;
+    const sock = socketMocks.instances[0] as typeof socketMocks.instances[number] & {
+      refreshRoom: () => void;
+      sendCrdtMessage: ReturnType<typeof vi.fn>;
+    };
+    sock.refreshRoom = vi.fn();
+    sock.sendCrdtMessage.mockReturnValue(true);
+    internals.applyRoomFilePolicy("r", true, []);
+    await manager.handleRoomSnapshot("r", [{ relativePath: "Note.md", crdtEpoch: 0 }]);
+    const session = await manager.ensureSession("r", "Note.md");
+    const step1 = sock.sendCrdtMessage.mock.calls.find(([message]) => message.type === "crdt_sync_step1")?.[0];
+    const remote = new Y.Doc();
+    remote.getText(CRDT_TEXT_KEY).insert(0, "relay original");
+    await manager.handleServerMessage({
+      type: "crdt_sync_step2", requestId: step1!.requestId, roomId: "r", relativePath: "Note.md",
+      epoch: 0, update: Buffer.from(Y.encodeStateAsUpdate(remote)).toString("base64")
+    });
+    await session.initialSync;
+    try {
+      expect([...disk.values()]).toContain(text);
+    } finally {
+      await manager.dispose();
+      remote.destroy();
+    }
   });
 });

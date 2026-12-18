@@ -1966,6 +1966,7 @@ export default class VaultRoomsPlugin extends Plugin {
         const current = await this.apiFor(server).readFile(roomId, relativePath);
         room.files[getMountedFileEntry(room, relativePath)?.[0] ?? relativePath] = {
           serverVersion: current.version,
+          ...(current.fileIdentity && { fileIdentity: current.fileIdentity }),
           serverSha256: current.sha256,
           localSha256: null,
           dirty: false
@@ -1996,11 +1997,12 @@ export default class VaultRoomsPlugin extends Plugin {
         coordinator.handleLocalChange("modify", outcome.relativePath);
       }
     } else if (operation.deleteAfterAck) {
-      if (operation.kind === "rename" && await trackServerFile(operation.oldRelativePath)) {
+      // Only the local baseline can authorize this delete. Reading the old name now may find another note.
+      if (operation.kind === "rename" && getMountedFileEntry(room, operation.oldRelativePath)?.[1].serverSha256) {
         coordinator.handleLocalChange("delete", operation.oldRelativePath);
       }
     } else {
-      if (operation.kind === "rename" && await trackServerFile(operation.oldRelativePath)) {
+      if (operation.kind === "rename" && getMountedFileEntry(room, operation.oldRelativePath)?.[1].serverSha256) {
         coordinator.handleLocalChange("delete", operation.oldRelativePath, { renamedToRelativePath: outcome.relativePath });
       }
       coordinator.handleLocalChange("create", outcome.relativePath, operation.kind === "rename" ? { renamedFromRelativePath: operation.oldRelativePath } : undefined);
@@ -2067,6 +2069,9 @@ export default class VaultRoomsPlugin extends Plugin {
         if ((error as { code?: unknown })?.code === "PATH_COLLISION") {
           this.notifyInvalidLocalPath(roomId, relativePath, error instanceof Error ? error : new Error(String(error)));
           return;
+        }
+        if ((error as { code?: unknown } | null)?.code === "CRDT_DELETE_TARGET_CHANGED") {
+          this.syncSocket?.refreshRoom(roomId);
         }
         console.error(`Vault Rooms: failed to sync "${relativePath}"`, error);
         new Notice(`Vault Rooms: couldn't sync "${relativePath}" - ${userFacingError(error, "the server rejected the change.")}`);
@@ -2359,7 +2364,7 @@ export default class VaultRoomsPlugin extends Plugin {
         },
         preserveUncachedDiskText: async (roomId, relativePath, text) => {
           const room = this.settings.mountedRooms[roomId];
-          if (!room || !isRoomListedFileType(room, relativePath) || !this.isCrdtTextPending(roomId, relativePath)) return;
+          if (!room || !this.isCrdtTextPending(roomId, relativePath)) return;
           const lastShared = getMountedFileEntry(room, relativePath)?.[1].serverSha256 ?? null;
           await this.syncEngine.preserveRecoveredText(room, relativePath, text, lastShared, server.deviceName);
         },
@@ -2374,6 +2379,17 @@ export default class VaultRoomsPlugin extends Plugin {
         onSessionRetiring: (roomId, relativePath) => this.crdtEditorController.unbindTarget(roomId, relativePath),
         onSessionChanged: (roomId, relativePath) => this.roomCoordinators.get(roomId)?.notifyBlockedPath(relativePath),
         onSessionOpened: () => this.handleActiveEditorChanged(),
+        onDocumentCreated: (roomId, relativePath, baseline) => {
+          const room = this.settings.mountedRooms[roomId];
+          if (!room) return;
+          const entry = getMountedFileEntry(room, relativePath);
+          if (entry?.[1].serverSha256 || entry?.[1].localDeleted) return;
+          room.files[entry?.[0] ?? relativePath] = {
+            serverVersion: baseline.version, serverSha256: baseline.sha256, localSha256: null, dirty: false,
+            fileIdentity: { fileId: baseline.fileId, epoch: baseline.epoch }
+          };
+          void this.saveSettings();
+        },
         // First creator of a name keeps it; this device's own new note was given a distinct name instead
         // of being merged into someone else's note or silently failing to sync. Worth telling the user,
         // since the note they just created visibly changed name in their own vault.

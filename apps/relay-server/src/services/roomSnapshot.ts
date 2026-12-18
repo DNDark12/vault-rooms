@@ -38,7 +38,9 @@ export function roomSnapshot(repo: RelayRepository, principal: DevicePrincipal, 
     type: "room_snapshot", requestId, roomId: room.id, files: visibleRoomFiles(repo, principal, room, capabilities).map(file => ({
       relativePath: file.relative_path, version: file.version, sha256: file.sha256, deleted: Boolean(file.deleted_at),
       ...(file.path_collision ? { pathCollision: true, fileId: file.id } : {}),
-      ...(room.crdt_enabled && isCrdtEligiblePath(file.relative_path) ? { crdtEpoch: file.crdt_epoch } : {})
+      ...(room.crdt_enabled && isCrdtEligiblePath(file.relative_path)
+        ? { crdtEpoch: file.crdt_epoch, fileIdentity: { fileId: file.id, epoch: file.crdt_epoch } }
+        : {})
     }))
   };
 }

@@ -11,7 +11,7 @@ import {
 import { certDerBase64UrlToPem } from "vault-rooms-relay/embedded-core";
 import type { ServerConnection } from "./settings.js";
 import type { MountedRoomState } from "./syncClient.js";
-import { collisionRecoveryPaths, completePathRecovery, getMountedFileEntry, isMountedPathBlocked, updatePathCollisionKeys, VaultSyncEngine } from "./syncClient.js";
+import { collisionRecoveryPaths, completePathRecovery, getMountedFileEntry, rememberSyncedFileIdentity, isMountedPathBlocked, updatePathCollisionKeys, VaultSyncEngine } from "./syncClient.js";
 
 export type SyncConnectionState = "connected" | "connecting" | "offline";
 
@@ -443,6 +443,7 @@ export class RoomSyncSocket {
             this.deps.crdt?.registerKnownEpoch(message.roomId, message.relativePath, message.crdtEpoch);
           }
           if (this.deps.crdt?.isSessionOpen(message.roomId, message.relativePath)) {
+            if (rememberSyncedFileIdentity(getMountedFileEntry(room, message.relativePath)?.[1], message)) this.deps.onApplied();
             return;
           }
           await this.deps.syncEngine.applyRemoteChange(
@@ -452,7 +453,8 @@ export class RoomSyncSocket {
               version: message.version,
               sha256: message.sha256,
               content: message.content,
-              contentEncoding: message.contentEncoding
+              contentEncoding: message.contentEncoding,
+              ...(message.fileIdentity && { fileIdentity: message.fileIdentity })
             },
             message.updatedBy.displayName
           );
@@ -565,7 +567,7 @@ export class RoomSyncSocket {
 
   private async reconcileSnapshot(
     roomId: string,
-    files: Array<{ relativePath: string; version: number; sha256: string | null; deleted: boolean; crdtEpoch?: number; pathCollision?: boolean }>,
+    files: Extract<SyncServerMessage, { type: "room_snapshot" }>["files"],
     previousCollisions = new Set<string>()
   ): Promise<void> {
     const room = this.deps.getMountedRoom(roomId);
@@ -602,6 +604,7 @@ export class RoomSyncSocket {
           if (recovering) completePathRecovery(room, file.relativePath);
           continue;
         }
+        if (rememberSyncedFileIdentity(local, file)) changed = true;
         // A live CRDT session owns this path. Its reconnect handshake merges the authoritative
         // Y.Doc state in both directions; applying the coarser materialized snapshot to disk first
         // can make Obsidian reload the bound editor and erase edits made while disconnected.

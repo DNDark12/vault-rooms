@@ -99,8 +99,16 @@ per-path ACL checks.
   is upgraded; a rename receipt written before file IDs were recorded holds it until the remote file is gone or
   the note is recreated locally. While held, the note's name is not downloaded again, and a teammate's delete
   settles the entry at once. Moving a live note into a file type the room refuses, whether the move is queued
-  offline or seen directly, completes on this computer only: the relay would delete the old name without a
-  version check, so the shared note stays in the room, downloads again, and the user is told.
+  offline or seen directly, completes on this computer only. The shared note stays in the room because the
+  move has no receipt that identifies it. It downloads again and the user is told.
+- **Ordinary Markdown deletes use the tracked document identity or version.** The plugin sends the ID and
+  CRDT epoch it recorded before the local delete. The relay compares them inside the delete transaction,
+  so a note that reused the old name stays shared even if its content version has changed. A legacy REST
+  or WebSocket delete may use an older version if the relay's file history ties it to the live note at that
+  name and only live editing advanced the version. A newer file revision outside live editing, a reused
+  name, or missing history still causes a conflict. Guarded requests without an identity must match the
+  tracked version. The plugin never fetches a new version by name to retry an ordinary delete. Relays that
+  predate guarded requests reject the request without deleting the file.
 - **A journal entry names files, and is not encrypted at rest.** See "Token storage" below - the same `data.json`
   caveats apply to the pending paths it records.
 

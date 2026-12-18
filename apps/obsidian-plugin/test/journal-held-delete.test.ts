@@ -4,7 +4,7 @@ import { RelayApiClient } from "../src/apiClient.js";
 import { CrdtOperationJournal } from "../src/crdtOperationJournal.js";
 import VaultRoomsPlugin from "../src/main.js";
 import { migrateVaultRoomsSettings, type ServerConnection, type VaultRoomsSettings } from "../src/settings.js";
-import { VaultSyncEngine, type HeldJournalDelete, type PendingCrdtOperation } from "../src/syncClient.js";
+import { VaultSyncEngine, type HeldJournalDelete, type PendingCrdtOperation, type VaultAdapter } from "../src/syncClient.js";
 
 /**
  * A delete that follows an acknowledged CRDT operation must never remove a note it cannot identify.
@@ -44,7 +44,7 @@ type Repo = {
   renameCrdtFileIdempotent(input: {
     roomId: string; oldRelativePath: string; relativePath: string; actorUserId: string; deviceId: string; operationId: string;
   }): { result: { relativePath: string } };
-  deleteFile(input: { roomId: string; relativePath: string; baseVersion: number; actorUserId: string; crdtAuthoritative?: boolean }): unknown;
+  deleteFile(input: { roomId: string; relativePath: string; baseVersion: number; actorUserId: string }): unknown;
   getFile(roomId: string, relativePath: string): { id: string; crdt_epoch: number; version: number; deleted_at: string | null } | undefined;
 };
 
@@ -189,7 +189,7 @@ describe("held journal deletes against a real relay", () => {
     const { fileId: _fileId, ...legacy } = JSON.parse(row.result_json) as Record<string, unknown>;
     db.prepare("update crdt_operation_receipts set result_json = ? where operation_id = ?").run(JSON.stringify(legacy), "legacy_move");
     // Meanwhile a teammate deleted B and wrote a new note there.
-    repo.deleteFile({ ...actor, relativePath: "B.md", baseVersion: repo.getFile(room.id, "B.md")!.version, crdtAuthoritative: true });
+    repo.deleteFile({ ...actor, relativePath: "B.md", baseVersion: repo.getFile(room.id, "B.md")!.version });
     const replacement = repo.createCrdtFile({ ...actor, relativePath: "B.md" });
 
     const disk = new Set(["Shared/Plan.md"]);
@@ -224,7 +224,7 @@ describe("held journal deletes against a real relay", () => {
     expect(second.held).toEqual([]);
 
     // A teammate removes B: the remote delete settles the held entry without waiting for a reconnect.
-    repo.deleteFile({ ...actor, relativePath: "B.md", baseVersion: repo.getFile(room.id, "B.md")!.version, crdtAuthoritative: true });
+    repo.deleteFile({ ...actor, relativePath: "B.md", baseVersion: repo.getFile(room.id, "B.md")!.version });
     second.journal.noteRemoteDelete(room.id, "B.md");
     await second.journal.drain(room.id);
     expect(second.plugin.settings.mountedRooms[room.id]!.pendingCrdtOperations).toEqual([]);
@@ -342,7 +342,7 @@ describe("held journal deletes against a real relay", () => {
     await client.replay();
     expect(client.held).toEqual([{ reason: "relay-upgrade", relativePath: "B.md" }]);
 
-    repo.deleteFile({ ...actor, relativePath: "B.md", baseVersion: repo.getFile(room.id, "B.md")!.version, crdtAuthoritative: true });
+    repo.deleteFile({ ...actor, relativePath: "B.md", baseVersion: repo.getFile(room.id, "B.md")!.version });
     client.journal.noteRemoteDelete(room.id, "B.md");
     await client.journal.drain(room.id);
     expect(client.plugin.settings.mountedRooms[room.id]!.pendingCrdtOperations).toEqual([]);
@@ -395,5 +395,31 @@ describe("held journal deletes against a real relay", () => {
     expect(repo.getFile(room.id, "A.md")).toMatchObject({ id: replacement.fileId, deleted_at: null });
     expect(client.plugin.settings.mountedRooms[room.id]!.pendingCrdtOperations).toEqual([]);
     expect(client.refreshRoom).toHaveBeenCalledWith(room.id);
+  });
+});
+
+describe("ordinary Markdown deletes against a real relay", () => {
+  it("keeps a teammate's replacement after a local delete is replayed from saved settings", async () => {
+    const { repo, room, actor, server } = await startRelay({ blockExecutables: false });
+    const original = repo.createCrdtFile({ ...actor, relativePath: "Original.md" });
+    const api = new RelayApiClient(server.baseUrl, server.deviceToken);
+    const adapter: VaultAdapter = {
+      read: vi.fn(), write: vi.fn(), readBinary: vi.fn(), writeBinary: vi.fn(), delete: vi.fn(),
+      rename: vi.fn(), exists: async () => false, list: async () => [], onChange: () => () => undefined
+    };
+    const engine = new VaultSyncEngine(adapter, api);
+    const settings = settingsFor(server, room.id, []);
+    const roomState = settings.mountedRooms[room.id]!;
+    const content = await api.readFile(room.id, "Original.md");
+    await engine.applyRemoteChange(roomState, content, "QA");
+    roomState.files["Original.md"]!.localDeleted = true;
+    const restored = restart({ saved: { json: JSON.stringify(settings) } }).mountedRooms[room.id]!;
+    expect(restored.files["Original.md"]!.fileIdentity).toEqual({ fileId: original.fileId, epoch: original.epoch });
+
+    repo.renameCrdtFileIdempotent({ ...actor, oldRelativePath: "Original.md", relativePath: "Moved.md", operationId: "teammate-move" });
+    const replacement = repo.createCrdtFile({ ...actor, relativePath: "Original.md" });
+    await expect(engine.pushLocalDelete(restored, "Original.md")).rejects.toMatchObject({ code: "CRDT_DELETE_TARGET_CHANGED" });
+    expect(restored.files["Original.md"]).toBeUndefined();
+    expect(repo.getFile(room.id, "Original.md")).toMatchObject({ id: replacement.fileId, deleted_at: null });
   });
 });

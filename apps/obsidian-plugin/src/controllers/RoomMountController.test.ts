@@ -715,3 +715,52 @@ describe("mount recovery edits during download", () => {
     expect(vault.files.get("Room/Note.md")).toBe("survivor");
   });
 });
+
+describe("remount with a pending journal delete", () => {
+  it("does not re-create the locally deleted server-assigned path before the guarded delete replays", async () => {
+    const vault = new FakeVaultAdapter();
+    const data = "file acknowledged by relay and deleted locally";
+    const assigned = "Note (other).md";
+    const state: MountedRoomState = {
+      roomId: "r",
+      serverId: "s",
+      mountPath: "Room",
+      unmounted: true,
+      files: {},
+      pendingCrdtOperations: [
+        {
+          operationId: "op_old_relay",
+          kind: "create",
+          relativePath: "Note.md",
+          queuedAt: "t0",
+          attemptedAt: "t1",
+          deleteAfterAck: true,
+          heldDelete: { reason: "relay-upgrade", relativePath: assigned }
+        }
+      ]
+    };
+    const room: RoomSummary = {
+      id: "r", name: "Room", type: "folder", sourcePath: "Room", mountName: "Room",
+      ownerUserId: "owner", conflictPolicy: "keep_both", permissions: ["sync:push"], capabilities: [],
+      crdtEnabled: true, blockExecutables: true, storedBytes: data.length
+    };
+    const sha256 = await VaultSyncEngine.sha256(data);
+    const api = {
+      listFiles: async () => ({ files: [{ relativePath: assigned, sha256, deleted: false, version: 1, crdtEpoch: 0 }] }),
+      readFile: async () => ({ relativePath: assigned, content: data, version: 1, sha256 })
+    };
+    const controller = new RoomMountController({
+      app: { vault: { configDir: ".obsidian" } } as App,
+      settings: { mountedRooms: { r: state }, roomMountPaths: {}, mountRoot: "" } as unknown as RoomMountControllerDeps["settings"],
+      visibleRooms: [room], vaultAdapter: vault, getSyncEngine: () => new VaultSyncEngine(vault, {
+        ...api, writeFile: vi.fn(), deleteFile: vi.fn()
+      }),
+      ensureCrdtSession: vi.fn(), apiFor: () => api as never,
+      requireActiveServer: () => ({ id: "s", userId: "owner", deviceName: "device" }) as never,
+      saveSettings: vi.fn(), renderOpenRoomsViews: vi.fn(), stopWatchingRoom: vi.fn(), watchMountedRoom: vi.fn(),
+      subscribeRoom: vi.fn(), unsubscribeRoom: vi.fn(), unbindCrdtRoom: vi.fn()
+    });
+    await controller.mountRoom(room);
+    expect(await vault.exists("Room/" + assigned)).toBe(false);
+  });
+});

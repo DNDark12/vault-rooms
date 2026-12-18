@@ -78,6 +78,13 @@ export type CrdtSession = {
   presence: CrdtPresenceSession;
 };
 
+type ResolvedCrdtCreate = {
+  epoch: number;
+  relativePath: string;
+  documentCreatedNow: boolean;
+  baseline?: { fileId: string; version: number; sha256: string };
+};
+
 export type CrdtSessionManagerDeps = {
   /** Returns false when the socket wasn't open and the message was dropped. Anything that waits for a reply
    *  must treat that as an immediate failure - see `performRename`/`ensureEpoch`. */
@@ -106,6 +113,8 @@ export type CrdtSessionManagerDeps = {
   onSessionRetiring?: (roomId: string, relativePath: string) => void;
   /** Lets the editor controller attach open views after a replacement/new session becomes live. */
   onSessionOpened?: (roomId: string, relativePath: string) => void;
+  /** A local create confirmed by the relay, before its first materialized update. */
+  onDocumentCreated?: (roomId: string, relativePath: string, baseline: NonNullable<ResolvedCrdtCreate["baseline"]> & { epoch: number }) => void;
   /** Called when the server assigned this device's brand-new note a different path than the one it
    *  asked for, because another device had already created a note at that path first (every new
    *  Obsidian note starts with the same default name, so this is routine, not an error). The local
@@ -162,7 +171,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     string,
     {
       key: string;
-      resolve: (created: { epoch: number; relativePath: string; documentCreatedNow: boolean }) => void;
+      resolve: (created: ResolvedCrdtCreate) => void;
       reject: (error: Error) => void;
     }
   >();
@@ -275,7 +284,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
           const doc = new Y.Doc();
           try {
             Y.applyUpdate(doc, saved.state, HYDRATE_ORIGIN);
-            persisted.push({ path, epoch: saved.epoch, text: doc.getText(CRDT_TEXT_KEY).toString() });
+            persisted.push({ path, epoch: saved.epoch, text: doc.getText(CRDT_TEXT_KEY).toJSON() });
           } finally {
             doc.destroy();
           }
@@ -293,8 +302,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
       for (const saved of persisted) await preserve(saved.path, saved.text);
       if (session) {
         do {
-          await preserve(session.relativePath, session.ytext.toString());
-        } while (!preserved.has(session.ytext.toString()));
+          await preserve(session.relativePath, session.ytext.toJSON());
+        } while (!preserved.has(session.ytext.toJSON()));
         this.teardownSession(session);
         this.sessions.delete(key);
       }
@@ -798,6 +807,9 @@ export class CrdtSessionManager implements CrdtWsBridge {
       })
     };
     this.sessions.set(key, session);
+    if (created.documentCreatedNow && created.baseline) {
+      this.deps.onDocumentCreated?.(roomId, relativePath, { ...created.baseline, epoch });
+    }
 
     session.updateHandler = (update: Uint8Array, origin: unknown) => {
       // Bumped first, unconditionally, for every applied update regardless of origin - this is the
@@ -841,7 +853,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
    * Reconciles `session`'s on-disk text against its live `ytext`, guarding against a race that lost
    * a peer's concurrent edit on real hardware (2026-07-23): `readDiskText` is async, so a
    * `remote_crdt_update`/handshake merge can land in `session.doc` while this call is awaiting the
-   * read. `reconcileYTextWithDiskText` diffs a *fresh* `ytext.toString()` against that now-stale
+   * read. `reconcileYTextWithDiskText` diffs a *fresh* `ytext.toJSON()` against that now-stale
    * `diskText` snapshot - it has no way to tell "genuinely deleted on disk" apart from "arrived in
    * the doc after I started reading disk", so it emits a real `LOCAL_ORIGIN` delete for the just-
    * merged remote text, which then propagates back out over `doc.on("update")` as an actual
@@ -1033,7 +1045,10 @@ export class CrdtSessionManager implements CrdtWsBridge {
         this.pendingCreate.delete(message.requestId);
         // `adopted` decides whether the local disk copy is this document's only content (created now)
         // or a duplicate of what the server already holds - see openSession's seeding branch.
-        pending.resolve({ epoch: message.epoch, relativePath: message.relativePath, documentCreatedNow: message.adopted !== true });
+        pending.resolve({
+          epoch: message.epoch, relativePath: message.relativePath, documentCreatedNow: message.adopted !== true,
+          ...(message.baseline && { baseline: { ...message.baseline, fileId: message.documentId } })
+        });
         return;
       }
       case "crdt_rejected": {
@@ -1180,7 +1195,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     relativePath: string,
     brandNewNote: boolean,
     operationId?: string
-  ): Promise<{ epoch: number; relativePath: string; documentCreatedNow: boolean }> {
+  ): Promise<ResolvedCrdtCreate> {
     const key = sessionKey(roomId, relativePath);
     const known = this.knownEpoch.get(key);
     if (known !== undefined && !operationId) {
@@ -1196,7 +1211,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     // `crdt_created` handler resolves this promise with whatever path was actually assigned.
     assertPortablePath(relativePath);
     const requestId = this.createRequestId();
-    return new Promise<{ epoch: number; relativePath: string; documentCreatedNow: boolean }>((resolve, reject) => {
+    return new Promise<ResolvedCrdtCreate>((resolve, reject) => {
       this.pendingCreate.set(requestId, { key, resolve, reject });
       // `adoptIfExists` unless this is a note the user *just created*. Reopening something we already
       // have (remount, editor bind, remote update, recovery) must attach to the existing document; only
@@ -1344,7 +1359,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     const timer = this.schedule(() => {
       this.materializeTimers.delete(key);
       if (this.disposed || this.roomDisposals.has(session.roomId) || this.isPathBlocked(session.roomId, session.relativePath) || this.sessions.get(key) !== session || session.boundToEditor) return;
-      void this.deps.writeDiskText(session.roomId, session.relativePath, session.ytext.toString());
+      void this.deps.writeDiskText(session.roomId, session.relativePath, session.ytext.toJSON());
     }, MATERIALIZE_DEBOUNCE_MS);
     this.materializeTimers.set(key, timer);
   }
@@ -1374,7 +1389,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     if (this.disposed || this.isPathBlocked(session.roomId, session.relativePath) || this.sessions.get(key) !== session || session.boundToEditor) {
       return;
     }
-    await this.deps.writeDiskText(session.roomId, session.relativePath, session.ytext.toString());
+    await this.deps.writeDiskText(session.roomId, session.relativePath, session.ytext.toJSON());
   }
 
   private teardownSession(session: CrdtSession): void {

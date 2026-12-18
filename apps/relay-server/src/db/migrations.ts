@@ -166,6 +166,9 @@ export function runMigrations(db: RelayDb): void {
       ip_address text,
       created_at text not null
     );
+    create index if not exists idx_audit_file_version_boundaries
+      on audit_events(resource_id)
+      where resource_type = 'file' and action <> 'file.crdt_materialized';
 
     -- CRDT state is keyed by file and epoch to isolate recreated documents.
     create table if not exists crdt_updates(

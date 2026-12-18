@@ -209,7 +209,7 @@ export class CrdtEditorController {
     current.presence = presence;
     try {
       const editorText = view.state.doc.toString();
-      const sessionText = session.ytext.toString();
+      const sessionText = session.ytext.toJSON();
       view.dispatch({
         ...(editorText === sessionText
           ? {}

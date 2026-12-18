@@ -633,21 +633,40 @@ describe("CRDT sync flow (Phase 4)", () => {
     }
   });
 
-  // Same round: materializeCrdtContent bumps files.version on its own debounce and nothing carries
-  // that new version back to a client's per-file tracking, so a CRDT file's tracked serverVersion is
-  // stale by design the moment anyone types - and every delete the client attempted failed
-  // VERSION_CONFLICT forever, making the file permanently undeletable ("The file changed on the server
-  // before your edit was applied", repeatedly, on real hardware).
-  it("deletes a CRDT-owned file even when the client's baseVersion is stale", async () => {
-    const { app, owner, room } = await setupCrdtRoom();
+  it("allows legacy socket deletes after live edits but requires a version from the current note", async () => {
+    const timers = new FakeCrdtTimerHost();
+    const { app, owner, room } = await setupCrdtRoom({ crdtTimerHost: timers });
     const socket = await connect(app);
     await helloAndSubscribe(socket, owner.deviceToken, room.id);
     socket.sendJson({ type: "crdt_create", requestId: "c1", roomId: room.id, relativePath: "note.md" });
-    await nextMessage(socket, "crdt_created");
+    const created = await nextMessage(socket, "crdt_created");
 
-    // A deliberately stale baseVersion, exactly like a client whose tracking predates a materialize.
+    const doc = new Y.Doc();
+    doc.getText(CRDT_TEXT_KEY).insert(0, "new text");
+    socket.sendJson({
+      type: "crdt_update", requestId: "u1", roomId: room.id, relativePath: "note.md",
+      epoch: created.epoch, update: base64OfUpdate(Y.encodeStateAsUpdate(doc))
+    });
+    const read = () => app.inject({
+      method: "GET", url: `/api/rooms/${room.id}/files/content?path=note.md`,
+      headers: { authorization: `Bearer ${owner.deviceToken}` }
+    });
+    await vi.waitFor(async () => {
+      timers.runAllTimeouts();
+      expect((await read()).json()).toMatchObject({ version: 2, content: "new text" });
+    });
+    doc.destroy();
+
     socket.sendJson({ type: "file_delete", requestId: "d1", roomId: room.id, relativePath: "note.md", baseVersion: 0 });
-    expect(await nextMessage(socket, "file_delete_ack")).toMatchObject({ requestId: "d1", relativePath: "note.md" });
+    expect(await nextMessage(socket, "file_change_rejected")).toMatchObject({ requestId: "d1", code: "VERSION_CONFLICT" });
+    socket.sendJson({ type: "file_delete", requestId: "d2", roomId: room.id, relativePath: "note.md", baseVersion: 1 });
+    expect(await nextMessage(socket, "file_delete_ack")).toMatchObject({ requestId: "d2", relativePath: "note.md" });
+
+    socket.sendJson({ type: "crdt_create", requestId: "c2", roomId: room.id, relativePath: "note.md" });
+    await nextMessage(socket, "crdt_created");
+    socket.sendJson({ type: "file_delete", requestId: "d3", roomId: room.id, relativePath: "note.md", baseVersion: 1 });
+    expect(await nextMessage(socket, "file_change_rejected")).toMatchObject({ requestId: "d3", code: "VERSION_CONFLICT" });
+    expect((await read()).json()).toMatchObject({ version: 4, content: "" });
   });
 
   it("still enforces the compare-and-swap version gate for a non-CRDT-eligible path in a CRDT room", async () => {

@@ -233,3 +233,85 @@ describe("rooms that block programs and scripts", () => {
     }
   });
 });
+
+describe("deleting a previously synced Markdown file", () => {
+  it("lets an older plugin delete the same live note after more edits were materialized", async () => {
+    const { app, headers, room } = await setup({ crdtEnabled: true });
+    try {
+      const repo = (app as unknown as { testRepo: RelayRepository }).testRepo;
+      const actor = { roomId: room.id, actorUserId: room.ownerUserId };
+      const relativePath = "A.md";
+      const { fileId, epoch } = repo.createCrdtFile({ ...actor, relativePath });
+      const baseVersion = repo.getFile(room.id, relativePath)!.version;
+      for (const content of ["first edit", "second edit"]) {
+        expect(repo.materializeCrdtContent({ ...actor, fileId, epoch, content })).not.toBeNull();
+      }
+      expect(repo.getFile(room.id, relativePath)?.version).toBe(baseVersion + 2);
+
+      const remove = (body: Record<string, unknown>) => app.inject({
+        method: "POST", url: `/api/rooms/${room.id}/files/delete`, headers, payload: { relativePath, ...body }
+      });
+      expect((await remove({ guard: { baseVersion } })).json().error?.code).toBe("VERSION_CONFLICT");
+      expect((await remove({ baseVersion: baseVersion + 3 })).json().error?.code).toBe("VERSION_CONFLICT");
+      expect((await remove({ baseVersion })).statusCode).toBe(200);
+      expect(repo.getFile(room.id, relativePath)).toMatchObject({ id: fileId, crdt_epoch: epoch + 1 });
+      expect(repo.getFile(room.id, relativePath)?.deleted_at).not.toBeNull();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("refuses stale versions and identities after the old name is reused", async () => {
+    const { app, headers, room } = await setup({ crdtEnabled: true });
+    try {
+      const repo = (app as unknown as { testRepo: RelayRepository }).testRepo;
+      const actor = { roomId: room.id, actorUserId: room.ownerUserId };
+      const original = repo.createCrdtFile({ ...actor, relativePath: "A.md" });
+      const version = repo.getFile(room.id, "A.md")!.version;
+      repo.renameFile({ ...actor, oldRelativePath: "A.md", relativePath: "B.md" });
+      const replacement = repo.createCrdtFile({ ...actor, relativePath: "A.md" });
+      const replacementVersion = repo.getFile(room.id, "A.md")!.version;
+      repo.materializeCrdtContent({ ...actor, ...replacement, content: "replacement" });
+      const remove = (body: Record<string, unknown>) => app.inject({
+        method: "POST", url: `/api/rooms/${room.id}/files/delete`, headers, payload: { relativePath: "A.md", ...body }
+      });
+      expect((await remove({ baseVersion: version })).json().error?.code).toBe("VERSION_CONFLICT");
+      expect((await remove({ guard: { baseVersion: version, identity: original } })).json().error?.code).toBe("CRDT_STALE_EPOCH");
+      expect(repo.getFile(room.id, "A.md")).toMatchObject({ id: replacement.fileId, deleted_at: null });
+
+      // Matching identity permits a delete even when normal live editing advanced the content version.
+      expect((await remove({ guard: { baseVersion: 0, identity: replacement } })).statusCode).toBe(200);
+      const revived = repo.createCrdtFile({ ...actor, relativePath: "A.md" });
+      expect(revived.fileId).toBe(replacement.fileId);
+      repo.materializeCrdtContent({ ...actor, ...revived, content: "revived replacement" });
+      expect((await remove({ baseVersion: replacementVersion })).json().error?.code).toBe("VERSION_CONFLICT");
+      expect((await remove({ guard: { baseVersion: 0, identity: replacement } })).json().error?.code).toBe("CRDT_STALE_EPOCH");
+      expect(repo.getFile(room.id, "A.md")?.deleted_at).toBeNull();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("keeps the note when the relay lacks history for a legacy stale delete", async () => {
+    const { app, headers, room } = await setup({ crdtEnabled: true });
+    try {
+      const repo = (app as unknown as { testRepo: RelayRepository }).testRepo;
+      const actor = { roomId: room.id, actorUserId: room.ownerUserId };
+      const relativePath = "A.md";
+      const audit = vi.spyOn(repo, "audit").mockImplementationOnce(() => undefined);
+      const { fileId, epoch } = repo.createCrdtFile({ ...actor, relativePath });
+      audit.mockRestore();
+      const baseVersion = repo.getFile(room.id, relativePath)!.version;
+      const edit = repo.materializeCrdtContent({ ...actor, fileId, epoch, content: "shared edit" });
+      expect(edit?.version).toBe(baseVersion + 1);
+
+      const remove = await app.inject({
+        method: "POST", url: `/api/rooms/${room.id}/files/delete`, headers, payload: { relativePath, baseVersion }
+      });
+      expect(remove.json().error?.code).toBe("VERSION_CONFLICT");
+      expect(repo.getFile(room.id, relativePath)).toMatchObject({ id: fileId, deleted_at: null, version: edit?.version });
+    } finally {
+      await app.close();
+    }
+  });
+});

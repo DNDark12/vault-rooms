@@ -8,7 +8,8 @@ import {
   isLegacyEligiblePath,
   isValidBase64,
   isValidUtf8,
-  normalizeRelativePath
+  normalizeRelativePath,
+  type FileIdentity
 } from "@vault-rooms/protocol";
 import type { RelayRepository } from "../db/repositories/relayRepository.js";
 import { getActivePrincipal } from "../services/authService.js";
@@ -109,7 +110,7 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
               canReceive: recipient => canRead(recipient, before.relative_path),
               connectionFilter: connection => (connection.capabilities.extendedBinarySync || isLegacyEligiblePath(before.relative_path)) && !(liveEditing && connection.capabilities.crdt && connection.principal && canRead(connection.principal, file.relative_path))
             });
-          options.connectionRegistry?.broadcastToRoom(room.id, { type: "remote_file_change", roomId: room.id, relativePath: file.relative_path, version: current.version, sha256: current.sha256 ?? "", content, contentEncoding: current.content_type === "binary" ? "base64" : "utf8", updatedBy, updatedAt: new Date().toISOString(), ...(liveEditing ? { crdtEpoch: file.crdt_epoch } : {}) }, {
+          options.connectionRegistry?.broadcastToRoom(room.id, { type: "remote_file_change", roomId: room.id, relativePath: file.relative_path, version: current.version, sha256: current.sha256 ?? "", content, contentEncoding: current.content_type === "binary" ? "base64" : "utf8", updatedBy, updatedAt: new Date().toISOString(), ...(liveEditing ? { crdtEpoch: file.crdt_epoch, fileIdentity: { fileId: file.id, epoch: file.crdt_epoch } } : {}) }, {
             canReceive: recipient => canRead(recipient, file.relative_path),
             connectionFilter: connection => (connection.capabilities.extendedBinarySync || isLegacyEligiblePath(file.relative_path)) && !(liveEditing && connection.capabilities.crdt && connection.principal && canRead(connection.principal, before.relative_path))
           });
@@ -145,7 +146,11 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
         extendedBinarySync: hasCapability(request, "extendedBinarySync"), portablePaths: hasCapability(request, "portablePaths")
       }).map(file => ({
         relativePath: file.relative_path, kind: file.kind, version: file.version, sha256: file.sha256,
-        deleted: Boolean(file.deleted_at), ...(file.path_collision ? { pathCollision: true, fileId: file.id } : {})
+        deleted: Boolean(file.deleted_at),
+        ...(file.path_collision ? { pathCollision: true, fileId: file.id } : {}),
+        ...(room.crdt_enabled && isCrdtEligiblePath(file.relative_path)
+          ? { crdtEpoch: file.crdt_epoch, fileIdentity: { fileId: file.id, epoch: file.crdt_epoch } }
+          : {})
       }))
     };
   });
@@ -169,7 +174,10 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
       version: file.version,
       sha256: file.sha256,
       content,
-      contentEncoding: contentTypeForPath(relativePath) === "binary" ? "base64" : "utf8"
+      contentEncoding: contentTypeForPath(relativePath) === "binary" ? "base64" : "utf8",
+      ...(room.crdt_enabled && isCrdtEligiblePath(file.relative_path)
+        ? { fileIdentity: { fileId: file.id, epoch: file.crdt_epoch } }
+        : {})
     };
   });
 
@@ -328,14 +336,18 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
     const body = request.body as Partial<{
       relativePath: string;
       baseVersion: number;
-      guard: { baseVersion: number; operationId?: string };
+      guard: { baseVersion: number; operationId?: string; identity?: FileIdentity };
     }>;
     // Guarded requests omit the top-level version so older relays reject them safely.
     const baseVersion = body.guard === undefined ? body.baseVersion : body.guard?.baseVersion;
     const operationId = body.guard?.operationId;
+    const identity = body.guard?.identity;
     if (!body.relativePath || typeof baseVersion !== "number" ||
-        (operationId !== undefined && (typeof operationId !== "string" || !operationId || operationId.length > 200))) {
-      throw new AppError("VALIDATION_ERROR", "Invalid delete path, version or operation ID.", 422);
+        (operationId !== undefined && (typeof operationId !== "string" || !operationId || operationId.length > 200)) ||
+        (identity !== undefined && (operationId !== undefined || !identity ||
+          typeof identity.fileId !== "string" || !identity.fileId || identity.fileId.length > 200 ||
+          !Number.isSafeInteger(identity.epoch) || identity.epoch < 0))) {
+      throw new AppError("VALIDATION_ERROR", "Invalid delete path, version or file identity.", 422);
     }
     const relativePath = normalizeRelativePath(body.relativePath);
     assertRoomPermission({ repo, principal, room, permission: "sync:push", relativePath });
@@ -350,9 +362,9 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
       relativePath,
       baseVersion,
       receipt: operationId ? { operationId, deviceId: principal.deviceId } : undefined,
-      actorUserId: principal.userId,
-      // Same reasoning as the WS file_delete branch - see deleteFile's `crdtAuthoritative` doc comment.
-      crdtAuthoritative: !body.guard && Boolean(room.crdt_enabled) && isCrdtEligiblePath(relativePath)
+      identity,
+      legacyDelete: body.guard === undefined,
+      actorUserId: principal.userId
     });
     if (beforeDelete) {
       options.crdtDocManager?.evictDocument(beforeDelete.id, beforeDelete.crdt_epoch);

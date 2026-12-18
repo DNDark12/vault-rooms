@@ -316,6 +316,31 @@ whether this device's login still works - then names the step that failed.
   room owner to rename the server files; local collisions can be repaired on this computer. Failed recovery
   stays paused and offers **Retry recovery**, preserving local work.
 
+## Running the standalone relay in Docker
+
+Use the standalone relay on a NAS or another always-on machine on your LAN. In
+`docker-compose.yml`, set `PUBLIC_URL` to the HTTPS address clients will use to reach the host.
+The default Compose configuration publishes port 8787 and uses a persistent, self-managed TLS identity.
+
+```bash
+docker compose up -d --build
+docker compose ps vault-rooms-relay
+docker compose logs vault-rooms-relay
+```
+
+The logs contain the one-time Bootstrap PIN. For a fresh relay, provision the first owner through
+`POST /api/bootstrap` from a trusted administrative client that verifies the relay's TLS identity.
+The request takes `displayName`, `deviceName` and the current `pin`. The Obsidian **Set up server**
+action provisions its own embedded relay. Standalone bootstrap is a separate step.
+
+Keep `ALLOW_REMOTE_BOOTSTRAP` at `false` for normal operation. If the initial bootstrap has to come
+from another LAN machine, enable it only for that setup, then set it back to `false` and run
+`docker compose up -d` to apply the change.
+
+The named volume `vault-rooms-data` holds both SQLite and the TLS identity. Stop the relay before
+taking a volume backup and keep that backup private. To upgrade, back up the volume, update the
+checkout and run `docker compose up -d --build` again with the same volume.
+
 ## Installing the Obsidian plugin manually
 
 Build with `pnpm build:plugin`, then copy root `manifest.json`, `main.js` and `styles.css` into

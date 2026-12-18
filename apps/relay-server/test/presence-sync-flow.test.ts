@@ -715,15 +715,21 @@ describe("presence over the sync socket", () => {
       a.sendJson({ type: "presence_set", roomId: room.id, relativePath: "Board.md", epoch, clientId: 11, cursor: cursor() });
       await nextMessage(b, "remote_presence");
 
+      const headers = { authorization: `Bearer ${owner.deviceToken}` };
+      const read = await app.inject({ method: "GET", url: `/api/rooms/${room.id}/files/content?path=Board.md`, headers });
+      expect(read.statusCode).toBe(200);
+      const { version: baseVersion } = read.json<{ version: number }>();
       if (transport === "ws") {
-        a.sendJson({ type: "file_delete", requestId: "d", roomId: room.id, relativePath: "Board.md", baseVersion: 0 });
+        a.sendJson({ type: "file_delete", requestId: "d", roomId: room.id, relativePath: "Board.md", baseVersion });
+        await nextMessage(a, "file_delete_ack");
       } else {
-        await app.inject({
+        const removed = await app.inject({
           method: "POST",
           url: `/api/rooms/${room.id}/files/delete`,
-          headers: { authorization: `Bearer ${owner.deviceToken}` },
-          payload: { relativePath: "Board.md", baseVersion: 0 }
+          headers,
+          payload: { relativePath: "Board.md", baseVersion }
         });
+        expect(removed.statusCode).toBe(200);
       }
 
       const removal = await nextMessage(b, "remote_presence");

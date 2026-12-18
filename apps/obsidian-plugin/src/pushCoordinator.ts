@@ -6,7 +6,7 @@ import { PANEL_COPY } from "./views/panelCopy.js";
 import { pausedPathModel } from "./views/pausedPathModel.js";
 
 /** Errors that cannot succeed by retrying the same write. */
-const TERMINAL_ERROR_CODES = new Set(["FILE_TOO_LARGE", "INVALID_PATH", "VALIDATION_ERROR", "STORAGE_QUOTA_EXCEEDED"]);
+const TERMINAL_ERROR_CODES = new Set(["FILE_TOO_LARGE", "INVALID_PATH", "VALIDATION_ERROR", "STORAGE_QUOTA_EXCEEDED", "CRDT_DELETE_TARGET_CHANGED"]);
 
 export function isTerminalSyncError(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;

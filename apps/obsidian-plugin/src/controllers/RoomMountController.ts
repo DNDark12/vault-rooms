@@ -5,8 +5,10 @@ import type { CrdtWsBridge } from "../crdtSession.js";
 import { isSyncableRelativePath, relativePathWithinMount } from "../fileWatcher.js";
 import {
   getMountedFileEntry,
+  rememberSyncedFileIdentity,
   collisionRecoveryPaths,
   completePathRecovery,
+  isJournalPathProtected,
   isMountedPathBlocked,
   isRoomBlockedFileType,
   updatePathCollisionKeys,
@@ -124,6 +126,7 @@ export class RoomMountController {
       if (file.deleted && liveKeys.has(portablePathKey(file.relativePath))) continue;
       const recovering = previousCollisions.has(portablePathKey(file.relativePath));
       if (isMountedPathBlocked(state, file.relativePath, recovering)) continue;
+      if (isJournalPathProtected(state, file.relativePath)) continue;
       if (!recovering && pendingText.has(portablePathKey(file.relativePath))) continue;
       if (recovering) await syncEngine.preserveRecoveredLocalFile(state, file, server.deviceName);
       const tracked = getMountedFileEntry(state, file.relativePath)?.[1];
@@ -135,6 +138,7 @@ export class RoomMountController {
         continue;
       }
       if (!previousCollisions.has(portablePathKey(file.relativePath)) && tracked && !tracked.dirty && tracked.serverVersion === file.version) {
+        rememberSyncedFileIdentity(tracked, file);
         continue;
       }
       const content = await api.readFile(room.id, file.relativePath);
@@ -159,7 +163,7 @@ export class RoomMountController {
       for (const localPath of localPaths) {
         const relativePath = relativePathWithinMount(localPath, mountPath);
         if (relativePath === null || !isSyncableRelativePath(relativePath, configDir) || knownRelativePaths.has(portablePathKey(relativePath)) ||
-          pendingText.has(portablePathKey(relativePath)) || isMountedPathBlocked(state, relativePath)) {
+          pendingText.has(portablePathKey(relativePath)) || isJournalPathProtected(state, relativePath) || isMountedPathBlocked(state, relativePath)) {
           continue;
         }
         if (isRoomBlockedFileType(state, relativePath)) {

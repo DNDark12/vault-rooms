@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { canonicalPathForConflictCopy, createConflictCopyPath, isRoomBlockedFileType, isRoomListedFileType, mountPathForRoom, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type VaultAdapter } from "./syncClient.js";
 
 class FakeVaultAdapter implements VaultAdapter {
@@ -788,5 +788,30 @@ describe("local files a remote change cannot overwrite", () => {
       await sync.applyRemoteDelete(roomState, { relativePath: "example.sh", version: 2 }, "QA");
     }
     expect([...vault.files.values()]).toContain("local unsynced work");
+  });
+});
+
+describe("ordinary Markdown deletes", () => {
+  it.each([true, false])("keeps the delete tied to the original baseline after a remote change (identity: %s)", async (hasIdentity) => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const remove = vi.spyOn(api, "deleteFile");
+    const engine = new VaultSyncEngine(vault, api);
+    const identity = { fileId: "original", epoch: 2 };
+    const room: MountedRoomState = { roomId: "room", mountPath: "Shared", crdtEnabled: true, files: {} };
+    await engine.applyRemoteChange(room, {
+      relativePath: "Note.md", sha256: "original-sha", version: 4, content: "original",
+      ...(hasIdentity && { fileIdentity: identity })
+    }, "peer");
+    await vault.delete("Shared/Note.md");
+    room.files["Note.md"]!.localDeleted = true;
+
+    await engine.applyRemoteChange(room, {
+      relativePath: "Note.md", sha256: "replacement-sha", version: 6, content: "replacement",
+      fileIdentity: { fileId: "replacement", epoch: 0 }
+    }, "peer");
+    expect(await vault.exists("Shared/Note.md")).toBe(false);
+    await engine.pushLocalDelete(room, "Note.md");
+    expect(remove).toHaveBeenCalledWith("room", "Note.md", 4, { identity: hasIdentity ? identity : undefined });
   });
 });

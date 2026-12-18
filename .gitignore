@@ -2,7 +2,12 @@ node_modules/
 .pnpm-store/
 
 data/
-docs/
+/docs/*
+!/docs/superpowers/
+/docs/superpowers/*
+!/docs/superpowers/specs/
+/docs/superpowers/specs/*
+!/docs/superpowers/specs/2026-12-17-owner-recovery-and-blocked-files.md
 coverage/
 dist/
 apps/*/dist/

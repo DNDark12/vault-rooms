@@ -116,7 +116,9 @@ export function createCrdtMaterializedHandler(
         content: event.content,
         updatedBy: event.updatedBy,
         // Lets receivers adopt the existing CRDT document.
-        ...(materializedFile ? { crdtEpoch: materializedFile.crdt_epoch } : {}),
+        ...(materializedFile?.version === event.version && materializedFile.sha256 === event.sha256
+          ? { crdtEpoch: materializedFile.crdt_epoch, fileIdentity: { fileId: materializedFile.id, epoch: materializedFile.crdt_epoch } }
+          : {}),
         updatedAt: new Date().toISOString()
       },
       {

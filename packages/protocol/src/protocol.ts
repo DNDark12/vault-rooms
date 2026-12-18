@@ -1,5 +1,8 @@
 import type { ErrorCode } from "./errors.js";
 
+/** Identifies a pre-existing Markdown document within a room across materialized versions. */
+export type FileIdentity = { fileId: string; epoch: number };
+
 /** Optional capabilities default to false for older clients. */
 export type SyncClientCapabilities = { crdt?: boolean; presence?: boolean; extendedBinarySync?: boolean; portablePaths?: boolean };
 
@@ -113,7 +116,7 @@ export type SyncServerMessage =
       type: "room_snapshot";
       requestId: string;
       roomId: string;
-      files: Array<{ relativePath: string; version: number; sha256: string | null; deleted: boolean; crdtEpoch?: number; pathCollision?: boolean; fileId?: string }>;
+      files: Array<{ relativePath: string; version: number; sha256: string | null; deleted: boolean; crdtEpoch?: number; pathCollision?: boolean; fileId?: string; fileIdentity?: FileIdentity }>;
     }
   | { type: "file_change_ack"; requestId: string; roomId: string; relativePath: string; version: number; sha256: string }
   | { type: "file_delete_ack"; requestId: string; roomId: string; relativePath: string; version: number }
@@ -130,6 +133,7 @@ export type SyncServerMessage =
       updatedAt: string;
       /** Known epoch for adopting a live CRDT document. */
       crdtEpoch?: number;
+      fileIdentity?: FileIdentity;
     }
   | { type: "remote_file_delete"; roomId: string; relativePath: string; version: number; deletedBy: { userId: string; displayName: string }; deletedAt: string }
   | { type: "file_change_rejected"; requestId: string; code: string; message: string; serverVersion?: number; serverSha256?: string | null; serverContent?: string }
@@ -147,6 +151,8 @@ export type SyncServerMessage =
       epoch: number;
       /** Prevents seeding a document that already existed. */
       adopted?: boolean;
+      /** Present when the acknowledged document is still at the assigned path. */
+      baseline?: { version: number; sha256: string };
     }
   | { type: "crdt_sync_step1"; roomId: string; relativePath: string; epoch: number; stateVector: string }
   | { type: "crdt_sync_step2"; requestId: string; roomId: string; relativePath: string; epoch: number; update: string }

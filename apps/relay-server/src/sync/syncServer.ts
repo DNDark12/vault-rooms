@@ -469,11 +469,8 @@ async function handleMessage(
         roomId: room.id,
         relativePath,
         baseVersion: message.baseVersion,
-        actorUserId: connection.principal.userId,
-        // The CRDT lane owns this path's content and moves `files.version` on its own materialize
-        // debounce, so the client's tracked version is stale by design - see deleteFile's
-        // `crdtAuthoritative` doc comment for the "file becomes undeletable" bug this closes.
-        crdtAuthoritative: Boolean(room.crdt_enabled) && isCrdtEligiblePath(relativePath)
+        legacyDelete: true,
+        actorUserId: connection.principal.userId
       });
       if (beforeDelete) {
         options.crdtDocManager.evictDocument(beforeDelete.id, beforeDelete.crdt_epoch);
@@ -581,6 +578,11 @@ async function handleMessage(
       if (!replayed && !adopted) {
         options.crdtDocManager.createDocument(created.fileId, created.epoch, createdBy);
       }
+      const createdFile = repo.getFile(room.id, created.relativePath);
+      const baseline = createdFile && !createdFile.deleted_at && createdFile.id === created.fileId &&
+        createdFile.crdt_epoch === created.epoch && createdFile.sha256
+        ? { version: createdFile.version, sha256: createdFile.sha256 }
+        : undefined;
       // Acknowledge the server-assigned path after collision disambiguation.
       sendJson(connection.socket, {
         type: "crdt_created",
@@ -589,10 +591,10 @@ async function handleMessage(
         relativePath: created.relativePath,
         documentId: created.fileId,
         epoch: created.epoch,
-        adopted
+        adopted,
+        ...(baseline && { baseline })
       });
       // Announce empty documents before their first materialized update.
-      const createdFile = repo.getFile(room.id, created.relativePath);
       if (!replayed && createdFile && !createdFile.deleted_at) {
         const createAclRules = repo.listAclRulesForRoom(room.id);
         registry.broadcastToRoom(
@@ -607,6 +609,7 @@ async function handleMessage(
             updatedBy: createdBy,
             // Lets receivers adopt the existing CRDT document.
             crdtEpoch: created.epoch,
+            fileIdentity: { fileId: created.fileId, epoch: created.epoch },
             updatedAt: new Date().toISOString()
           },
           {
@@ -750,6 +753,7 @@ async function handleMessage(
               updatedBy: renamedBy,
               // Lets receivers adopt the existing CRDT document.
               crdtEpoch: result.epoch,
+              fileIdentity: { fileId: file.id, epoch: file.crdt_epoch },
               updatedAt: new Date().toISOString()
             },
             {

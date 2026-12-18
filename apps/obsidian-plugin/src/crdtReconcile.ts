@@ -113,7 +113,7 @@ export function computeTextDiff(a: string, b: string): DiffOp[] {
  * content that never actually changed.
  */
 export function reconcileYTextWithDiskText(ytext: Y.Text, diskText: string, origin: unknown): boolean {
-  const oldText = ytext.toString();
+  const oldText = ytext.toJSON();
   if (oldText === diskText) {
     return false;
   }
