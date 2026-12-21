@@ -350,10 +350,9 @@ Build with `pnpm build:plugin`, then copy root `manifest.json`, `main.js` and `s
 
 ## Release checklist
 
-1. Update both manifests, every workspace package version and `versions.json` together. The current prepared
-   version is **0.2.9**; see [release notes and verification](docs/superpowers/specs/2026-10-02-release-0.2.9.md).
-   Unreleased changes since then, with deploy notes, are in
-   [owner recovery and blocked files](docs/superpowers/specs/2026-12-17-owner-recovery-and-blocked-files.md).
+1. Update both manifests, every workspace package version and `versions.json` together. The version in preparation
+   is **0.3.0**. See [owner recovery and blocked files](docs/superpowers/specs/2026-12-17-owner-recovery-and-blocked-files.md)
+   for the changes and deploy notes.
 2. Run `pnpm typecheck`, `pnpm test`, `pnpm build:plugin` and `pnpm audit --prod`. The build includes the bundle
    scan. Commit the regenerated root assets and verify that a rebuild leaves them unchanged.
 3. Push `develop` and check its CI, then integrate into `main` and check that CI too. Branch CI validates
