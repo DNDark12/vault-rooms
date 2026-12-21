@@ -401,7 +401,13 @@ export class CrdtSessionManager implements CrdtWsBridge {
       this.cancel(timer);
       this.materializeTimers.delete(key);
     }
-    for (let attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt++) {
+    for (let attempt = 0; ; attempt++) {
+      if (attempt === MAX_RECONCILE_ATTEMPTS) {
+        // Keep the session in unblock reconciliation. Starting the handshake here could
+        // materialize over the newest save, which has not made it into a conflict copy.
+        await new Promise<void>((resolve) => this.schedule(resolve, MATERIALIZE_DEBOUNCE_MS));
+        attempt = 0;
+      }
       const editorCloseRead = session.editorCloseRead;
       if (editorCloseRead) {
         await editorCloseRead;
@@ -435,7 +441,6 @@ export class CrdtSessionManager implements CrdtWsBridge {
       }
       return;
     }
-    // Still changing after every attempt: leave the file as it is rather than guess which side moved.
   }
 
   isSessionOpen(roomId: string, relativePath: string): boolean {
@@ -1455,7 +1460,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
   }
 
   private scheduleMaterialize(session: CrdtSession): void {
-    if (this.disposed || this.roomDisposals.has(session.roomId)) return;
+    if (this.disposed || session.unblockReconcile || this.roomDisposals.has(session.roomId)) return;
     const key = sessionKey(session.roomId, session.relativePath);
     const existingTimer = this.materializeTimers.get(key);
     if (existingTimer !== undefined) {
@@ -1463,7 +1468,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     }
     const timer = this.schedule(() => {
       this.materializeTimers.delete(key);
-      if (this.disposed || this.roomDisposals.has(session.roomId) || this.isPathBlocked(session.roomId, session.relativePath) || this.sessions.get(key) !== session || session.boundToEditor) return;
+      if (this.disposed || session.unblockReconcile || this.roomDisposals.has(session.roomId) || this.isPathBlocked(session.roomId, session.relativePath) || this.sessions.get(key) !== session || session.boundToEditor) return;
       session.diskText = session.ytext.toJSON();
       void this.deps.writeDiskText(session.roomId, session.relativePath, session.diskText);
     }, MATERIALIZE_DEBOUNCE_MS);
@@ -1492,7 +1497,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     }
     this.cancel(timer);
     this.materializeTimers.delete(key);
-    if (this.disposed || this.isPathBlocked(session.roomId, session.relativePath) || this.sessions.get(key) !== session || session.boundToEditor) {
+    if (this.disposed || session.unblockReconcile || this.isPathBlocked(session.roomId, session.relativePath) || this.sessions.get(key) !== session || session.boundToEditor) {
       return;
     }
     session.diskText = session.ytext.toJSON();

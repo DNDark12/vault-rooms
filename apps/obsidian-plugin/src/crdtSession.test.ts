@@ -664,7 +664,7 @@ describe("CrdtSessionManager - bidirectional handshake and outbound recovery", (
       }
       return relay.getText(CRDT_TEXT_KEY).toString();
     };
-    return { harness, session, teammateEdit, relayText };
+    return { harness, session, relay, teammateEdit, relayText };
   }
 
   it("keeps a teammate's edit when the editor closed before Obsidian saved it", async () => {
@@ -748,6 +748,60 @@ describe("CrdtSessionManager - bidirectional handshake and outbound recovery", (
     expect(harness.disk.get("room_1/Board.md")).toBe("peer base");
     expect(session.ytext.toString()).toBe("peer base");
     expect(relayText()).toBe("peer base");
+  });
+
+  it("protects the last save from a handshake after all unblock attempts see another edit", async () => {
+    let blocked = false;
+    let diskText = "base";
+    const copies: string[] = [];
+    const { harness, session, relay, teammateEdit } = await syncedBoard({
+      isPathBlocked: () => blocked,
+      readDiskText: async () => diskText,
+      writeDiskText: async (_roomId, _path, text) => { diskText = text; },
+      preserveRecoveredText: async (_roomId, _path, text) => {
+        copies.push(text);
+        if (copies.length <= 5) diskText = `local save ${copies.length}`;
+      }
+    });
+    const replyToHandshake = async (step1: Extract<SyncClientMessage, { type: "crdt_sync_step1" }>) => {
+      await ack(harness, {
+        type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "Board.md", epoch: 0,
+        update: Buffer.from(Y.encodeStateAsUpdate(relay, Buffer.from(step1.stateVector, "base64"))).toString("base64")
+      });
+    };
+    vi.useFakeTimers();
+    try {
+      await teammateEdit("peer ");
+      blocked = true;
+      relay.getText(CRDT_TEXT_KEY).insert(0, "missed ");
+      diskText = "local save 0";
+      harness.sent.length = 0;
+      blocked = false;
+      const resuming = harness.manager.resumeRoom("room_1");
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(copies).toHaveLength(5);
+      const earlyHandshake = harness.sent.find((message) => message.type === "crdt_sync_step1");
+      if (earlyHandshake) await replyToHandshake(earlyHandshake);
+      expect(diskText).toBe("local save 5");
+      expect(earlyHandshake).toBeUndefined();
+
+      harness.manager.onConnected();
+      expect(harness.sent).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1000);
+      await resuming;
+      const handshake = harness.sent.find((message) => message.type === "crdt_sync_step1");
+      if (!handshake) throw new Error("Expected handshake after the last save was kept");
+      await replyToHandshake(handshake);
+      expect(copies.at(-1)).toBe("local save 5");
+      expect(session.ytext.toJSON()).toBe("missed peer base");
+      expect(diskText).toBe("missed peer base");
+      expect(harness.sent.filter((message) => message.type === "crdt_update")).toEqual([]);
+    } finally {
+      harness.manager.dispose();
+      relay.destroy();
+      vi.useRealTimers();
+    }
   });
 
   it("does not write the note back when its type is blocked again while the disk edit is being kept", async () => {
