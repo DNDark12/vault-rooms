@@ -325,9 +325,9 @@ export class RelayFileRepository {
     let sawLivePath = false;
     for (const { action, metadata_json } of boundaries) {
       if (action === "file.deleted") return false;
-      let metadata: { version?: number; roomId?: string; relativePath?: string } | null;
+      let metadata: { version?: unknown; roomId?: unknown; relativePath?: unknown } | null;
       try {
-        metadata = JSON.parse(metadata_json);
+        metadata = JSON.parse(metadata_json) as typeof metadata;
       } catch {
         return false;
       }

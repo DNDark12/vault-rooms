@@ -155,15 +155,15 @@ export function registerRoomRoutes(app: FastifyInstance, repo: RelayRepository, 
       });
       const policyBefore = filePolicyKey(updated);
       const toggleChanged = body.blockExecutables !== undefined && body.blockExecutables !== Boolean(updated.block_executables);
-      const listChanged = blockedFileExtensions !== undefined && blockedFileExtensions !== updated.blocked_file_extensions;
+      const listChanged = blockedFileExtensions !== undefined &&
+        (blockedFileExtensions === null ? null : JSON.stringify(blockedFileExtensions)) !== updated.blocked_file_extensions;
       if (toggleChanged || listChanged) {
         // One durable write: a failure restores both fields, so members never see half of a saved policy.
         updated = await repo.durable(() => {
           let row = updated;
           if (toggleChanged) row = repo.setRoomBlockExecutables({ roomId, actorUserId: principal.userId, enabled: body.blockExecutables! });
           if (listChanged) {
-            const extensions = blockedFileExtensions === null ? null : JSON.parse(blockedFileExtensions!) as string[];
-            row = repo.setRoomBlockedFileExtensions({ roomId, actorUserId: principal.userId, extensions });
+            row = repo.setRoomBlockedFileExtensions({ roomId, actorUserId: principal.userId, extensions: blockedFileExtensions });
           }
           return row;
         });
@@ -537,10 +537,9 @@ function validateRoomBody(body: Partial<{
 }
 
 /**
- * The stored form of a requested list: undefined when unchanged, null for the built-in list (also when the request
- * names exactly that list), otherwise normalized JSON.
+ * The normalized list, undefined when unchanged or null when the request resets to or exactly matches the built-in list.
  */
-function parseBlockedFileExtensions(value: unknown): string | null | undefined {
+function parseBlockedFileExtensions(value: unknown): string[] | null | undefined {
   if (value === undefined) return undefined;
   if (value === null) return null;
   const extensions = normalizeBlockedFileExtensions(value);
@@ -554,7 +553,7 @@ function parseBlockedFileExtensions(value: unknown): string | null | undefined {
   const builtIn = [...EXECUTABLE_FILE_EXTENSIONS].sort();
   return extensions.length === builtIn.length && extensions.every((extension, index) => extension === builtIn[index])
     ? null
-    : JSON.stringify(extensions);
+    : extensions;
 }
 
 function filePolicyKey(room: RoomRow): string {
