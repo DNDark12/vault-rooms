@@ -1,8 +1,8 @@
 import { Compartment, type Extension } from "@codemirror/state";
-import type { EditorView } from "@codemirror/view";
+import { EditorView } from "@codemirror/view";
 import * as Y from "yjs";
 import { yCollab } from "y-codemirror.next";
-import type { CrdtSessionManager } from "./crdtSession.js";
+import type { CrdtSession, CrdtSessionManager } from "./crdtSession.js";
 import type { CrdtPresenceAdapter } from "./crdtPresence.js";
 
 /**
@@ -33,6 +33,7 @@ export type CrdtEditorControllerDeps = {
   getSessionManager: () => CrdtSessionManager | undefined;
   /** Resolves a vault path to its mounted CRDT room target. */
   resolveCrdtTarget: (vaultPath: string) => CrdtEditorTarget | undefined;
+  onDraftPreserved?: (relativePath: string) => void;
 };
 
 /** One currently open Markdown editor view. */
@@ -51,6 +52,12 @@ type ViewBinding = {
   ready: Promise<void>;
 };
 
+type UnblockEditorDraft = {
+  session: CrdtSession;
+  target: CrdtEditorTarget;
+  text?: string;
+};
+
 function sameTarget(a: CrdtEditorTarget | undefined, b: CrdtEditorTarget | undefined): boolean {
   return a !== undefined && b !== undefined && a.roomId === b.roomId && a.relativePath === b.relativePath;
 }
@@ -67,13 +74,20 @@ function sameTarget(a: CrdtEditorTarget | undefined, b: CrdtEditorTarget | undef
 export class CrdtEditorController {
   readonly compartment = new Compartment();
   private readonly bound = new Map<EditorView, ViewBinding>();
+  private readonly unblockDrafts = new WeakMap<EditorView, UnblockEditorDraft>();
 
   constructor(private readonly deps: CrdtEditorControllerDeps) {}
 
   /** The extension to pass to `Plugin#registerEditorExtension` - starts empty in every CM6
    *  instance; reconfigured per-view by `syncOpenViews`. */
   extension(): Extension {
-    return this.compartment.of([]);
+    return [this.compartment.of([]), EditorView.updateListener.of((update) => {
+      const draft = this.unblockDrafts.get(update.view);
+      if (!draft || !update.docChanged) return;
+      const text = update.state.doc.toString();
+      // Obsidian can reload the shared text while the draft is still waiting for the live binding.
+      if (text !== draft.session.diskText && text !== draft.session.ytext.toJSON()) draft.text = text;
+    })];
   }
 
   /** Whether this view is currently bound to a CRDT session - i.e. whether its keystrokes go straight
@@ -164,7 +178,14 @@ export class CrdtEditorController {
   }
 
   private async bindView(view: EditorView, target: CrdtEditorTarget, sessionManager: CrdtSessionManager): Promise<void> {
-    const ready = this.openSessionAndBind(view, target, sessionManager);
+    let draft = this.unblockDrafts.get(view);
+    if (!sameTarget(draft?.target, target)) {
+      const session = sessionManager.getUnblockingSession(target.roomId, target.relativePath);
+      draft = session ? { session, target } : undefined;
+      if (draft) this.unblockDrafts.set(view, draft);
+      else this.unblockDrafts.delete(view);
+    }
+    const ready = this.openSessionAndBind(view, target, sessionManager, draft);
     // Written synchronously (before the await inside openSessionAndBind's own call to ensureSession
     // yields control) so a concurrent syncOpenViews call sees this view as already
     // bound/binding-to-this-target and doesn't start a second, redundant bind for it.
@@ -182,13 +203,28 @@ export class CrdtEditorController {
     }
   }
 
-  private async openSessionAndBind(view: EditorView, target: CrdtEditorTarget, sessionManager: CrdtSessionManager): Promise<void> {
+  private async openSessionAndBind(
+    view: EditorView, target: CrdtEditorTarget, sessionManager: CrdtSessionManager, draft: UnblockEditorDraft | undefined
+  ): Promise<void> {
     // Attach only - never allocate. Binding must not create a document, because Obsidian moves the open
     // editor's file during a rename and can deliver that workspace event before the vault rename event,
     // so a creating bind pass raced the rename to its own destination path and the rename then collided
     // with the document this same device had just made (see ensureSessionIfKnown). When the document
     // isn't established yet, leave the view unbound and let the next reconcile pass pick it up.
     const session = await sessionManager.ensureSessionIfKnown(target.roomId, target.relativePath);
+    if (draft) {
+      let preserved = false;
+      while (draft.text !== undefined) {
+        const text = draft.text;
+        if (text !== session?.ytext.toJSON()) {
+          await sessionManager.preserveUnblockEditorDraft(target.roomId, target.relativePath, text);
+          preserved = true;
+        }
+        if (draft.text === text) draft.text = undefined;
+      }
+      if (this.unblockDrafts.get(view) === draft) this.unblockDrafts.delete(view);
+      if (preserved) this.deps.onDraftPreserved?.(target.relativePath);
+    }
     if (!session) {
       if (this.bound.get(view)?.target === target) {
         this.bound.delete(view);
@@ -236,6 +272,7 @@ export class CrdtEditorController {
   private unbindView(view: EditorView): void {
     const existing = this.bound.get(view);
     this.bound.delete(view);
+    this.unblockDrafts.delete(view);
     if (existing) {
       // Destroy before releasing: the facade's own teardown decides whether this was the last pane for
       // the session and therefore whether to retract presence.

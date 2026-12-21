@@ -156,7 +156,10 @@ export default class VaultRoomsPlugin extends Plugin {
   private readonly selfInflictedRenames = new Set<string>();
   private readonly crdtEditorController: CrdtEditorController = new CrdtEditorController({
     getSessionManager: () => this.crdtSessionManager ?? undefined,
-    resolveCrdtTarget: (vaultPath) => this.resolveCrdtTarget(vaultPath)
+    resolveCrdtTarget: (vaultPath) => this.resolveCrdtTarget(vaultPath),
+    onDraftPreserved: (relativePath) => {
+      new Notice(`Vault Rooms: Edits typed while "${relativePath}" was reconnecting were kept in a local conflict copy.`, 10000);
+    }
   });
   /** Getter-backed facade passed to controllers so state reads stay live without exposing the plugin's full surface. */
   private readonly ctx: PluginContext & RoomMountControllerDeps = ((self: VaultRoomsPlugin): PluginContext & RoomMountControllerDeps => ({

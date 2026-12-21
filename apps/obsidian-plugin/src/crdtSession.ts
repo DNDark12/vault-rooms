@@ -447,6 +447,16 @@ export class CrdtSessionManager implements CrdtWsBridge {
     return this.sessions.has(sessionKey(roomId, relativePath));
   }
 
+  getUnblockingSession(roomId: string, relativePath: string): CrdtSession | undefined {
+    const session = this.sessions.get(sessionKey(roomId, relativePath));
+    return session?.unblockReconcile ? session : undefined;
+  }
+
+  async preserveUnblockEditorDraft(roomId: string, relativePath: string, text: string): Promise<void> {
+    if (!this.deps.preserveRecoveredText) throw new Error("Cannot preserve the editor draft.");
+    await this.deps.preserveRecoveredText(roomId, relativePath, text, null);
+  }
+
   /** True when the relay already has a document at this path (an open session, a snapshot or an announce). */
   hasKnownDocument(roomId: string, relativePath: string): boolean {
     const key = sessionKey(roomId, relativePath);

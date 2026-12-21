@@ -63,7 +63,12 @@ class FakeDataAdapter {
   }
 }
 
-function makeManager(diskText = "", sent: SyncClientMessage[] = [], autoAckHandshake = true): CrdtSessionManager {
+function makeManager(
+  diskText = "",
+  sent: SyncClientMessage[] = [],
+  autoAckHandshake = true,
+  preserveRecoveredText?: ConstructorParameters<typeof CrdtSessionManager>[0]["preserveRecoveredText"]
+): CrdtSessionManager {
   const adapter = new FakeDataAdapter();
   const docStore = new CrdtDocStore(adapter as unknown as DataAdapter, "vault-rooms/crdt");
   let manager!: CrdtSessionManager;
@@ -84,6 +89,7 @@ function makeManager(diskText = "", sent: SyncClientMessage[] = [], autoAckHands
       }
     },
     docStore,
+    preserveRecoveredText,
     isRoomCrdtEnabled: () => true,
     readDiskText: async () => diskText,
     writeDiskText: async () => undefined,
@@ -167,6 +173,56 @@ describe("buildCrdtEditorExtension (via a real CrdtSessionManager session)", () 
 });
 
 describe("CrdtEditorController.syncOpenViews", () => {
+  it.each([false, true])("keeps text typed on reopening during unblock even if the disk reloads (copy fails once: %s)", async (copyFailsOnce) => {
+    const preserve = vi.fn<(roomId: string, relativePath: string, text: string, expectedSha256: string | null) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    const onDraftPreserved = vi.fn();
+    const manager = makeManager("shared text", [], true, preserve);
+    manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
+    const session = await manager.ensureSession("room_1", "Board.md");
+    await session.initialSync;
+    let finishRetry!: () => void;
+    session.unblockReconcile = new Promise<void>((resolve) => { finishRetry = resolve; });
+    const controller = new CrdtEditorController({
+      getSessionManager: () => manager,
+      resolveCrdtTarget: () => ({ roomId: "room_1", relativePath: "Board.md" }),
+      onDraftPreserved
+    });
+    const view = new EditorView({
+      state: EditorState.create({ doc: "last disk save", extensions: [controller.extension()] })
+    });
+    try {
+      const views = [{ vaultPath: "Rooms/Demo/Board.md", view }];
+      const binding = controller.syncOpenViews(views);
+      view.dispatch({ changes: { from: view.state.doc.length, insert: "\ntyped during retry" } });
+      // Obsidian can reload the shared text before CodeMirror attaches to the CRDT session.
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "shared text" } });
+      if (copyFailsOnce) preserve.mockRejectedValueOnce(new Error("copy failed"));
+      finishRetry();
+      if (copyFailsOnce) {
+        await expect(binding).rejects.toThrow("copy failed");
+        expect(controller.isBound(view)).toBe(false);
+        expect(onDraftPreserved).not.toHaveBeenCalled();
+        await controller.syncOpenViews(views);
+      } else {
+        await binding;
+      }
+
+      expect(preserve.mock.calls).toEqual(Array.from({ length: copyFailsOnce ? 2 : 1 }, () =>
+        ["room_1", "Board.md", "last disk save\ntyped during retry", null]));
+      expect(onDraftPreserved).toHaveBeenCalledExactlyOnceWith("Board.md");
+      expect(view.state.doc.toString()).toBe("shared text");
+      expect(session.ytext.toJSON()).toBe("shared text");
+      view.dispatch({ changes: { from: view.state.doc.length, insert: "\nlive edit" } });
+      expect(session.ytext.toJSON()).toBe("shared text\nlive edit");
+    } finally {
+      finishRetry();
+      controller.unbindAll();
+      view.destroy();
+      await manager.dispose();
+    }
+  });
+
   it("aligns a stale cold-start editor with the merged Y.Text before binding it", async () => {
     const manager = makeManager("merged CRDT text");
     manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
