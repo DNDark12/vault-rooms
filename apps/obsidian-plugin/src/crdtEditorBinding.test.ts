@@ -223,6 +223,64 @@ describe("CrdtEditorController.syncOpenViews", () => {
     }
   });
 
+  it.each([
+    { reload: "transaction", secondCopyFails: false },
+    { reload: "state replacement", secondCopyFails: false },
+    { reload: "transaction", secondCopyFails: true }
+  ])("preserves both editing bursts while waiting for unblock ($reload, copy failure: $secondCopyFails)", async ({ reload, secondCopyFails }) => {
+    const preserve = vi.fn<(roomId: string, relativePath: string, text: string, expectedSha256: string | null) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    const manager = makeManager("shared text", [], true, preserve);
+    await manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
+    const session = await manager.ensureSession("room_1", "Board.md");
+    await session.initialSync;
+    let finishRetry!: () => void;
+    session.unblockReconcile = new Promise<void>((resolve) => { finishRetry = resolve; });
+    const controller = new CrdtEditorController({
+      getSessionManager: () => manager,
+      resolveCrdtTarget: () => ({ roomId: "room_1", relativePath: "Board.md" })
+    });
+    const view = new EditorView({
+      state: EditorState.create({ doc: "last disk save", extensions: [controller.extension()] })
+    });
+    const views = [{ vaultPath: "Rooms/Demo/Board.md", view }];
+    const append = (text: string) => view.dispatch({ changes: { from: view.state.doc.length, insert: text } });
+    try {
+      const binding = controller.syncOpenViews(views);
+      append("\nfirst");
+      append(" unsaved edit");
+      if (reload === "transaction") {
+        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "shared text" } });
+      } else {
+        view.setState(EditorState.create({ doc: "shared text", extensions: [controller.extension()] }));
+      }
+      append("\nsecond unsaved edit");
+      if (secondCopyFails) preserve.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("copy failed"));
+      finishRetry();
+      if (secondCopyFails) {
+        await expect(binding).rejects.toThrow("copy failed");
+        expect(controller.isBound(view)).toBe(false);
+        await controller.syncOpenViews(views);
+      } else {
+        await binding;
+      }
+
+      const secondDraft = "shared text\nsecond unsaved edit";
+      expect(preserve.mock.calls.map(([, , text]) => text)).toEqual([
+        "last disk save\nfirst unsaved edit",
+        secondDraft,
+        ...(secondCopyFails ? [secondDraft] : [])
+      ]);
+      expect(view.state.doc.toString()).toBe("shared text");
+      expect(session.ytext.toJSON()).toBe("shared text");
+    } finally {
+      finishRetry();
+      controller.unbindAll();
+      view.destroy();
+      await manager.dispose();
+    }
+  });
+
   it("aligns a stale cold-start editor with the merged Y.Text before binding it", async () => {
     const manager = makeManager("merged CRDT text");
     manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);

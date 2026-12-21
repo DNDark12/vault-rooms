@@ -66,7 +66,7 @@ A room manager edits the room's whole list under **Manage → Sharing → Blocke
 - A live note tracked before the plugin saved document identities is first deleted with a guard at its tracked version. If live edits moved the version on, the plugin retries with the legacy request and the relay checks the tracked version against the note's own history. A refusal brings the shared note back with a notice instead of deleting a note the relay cannot identify.
 - If a room unblocks Markdown before the disk read from closing an editor completes, the session waits for that read before comparing the file with its CRDT document. A snapshot that opens the same note waits for the same reconciliation. If the disk baseline is unavailable and the texts differ, keep the disk text as a conflict copy before writing the shared text. This prevents a lagging save from deleting an edit on the relay.
 - If the file changes during every attempt to preserve it on unblock, the session waits before retrying the disk check. Its handshake and CRDT disk writes stay paused until the disk reconciliation finishes, so a missed peer update cannot overwrite the latest save before it is copied.
-- If a note is reopened while that disk check is pending, the plugin keeps any edits typed before the editor attaches to CRDT in a local conflict copy. It saves the copy before replacing the editor with the shared text and reports where the draft was kept.
+- If a note is reopened while that disk check is pending, the plugin keeps edits typed before the editor attaches to CRDT in a local conflict copy. If Obsidian reloads the note and the user types again, the plugin saves the drafts from before and after the reload in separate copies. It reports where the drafts were kept before attaching the editor to the shared text.
 
 ## Deploy and upgrade notes
 
@@ -77,7 +77,7 @@ A room manager edits the room's whole list under **Manage → Sharing → Blocke
 
 ## Verification
 
-- Full suite **1,470 tests / 107 files**, typecheck, plugin build with bundle scan, and whitespace checks pass.
+- Full suite **1,473 tests / 107 files**, typecheck, plugin build with bundle scan, and whitespace checks pass.
 - Each review fix has a regression test that failed before the fix. Removing each fix again (mutation check) makes a test fail: relay list enforcement in both write paths, plugin matching, loosened-policy detection, save payload, built-in list stored as `NULL`, atomic save, local-only protection, modal snapshot, journal ID retention, stale REST list, server switch, journal resume, and both recovery save orderings.
 - Legacy database: a copy of the QA database with both policy columns removed opens twice on the new relay. One room, 25 file records, 21 versions and 28 receipts are unchanged; the new columns read `0` and `NULL`.
 - Automated standalone and embedded upgrades use a real v0.1 SQLite archive to delete an edited original. Tests preserve a replacement at a reused name, a revival with the same file ID, and notes with missing, corrupt or foreign backups.
@@ -85,6 +85,7 @@ A room manager edits the room's whole list under **Manage → Sharing → Blocke
 - Two Obsidian 1.15.1 QA vaults on one Mac used a temporary test runner to delay the peer's disk read after its editor closed. The host removed `.md` from the room policy while that read was still pending. Both vault files and the embedded relay retained the peer edit after the read finished.
 - The same QA vaults exercised five consecutive saves while the peer was writing conflict copies. The retry kept the sixth distinct disk version before starting the handshake. The original file received the missed peer edit, and the last local save remained in its conflict copy.
 - Reopening the note on the peer during that same retry preserved text typed before Obsidian saved it in a separate local conflict copy. Both vaults and the embedded relay converged on the shared note, and the final external save also remained available in its own copy.
+- The same two Obsidian QA vaults exercised a disk reload between two sets of edits while the retry was pending. The peer kept both drafts in separate local conflict copies. The editor, both vault files and the embedded relay held the same shared text, including the peer edit caught up by the handshake.
 - Mixed Obsidian 1.15.1 and 1.12.7 on one Mac: plugin 0.2.9 replayed a journal delete with the replacement's current version, and the new relay kept that note. With a 0.2.9 relay, the new plugin held an offline Markdown delete despite a cached non-live room mode. After upgrading the host, it cleared the refused delete and downloaded the replacement.
 - The recommended production-source rules from `eslint-plugin-obsidianmd` 0.6.0 pass on TypeScript and JavaScript. Yjs `Y.Text.toJSON()` has a typed string result and delegates to the same text conversion. The temporary lint configuration applies the TypeScript project only to TypeScript paths, so both JavaScript vendor shims are parsed and checked.
 - Windows filesystem behavior and two physical machines on a real LAN remain release gates.

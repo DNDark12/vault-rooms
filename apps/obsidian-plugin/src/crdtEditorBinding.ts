@@ -1,4 +1,4 @@
-import { Compartment, type Extension } from "@codemirror/state";
+import { Compartment, type Extension, type Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import * as Y from "yjs";
 import { yCollab } from "y-codemirror.next";
@@ -55,7 +55,8 @@ type ViewBinding = {
 type UnblockEditorDraft = {
   session: CrdtSession;
   target: CrdtEditorTarget;
-  text?: string;
+  current?: Text;
+  pendingCopies: Set<string>;
 };
 
 function sameTarget(a: CrdtEditorTarget | undefined, b: CrdtEditorTarget | undefined): boolean {
@@ -85,8 +86,13 @@ export class CrdtEditorController {
       const draft = this.unblockDrafts.get(update.view);
       if (!draft || !update.docChanged) return;
       const text = update.state.doc.toString();
-      // Obsidian can reload the shared text while the draft is still waiting for the live binding.
-      if (text !== draft.session.diskText && text !== draft.session.ytext.toJSON()) draft.text = text;
+      const reloaded = text === draft.session.diskText || text === draft.session.ytext.toJSON();
+      // Keep the previous draft before a reload replaces it. A view can also reset
+      // its state without a document update, so check where the next edit started.
+      if (draft.current && (reloaded || draft.current !== update.startState.doc)) {
+        draft.pendingCopies.add(draft.current.toString());
+      }
+      draft.current = reloaded ? undefined : update.state.doc;
     })];
   }
 
@@ -181,7 +187,7 @@ export class CrdtEditorController {
     let draft = this.unblockDrafts.get(view);
     if (!sameTarget(draft?.target, target)) {
       const session = sessionManager.getUnblockingSession(target.roomId, target.relativePath);
-      draft = session ? { session, target } : undefined;
+      draft = session ? { session, target, pendingCopies: new Set() } : undefined;
       if (draft) this.unblockDrafts.set(view, draft);
       else this.unblockDrafts.delete(view);
     }
@@ -214,13 +220,19 @@ export class CrdtEditorController {
     const session = await sessionManager.ensureSessionIfKnown(target.roomId, target.relativePath);
     if (draft) {
       let preserved = false;
-      while (draft.text !== undefined) {
-        const text = draft.text;
-        if (text !== session?.ytext.toJSON()) {
-          await sessionManager.preserveUnblockEditorDraft(target.roomId, target.relativePath, text);
-          preserved = true;
+      while (draft.current || draft.pendingCopies.size > 0) {
+        if (draft.current) {
+          draft.pendingCopies.add(draft.current.toString());
+          draft.current = undefined;
         }
-        if (draft.text === text) draft.text = undefined;
+        for (const text of draft.pendingCopies) {
+          if (text !== session?.ytext.toJSON()) {
+            await sessionManager.preserveUnblockEditorDraft(target.roomId, target.relativePath, text);
+            preserved = true;
+          }
+          // Keep failed copies queued for the next bind attempt.
+          draft.pendingCopies.delete(text);
+        }
       }
       if (this.unblockDrafts.get(view) === draft) this.unblockDrafts.delete(view);
       if (preserved) this.deps.onDraftPreserved?.(target.relativePath);
