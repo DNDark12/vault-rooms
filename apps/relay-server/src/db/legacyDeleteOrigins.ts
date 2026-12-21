@@ -15,7 +15,12 @@ type LegacyArchive = {
   files: Map<string, (Origin & { deleted_at: string | null }) | null>;
 };
 
-/** Recover provenance for v0.1 notes whose later whole-file edits were audited but whose creation was not. */
+/** Records that a v0.1 note held a name it later left. A relay before 0.2.9 renamed it in place and audited
+ * only the new name, so this archive record is the only trace of the old one. */
+export const LEGACY_NAME_HELD = "file.legacy_name_held";
+
+/** Recover provenance for v0.1 notes whose later whole-file edits were audited but whose creation was not,
+ * and the names v0.1 notes held before an in-place rename. */
 export async function recordLegacyDeleteOrigins(
   db: RelayDb,
   inspectBackup: (inspect: (backup: RelayDbReader) => LegacyArchive | undefined) => Promise<LegacyArchive | undefined>
@@ -42,16 +47,32 @@ export async function recordLegacyDeleteOrigins(
           and e.action <> 'file.crdt_materialized' and e.action <> 'file.updated'
       )
   `).all() as Array<Origin & { path_key: string }>).filter(file => isCrdtEligiblePath(file.relative_path));
-  if (!files.length) return;
+  // A note whose first audit is a rename came from v0.1 and left a name only the archive records.
+  const renamedFromV01 = db.prepare(`
+    select 1 from audit_events r where r.resource_type = 'file' and r.action = 'file.renamed'
+      and not exists (
+        select 1 from audit_events c where c.resource_type = 'file' and c.resource_id = r.resource_id
+          and c.action in ('file.created', 'file.crdt_created')
+      )
+    limit 1
+  `).get();
+  // The audit-only baseline migration has already covered v0.1 notes without edits, so later startups can
+  // only add revived tombstones, which no archive matches, and today's renames leave tombstones.
+  const settle = () => db.prepare("insert into server_meta(key, value) values (?, ?)").run(migration, new Date().toISOString());
+  if (!files.length && !renamedFromV01) {
+    settle();
+    return;
+  }
 
   let backup: LegacyArchive | undefined;
   try {
     backup = await inspectBackup(readLegacyArchive);
   } catch {
-    // An unreadable archive cannot establish a file's origin.
-    return;
+    backup = undefined;
   }
+  // Without the right archive nothing is recorded, and the next start looks again: an operator may put it back.
   if (!backup || backup.ownerId !== owner.value) return;
+  const archive = backup;
 
   db.transaction(() => {
     const insert = db.prepare(`
@@ -60,7 +81,7 @@ export async function recordLegacyDeleteOrigins(
     `);
     const now = new Date().toISOString();
     for (const file of files) {
-      const archived = backup.files.get(JSON.stringify([file.room_id, file.path_key]));
+      const archived = archive.files.get(JSON.stringify([file.room_id, file.path_key]));
       if (!archived || archived.deleted_at !== null || archived.id !== file.id ||
           archived.relative_path !== file.relative_path || archived.created_at !== file.created_at ||
           !Number.isSafeInteger(archived.version) || archived.version < 1 || archived.version > file.version) continue;
@@ -68,7 +89,19 @@ export async function recordLegacyDeleteOrigins(
         roomId: file.room_id, relativePath: file.relative_path, version: archived.version
       }), now);
     }
-    db.prepare("insert into server_meta(key, value) values (?, ?)").run(migration, now);
+    const heldName = db.prepare(`
+      insert into audit_events(id, team_id, actor_type, actor_id, action, resource_type, resource_id, metadata_json, ip_address, created_at)
+      values (?, null, 'system', 'relay', '${LEGACY_NAME_HELD}', 'file', ?, ?, null, ?)
+    `);
+    const current = new Map((db.prepare("select id, room_id, path_key from files").all() as Array<{ id: string; room_id: string; path_key: string }>)
+      .map(row => [row.id, JSON.stringify([row.room_id, row.path_key])]));
+    for (const [key, archived] of archive.files) {
+      if (!archived || current.get(archived.id) === key || !Number.isSafeInteger(archived.version)) continue;
+      heldName.run(createId("aud"), archived.id, JSON.stringify({
+        roomId: (JSON.parse(key) as [string, string])[0], relativePath: archived.relative_path, version: archived.version
+      }), now);
+    }
+    settle();
   })();
 }
 

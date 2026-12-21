@@ -207,7 +207,7 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
       ensureSession,
       forgetLocalDelete,
       renameSession,
-      resumeRoom: vi.fn(),
+      resumeRoom: vi.fn().mockResolvedValue(undefined),
       isSessionOpen: vi.fn().mockReturnValue(false),
       hasKnownDocument: (_roomId: string, relativePath: string) => knownDocuments.has(relativePath)
     } as unknown as CrdtSessionManager;
@@ -438,6 +438,21 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
     expect(forgetLocalDelete).toHaveBeenCalledWith("room_1", "Shared.md");
     expect(vi.mocked(Notice).mock.calls.at(-1)?.[0]).toContain('"Shared.md" is still shared in this room');
     expect(deleteFile).not.toHaveBeenCalled();
+  });
+
+  it("retires the live document of a shared note deleted while the room blocks Markdown", () => {
+    const { internals, roomState, vaultAdapter, forgetLocalDelete } = setUp({ persistedCrdtEnabled: true });
+    roomState.blockExecutables = true;
+    roomState.blockedFileExtensions = ["md"];
+    roomState.files["Board.md"] = { serverVersion: 3, serverSha256: "s3", localSha256: "s3", dirty: false };
+
+    internals.watchMountedRoom("room_1");
+    vaultAdapter.emit({ type: "delete", path: `${roomState.mountPath}/Board.md` });
+    // Never shared, so there is no delete to hold and no document to retire.
+    vaultAdapter.emit({ type: "delete", path: `${roomState.mountPath}/Local.md` });
+
+    expect(roomState.files["Board.md"]?.localDeleted).toBe(true);
+    expect(forgetLocalDelete.mock.calls).toEqual([["room_1", "Board.md"]]);
   });
 
   it("routes to the legacy CAS lane for a non-CRDT room (visibleRooms confirms crdtEnabled: false even though a stale persisted flag says true)", () => {

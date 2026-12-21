@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { AppError, assertPortablePath, contentTypeForPath, createId, isBlockedFileType, isCrdtEligiblePath, normalizeRelativePath, portablePathKey, type ContentType, type FileIdentity } from "@vault-rooms/protocol";
 import { roomBlockedFileTypes, type CrdtOperationReceiptRow, type FileRow, type FileVersionWithContentRow, type RoomRow } from "../schema.js";
 import type { RelayDb } from "../sqlJsAdapter.js";
+import { LEGACY_NAME_HELD } from "../legacyDeleteOrigins.js";
 
 export type FileWriteResult = {
   ok: true;
@@ -85,6 +86,10 @@ export type LegacyContentReference = {
 
 /** Owns file metadata, content versions, tombstones, and file audit events. */
 export class RelayFileRepository {
+  /** Names other files held before an old in-place rename, and per room the renames whose old name is unknown;
+   *  see versionHeldByAnotherFile. */
+  private oldNameHolders?: { names: Map<string, Map<string, number>>; unknownRenames: Map<string, Array<{ fileId: string; at: number; version: number }>> };
+
   constructor(
     private readonly db: RelayDb,
     private readonly audit: (input: AuditInput) => void,
@@ -273,6 +278,13 @@ export class RelayFileRepository {
       }
       const markdown = isCrdtEligiblePath(existing.relative_path);
       const liveNote = markdown && Boolean(this.getRoom(input.roomId)?.crdt_enabled);
+      if (!input.identity && !input.receipt) {
+        // A stale request without identity may target the file that held this name before an old rename.
+        const heldByAnother = this.versionHeldByAnotherFile(existing);
+        if (heldByAnother && ((input.legacyDelete && markdown) || existing.version <= heldByAnother)) {
+          throw this.versionConflict(existing);
+        }
+      }
       const versionMatches = input.legacyDelete && markdown
         ? this.isLegacyDeleteVersion(existing, input.baseVersion, liveNote)
         : existing.version === input.baseVersion || Boolean(liveNote && input.identity);
@@ -305,7 +317,7 @@ export class RelayFileRepository {
 
     const boundaries = this.db.prepare(`
       select action, metadata_json from audit_events
-      where resource_type = 'file' and action <> 'file.crdt_materialized' and resource_id = ?
+      where resource_type = 'file' and action <> 'file.crdt_materialized' and action <> '${LEGACY_NAME_HELD}' and resource_id = ?
     `).all(file.id) as Array<{ action: string; metadata_json: string }>;
     if (baseVersion !== file.version && !liveNote) return false;
 
@@ -336,6 +348,72 @@ export class RelayFileRepository {
       }
     }
     return knownOrigin && sawLivePath;
+  }
+
+  /** Relays before 0.2.9 moved a renamed row in place. No tombstone stayed at the old name to give a later
+   * file there a higher version, and only the audit history shows that another file held it. Renames now
+   * leave tombstones, so that history is read once. A v0.1 note audited first at its new name held a name
+   * that only the `.bak-v1` archive records (see recordLegacyDeleteOrigins). Without that record, any file
+   * created in the room after such a rename may sit at its old name. Returns the highest version another
+   * file may have had at this file's name, or 0. */
+  private versionHeldByAnotherFile(file: FileRow): number {
+    if (!this.oldNameHolders) {
+      const holders = new Map<string, Map<string, number>>();
+      const unknownRenames = new Map<string, Array<{ fileId: string; at: number; version: number }>>();
+      // Write order, not timestamps: the relay's clock can step back.
+      const audits = this.db.prepare("select rowid as seq, resource_id, action, metadata_json from audit_events where resource_type = 'file' order by rowid")
+        .all() as Array<{ seq: number; resource_id: string; action: string; metadata_json: string }>;
+      const archived = new Set(audits.filter((audit) => audit.action === LEGACY_NAME_HELD).map((audit) => audit.resource_id));
+      const audited = new Set<string>();
+      for (const { seq, resource_id, action, metadata_json } of audits) {
+        const first = !audited.has(resource_id);
+        audited.add(resource_id);
+        let roomId: string;
+        let key: string;
+        let version: unknown;
+        try {
+          const metadata = JSON.parse(metadata_json) as { roomId?: unknown; relativePath?: unknown; version?: unknown };
+          if (typeof metadata?.roomId !== "string" || typeof metadata.relativePath !== "string") continue;
+          roomId = metadata.roomId;
+          key = `${roomId}\0${portablePathKey(metadata.relativePath)}`;
+          version = metadata.version;
+        } catch {
+          continue;
+        }
+        if (typeof version !== "number" || !Number.isSafeInteger(version)) continue;
+        if (first && action === "file.renamed" && !archived.has(resource_id)) {
+          unknownRenames.set(roomId, [...(unknownRenames.get(roomId) ?? []), { fileId: resource_id, at: seq, version }]);
+        }
+        const atName = holders.get(key) ?? new Map<string, number>();
+        atName.set(resource_id, Math.max(atName.get(resource_id) ?? 0, version));
+        holders.set(key, atName);
+      }
+      const files = this.db.prepare("select id, room_id, path_key from files").all() as Array<{ id: string; room_id: string; path_key: string }>;
+      const current = new Map(files.map((row) => [row.id, `${row.room_id}\0${row.path_key}`]));
+      for (const [key, atName] of holders) {
+        for (const id of atName.keys()) if (current.get(id) === key) atName.delete(id);
+        if (!atName.size) holders.delete(key);
+      }
+      this.oldNameHolders = { names: holders, unknownRenames };
+    }
+    let version = 0;
+    for (const [id, held] of this.oldNameHolders.names.get(`${file.room_id}\0${file.path_key}`) ?? []) {
+      if (id !== file.id) version = Math.max(version, held);
+    }
+    const unknownRenames = this.oldNameHolders.unknownRenames.get(file.room_id);
+    if (unknownRenames) {
+      // A file may also have been renamed onto the freed name later, so use when it arrived at its name.
+      // v0.1 rows have no create audit; they held their names before any 0.2 rename.
+      const arrival = this.db.prepare(`
+        select max(rowid) as seq from audit_events
+        where resource_type = 'file' and resource_id = ? and action in ('file.created', 'file.crdt_created', 'file.renamed')
+      `).get(file.id) as { seq: number | null } | undefined;
+      const arrived = arrival?.seq ?? 0;
+      for (const rename of unknownRenames) {
+        if (rename.fileId !== file.id && rename.at <= arrived) version = Math.max(version, rename.version);
+      }
+    }
+    return version;
   }
 
   /** Renames a CRDT file without changing its identity, epoch, or content version. */

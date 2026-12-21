@@ -601,6 +601,54 @@ describe("pending CRDT edits after a room policy change", () => {
   });
 });
 
+describe("a Markdown delete waiting to reach the relay", () => {
+  it("keeps a teammate's live edit from reopening the note until the delete settles", async () => {
+    (globalThis as unknown as { window: typeof globalThis }).window ??= globalThis;
+    const active = server();
+    const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;
+    plugin.visibleRooms = [];
+    plugin.settings = settings(active);
+    plugin.settings.mountedRooms.r = {
+      roomId: "r", serverId: active.id, mountPath: "Room", crdtEnabled: true, canPushLocalEdits: true,
+      files: { "Note.md": { serverVersion: 1, serverSha256: "previous", localSha256: "previous", dirty: false, localDeleted: true } }
+    };
+    Object.assign(plugin, {
+      syncSocket: null, syncState: "offline", crdtSessionManager: null,
+      crdtDocStore: { load: async () => null, save: async () => undefined, withRoomAccess: async (_id: string, cb: () => unknown) => cb() },
+      crdtEditorController: { unbindAll: vi.fn(), unbindTarget: vi.fn() },
+      crdtOperationJournal: { isPathProtected: () => false, markDisconnected: vi.fn() },
+      roomWatchers: new Map(), roomCoordinators: new Map(),
+      vaultAdapter: { list: async () => [], exists: async () => false, read: async () => "", write: async () => undefined },
+      serverConnectionManager: { apiFor: () => ({}) },
+      getActiveServer: () => active, activeServerIsOwnStoppedServer: () => false,
+      handleActiveEditorChanged: vi.fn(), renderOpenRoomsViews: vi.fn(), watchMountedRoom: vi.fn(),
+      saveSettings: vi.fn().mockResolvedValue(undefined)
+    });
+    await (plugin as unknown as { connectSyncSocket(): Promise<void> }).connectSyncSocket();
+    const manager = socketMocks.instances[0]!.deps.crdt as CrdtSessionManager;
+    (socketMocks.instances[0] as unknown as { sendCrdtMessage: ReturnType<typeof vi.fn> }).sendCrdtMessage.mockReturnValue(true);
+    await manager.handleRoomSnapshot("r", [{ relativePath: "Note.md", crdtEpoch: 0 }]);
+    const remote = new Y.Doc();
+    remote.getText(CRDT_TEXT_KEY).insert(0, "teammate edit");
+    const edit = {
+      type: "remote_crdt_update" as const, roomId: "r", relativePath: "Note.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(remote)).toString("base64"), updatedBy: { userId: "usr_peer", displayName: "Peer" }
+    };
+    try {
+      await manager.handleServerMessage(edit);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(manager.isSessionOpen("r", "Note.md")).toBe(false);
+      // The relay refused the delete and dropped tracking: the next edit brings the note back.
+      delete plugin.settings.mountedRooms.r!.files["Note.md"];
+      await manager.handleServerMessage(edit);
+      await vi.waitFor(() => expect(manager.isSessionOpen("r", "Note.md")).toBe(true));
+    } finally {
+      await manager.dispose();
+      remote.destroy();
+    }
+  });
+});
+
 describe("ordinary Markdown deletes and the relay's capabilities", () => {
   it("lets the sync engine check the current socket for guarded deletes", () => {
     const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;

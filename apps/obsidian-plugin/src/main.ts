@@ -1416,7 +1416,9 @@ export default class VaultRoomsPlugin extends Plugin {
 
   /** Pulls files hidden by the old policy and retries held writes. */
   private resumeUnblockedRoom(roomId: string): void {
-    this.crdtSessionManager?.resumeRoom(roomId);
+    void this.crdtSessionManager?.resumeRoom(roomId).catch((error) => {
+      console.error(`Vault Rooms: couldn't resume live notes in room ${roomId}`, error);
+    });
     this.roomCoordinators.get(roomId)?.retryPending();
     this.syncSocket?.refreshRoom(roomId);
   }
@@ -2148,7 +2150,16 @@ export default class VaultRoomsPlugin extends Plugin {
           renameHint = undefined;
         }
         if (isRoomBlockedFileType(roomState, relativePath)) {
-          if (canPushLocalEdits) coordinator.handleLocalChange(changeType, relativePath);
+          if (!canPushLocalEdits) return;
+          coordinator.handleLocalChange(changeType, relativePath);
+          // A held delete retires the note's live document like any other delete, so a teammate's edit
+          // cannot write the note back before the delete reaches the relay once the type is unblocked.
+          if (changeType === "delete" && crdtEnabled && isCrdtEligiblePath(relativePath) &&
+            getMountedFileEntry(roomState, relativePath)?.[1].localDeleted) {
+            void this.crdtSessionManager?.forgetLocalDelete(roomId, relativePath).catch((error) => {
+              console.error(`Vault Rooms: couldn't retire the live document of "${relativePath}"`, error);
+            });
+          }
           return;
         }
 
@@ -2387,6 +2398,11 @@ export default class VaultRoomsPlugin extends Plugin {
           if (room) await this.syncEngine.preserveRecoveredText(room, relativePath, text, expectedSha256, server.deviceName);
         },
         isPathProtectedByJournal: (roomId, relativePath) => this.crdtOperationJournal.isPathProtected(roomId, relativePath),
+        isLocalDeletePending: (roomId, relativePath) => {
+          const room = this.settings.mountedRooms[roomId];
+          const tracked = room ? getMountedFileEntry(room, relativePath)?.[1] : undefined;
+          return Boolean(tracked?.localDeleted && !tracked.renamedToRelativePath);
+        },
         readDiskText: (roomId, relativePath) => this.readCrdtDiskText(roomId, relativePath),
         writeDiskText: (roomId, relativePath, text) => this.writeCrdtDiskText(roomId, relativePath, text),
         renameDiskFile: (roomId, oldRelativePath, newRelativePath) => this.renameCrdtDiskFile(roomId, oldRelativePath, newRelativePath),

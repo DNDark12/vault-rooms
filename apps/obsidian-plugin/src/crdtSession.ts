@@ -65,6 +65,11 @@ export type CrdtSession = {
    *  `remote_crdt_update`/handshake merge landed in the Y.Doc while a `readDiskText` await was in
    *  flight - see that method's doc comment for the data-loss bug this closes. */
   revision: number;
+  /** Text this manager last read from or wrote to the note's file while no editor owned it; undefined when
+   *  unknown. resumeRoom compares against it to tell which side moved while the note was blocked. */
+  diskText?: string;
+  editorCloseRead?: Promise<void>;
+  unblockReconcile?: Promise<void>;
   /** Exact callback registered with Y.Doc, retained so retirement can remove it before destroy. */
   updateHandler: (update: Uint8Array, origin: unknown) => void;
   /** Resolves after the first server step2 has hydrated/reconciled this document. Editor binding
@@ -100,6 +105,9 @@ export type CrdtSessionManagerDeps = {
   /** Pending structural journal paths must not adopt a reconnect snapshot before their receipt is
    *  resolved, or an unrelated server document can overwrite the offline local note. */
   isPathProtectedByJournal?: (roomId: string, relativePath: string) => boolean;
+  /** A note this device deleted whose delete has not reached the relay yet. A teammate's live edit must not
+   *  reopen its document: materializing would write the note back, and the delete would then be dropped. */
+  isLocalDeletePending?: (roomId: string, relativePath: string) => boolean;
   /** Reads the current on-disk text for reconciliation. Returns null if the file doesn't exist
    *  locally (nothing to reconcile against yet - e.g. a brand-new remote document not yet
    *  downloaded). */
@@ -358,13 +366,76 @@ export class CrdtSessionManager implements CrdtWsBridge {
 
   /** Re-runs the handshake for a room's open sessions after its blocked file types were relaxed. Edits made
    *  while a note was blocked stay in its document unsent, and the relay holds later updates that depend on
-   *  them; the handshake's server step1 asks for exactly those. */
-  resumeRoom(roomId: string): void {
+   *  them; the handshake's server step1 asks for exactly those.
+   *
+   *  A note not open in an editor may also have been rewritten on disk while blocked. That text enters the
+   *  document first: once a remote update lands, materializing it would overwrite the disk edit. Live updates
+   *  for the note are dropped until then, and the handshake that follows brings them back. */
+  async resumeRoom(roomId: string): Promise<void> {
     if (this.disposed) return;
-    for (const session of this.sessions.values()) {
-      if (session.roomId !== roomId || this.deps.isPathProtectedByJournal?.(session.roomId, session.relativePath)) continue;
-      this.startHandshake(session);
+    const resuming = [...this.sessions.values()].filter((session) => session.roomId === roomId &&
+      !this.isPathBlocked(roomId, session.relativePath) && !this.deps.isPathProtectedByJournal?.(roomId, session.relativePath));
+    await Promise.all(resuming.map(async (session) => {
+      const key = sessionKey(roomId, session.relativePath);
+      if (session.unblockReconcile) return session.unblockReconcile;
+      if (!session.boundToEditor) {
+        session.unblockReconcile = this.resumeFromDisk(session);
+        try {
+          await session.unblockReconcile;
+        } finally {
+          session.unblockReconcile = undefined;
+        }
+      }
+      if (this.sessions.get(key) === session) this.startHandshake(session);
+    }));
+  }
+
+  /** Reads a note's disk text back after an unblock. A teammate's edit that arrived just before the block was
+   *  never written to disk, so a plain diff would send the stale file as the user deleting it. The text last
+   *  known on disk shows which side moved; when both did, the disk edit is kept as a recovered copy. */
+  private async resumeFromDisk(session: CrdtSession): Promise<void> {
+    const { roomId, relativePath } = session;
+    const key = sessionKey(roomId, relativePath);
+    const timer = this.materializeTimers.get(key);
+    if (timer !== undefined) {
+      this.cancel(timer);
+      this.materializeTimers.delete(key);
     }
+    for (let attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt++) {
+      const editorCloseRead = session.editorCloseRead;
+      if (editorCloseRead) {
+        await editorCloseRead;
+        if (session.editorCloseRead) continue;
+      }
+      if (this.disposed || this.isPathBlocked(roomId, relativePath) || this.sessions.get(key) !== session || session.boundToEditor) return;
+      const base = session.diskText;
+      const revisionBeforeRead = session.revision;
+      const diskText = await this.deps.readDiskText(roomId, relativePath);
+      if (this.disposed || this.isPathBlocked(roomId, relativePath) || this.sessions.get(key) !== session || session.boundToEditor || diskText === null) return;
+      if (session.editorCloseRead || session.revision !== revisionBeforeRead || session.diskText !== base) continue;
+      const docText = session.ytext.toJSON();
+      if (diskText === docText) {
+        session.diskText = diskText;
+      } else if (docText === base) {
+        reconcileYTextWithDiskText(session.ytext, diskText, LOCAL_ORIGIN);
+        session.diskText = diskText;
+      } else {
+        if (diskText !== base) {
+          // Without a baseline, a difference is ambiguous. Preserve the disk text before publishing the document.
+          if (!this.deps.preserveRecoveredText) return;
+          await this.deps.preserveRecoveredText(roomId, relativePath, diskText, null);
+          // The room may have blocked the type again, or the file been saved again, while the copy was written.
+          if (this.disposed || this.isPathBlocked(roomId, relativePath) || this.sessions.get(key) !== session || session.boundToEditor) return;
+          if (await this.deps.readDiskText(roomId, relativePath) !== diskText) continue;
+          if (this.disposed || this.isPathBlocked(roomId, relativePath) || this.sessions.get(key) !== session || session.boundToEditor) return;
+          if (session.editorCloseRead || session.diskText !== base) continue;
+        }
+        session.diskText = session.ytext.toJSON();
+        await this.deps.writeDiskText(roomId, relativePath, session.diskText);
+      }
+      return;
+    }
+    // Still changing after every attempt: leave the file as it is rather than guess which side moved.
   }
 
   isSessionOpen(roomId: string, relativePath: string): boolean {
@@ -448,12 +519,28 @@ export class CrdtSessionManager implements CrdtWsBridge {
   /** Marks a session as currently bound to an open CM6 editor - see CrdtSession.boundToEditor. */
   bindToEditor(roomId: string, relativePath: string): void {
     const session = this.sessions.get(sessionKey(roomId, relativePath));
-    if (session) session.boundToEditor = true;
+    if (!session) return;
+    session.boundToEditor = true;
+    // Obsidian's save owns the file from now on.
+    session.diskText = undefined;
+    session.editorCloseRead = undefined;
   }
 
   unbindFromEditor(roomId: string, relativePath: string): void {
     const session = this.sessions.get(sessionKey(roomId, relativePath));
-    if (session) session.boundToEditor = false;
+    if (!session) return;
+    session.boundToEditor = false;
+    // Obsidian's save of the editor text may still be on its way, so read what the file holds. If the save
+    // lands later it matches the document, which resumeRoom accepts as is.
+    session.diskText = undefined;
+    const key = sessionKey(roomId, relativePath);
+    const read = this.deps.readDiskText(roomId, relativePath).then((text) => {
+      if (session.editorCloseRead === read && text !== null && this.sessions.get(key) === session &&
+          !session.boundToEditor && session.diskText === undefined) session.diskText = text;
+    }, () => undefined).finally(() => {
+      if (session.editorCloseRead === read) session.editorCloseRead = undefined;
+    });
+    session.editorCloseRead = read;
   }
 
   /**
@@ -743,7 +830,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
         // reconciling here, that edit is silently dropped: it's applied to neither the doc nor
         // forwarded to the server, and a later remote update's materialize write-back would
         // overwrite disk with the doc's (stale) text, clobbering the external edit for good.
-        await this.reconcileAgainstDisk(existing, roomId, relativePath, LOCAL_ORIGIN);
+        // The snapshot can open a pending note while the unblock still owns its disk reconciliation.
+        await (existing.unblockReconcile ?? this.reconcileAgainstDisk(existing, roomId, relativePath, LOCAL_ORIGIN));
         this.assertOpenCurrent(roomId, requestedPath, requestedKey, requestedGeneration);
         this.assertOpenCurrent(roomId, relativePath, key, assignedGeneration);
         if (this.sessions.get(key) !== existing) throw new CrdtRejectedError("SESSION_INVALIDATED", "The CRDT document identity changed while opening it.");
@@ -804,6 +892,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
       ytext,
       boundToEditor: existing?.boundToEditor ?? false,
       revision: 0,
+      // After hydrating or seeding, the document holds exactly the file's text.
+      ...(diskText !== null && (persisted || created.documentCreatedNow) && !existing?.boundToEditor ? { diskText } : {}),
       updateHandler: () => undefined,
       initialSync,
       resolveInitialSync,
@@ -892,19 +982,21 @@ export class CrdtSessionManager implements CrdtWsBridge {
       await this.flushMaterialize(session);
       const revisionBeforeRead = session.revision;
       const diskText = await this.deps.readDiskText(roomId, relativePath);
-      if (this.disposed || this.isPathBlocked(roomId, relativePath) || this.sessions.get(sessionKey(roomId, relativePath)) !== session) return;
+      if (this.disposed || session.unblockReconcile || this.isPathBlocked(roomId, relativePath) || this.sessions.get(sessionKey(roomId, relativePath)) !== session) return;
       if (diskText === null) return;
       if (session.revision !== revisionBeforeRead) {
         continue;
       }
       reconcileYTextWithDiskText(session.ytext, diskText, origin);
+      session.diskText = diskText;
       return;
     }
     await this.flushMaterialize(session);
     const diskText = await this.deps.readDiskText(roomId, relativePath);
-    if (this.disposed || this.isPathBlocked(roomId, relativePath) || this.sessions.get(sessionKey(roomId, relativePath)) !== session) return;
+    if (this.disposed || session.unblockReconcile || this.isPathBlocked(roomId, relativePath) || this.sessions.get(sessionKey(roomId, relativePath)) !== session) return;
     if (diskText !== null) {
       reconcileYTextWithDiskText(session.ytext, diskText, origin);
+      session.diskText = diskText;
     }
   }
 
@@ -1130,7 +1222,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
         if (!key) return; // Not an answer to a request we're tracking (late/duplicate) - ignore.
         this.pendingHandshake.delete(message.requestId);
         const session = this.sessions.get(key);
-        if (!session || session.epoch !== message.epoch) return;
+        if (!session || session.unblockReconcile || session.epoch !== message.epoch) return;
         Y.applyUpdate(session.doc, fromBase64(message.update), REMOTE_ORIGIN);
         // Post-handshake reconcile: catches "existing doc, no persisted local state" divergence -
         // any local disk content not already captured by the pre-handshake reconcile above is
@@ -1168,7 +1260,9 @@ export class CrdtSessionManager implements CrdtWsBridge {
       case "remote_crdt_update": {
         const key = sessionKey(message.roomId, message.relativePath);
         const session = this.sessions.get(key);
+        if (session?.unblockReconcile) return;
         if (!session) {
+          if (this.deps.isLocalDeletePending?.(message.roomId, message.relativePath)) return;
           // No session yet, so this live update would be dropped and this device would not see the
           // change until the server's debounced materialization. Live receipt must not depend on the
           // editor-binding pass having run: open the session now, then apply this exact update.
@@ -1328,7 +1422,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
   }
 
   private startHandshake(session: CrdtSession): void {
-    if (this.disposed || this.roomDisposals.has(session.roomId) || this.isPathBlocked(session.roomId, session.relativePath)) return;
+    if (this.disposed || session.unblockReconcile || this.roomDisposals.has(session.roomId) || this.isPathBlocked(session.roomId, session.relativePath)) return;
     const requestId = this.createRequestId();
     this.pendingHandshake.set(requestId, sessionKey(session.roomId, session.relativePath));
     this.deps.send({
@@ -1370,7 +1464,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
     const timer = this.schedule(() => {
       this.materializeTimers.delete(key);
       if (this.disposed || this.roomDisposals.has(session.roomId) || this.isPathBlocked(session.roomId, session.relativePath) || this.sessions.get(key) !== session || session.boundToEditor) return;
-      void this.deps.writeDiskText(session.roomId, session.relativePath, session.ytext.toJSON());
+      session.diskText = session.ytext.toJSON();
+      void this.deps.writeDiskText(session.roomId, session.relativePath, session.diskText);
     }, MATERIALIZE_DEBOUNCE_MS);
     this.materializeTimers.set(key, timer);
   }
@@ -1400,7 +1495,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
     if (this.disposed || this.isPathBlocked(session.roomId, session.relativePath) || this.sessions.get(key) !== session || session.boundToEditor) {
       return;
     }
-    await this.deps.writeDiskText(session.roomId, session.relativePath, session.ytext.toJSON());
+    session.diskText = session.ytext.toJSON();
+    await this.deps.writeDiskText(session.roomId, session.relativePath, session.diskText);
   }
 
   private teardownSession(session: CrdtSession): void {

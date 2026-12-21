@@ -32,7 +32,7 @@ type RefreshInternals = {
   syncSocket: { refreshRoom: (roomId: string) => void };
   renderOpenRoomsViews: () => void;
   crdtOperationJournal: { resume: (roomId: string) => void };
-  crdtSessionManager?: { resumeRoom: (roomId: string) => void };
+  crdtSessionManager?: { resumeRoom: (roomId: string) => Promise<void> };
 };
 
 function setUp(persistedBlock: boolean, relayBlock: boolean) {
@@ -112,7 +112,7 @@ describe("a pushed Block programs and scripts change", () => {
     // The member's room list is stale: it still says the room blocks.
     const { internals, roomState, retryPending } = setUp(true, true);
     const refreshRoom = vi.fn();
-    const resumeRoom = vi.fn();
+    const resumeRoom = vi.fn().mockResolvedValue(undefined);
     internals.syncSocket = { refreshRoom };
     internals.crdtSessionManager = { resumeRoom };
     internals.renderOpenRoomsViews = vi.fn();

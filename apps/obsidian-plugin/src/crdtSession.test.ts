@@ -281,6 +281,32 @@ describe("CrdtSessionManager - first create", () => {
     expect(harness.sent.some((message) => message.type === "crdt_create")).toBe(false);
   });
 
+  it("does not reopen a note this device deleted until its delete settles, so a teammate's edit cannot write it back", async () => {
+    let deletePending = true;
+    const harness = createHarness({ isLocalDeletePending: (_roomId, relativePath) => deletePending && relativePath === "note.md" });
+    harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 2 }]);
+    const doc = new Y.Doc();
+    doc.getText(CRDT_TEXT_KEY).insert(0, "typed on the other device a moment ago");
+    const edit = {
+      type: "remote_crdt_update" as const,
+      roomId: "room_1",
+      relativePath: "note.md",
+      epoch: 2,
+      update: Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64"),
+      updatedBy: { userId: "user_2", displayName: "Teammate" }
+    };
+
+    await ack(harness, edit);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(harness.manager.isSessionOpen("room_1", "note.md")).toBe(false);
+    expect(harness.sent).toEqual([]);
+
+    // The relay refused the delete and tracking was dropped: the shared note comes back as usual.
+    deletePending = false;
+    await ack(harness, edit);
+    await vi.waitFor(() => expect(harness.manager.isSessionOpen("room_1", "note.md")).toBe(true));
+  });
+
   // Ninth hardware-testing round (2026-07-24): breaking the receive->create feedback loop. Applying an
   // announce/materialize writes the file to disk, which fires this device's own watcher "create" and
   // calls ensureSession. Without a known epoch that issued a crdt_create for a path the server already
@@ -495,6 +521,7 @@ describe("CrdtSessionManager - bidirectional handshake and outbound recovery", (
     let blocked = false;
     const harness = createHarness({ isPathBlocked: (_roomId, relativePath) => blocked && relativePath === "Board.md" });
     harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }, { relativePath: "Other.md", crdtEpoch: 0 }]);
+    harness.disk.set("room_1/Other.md", "");
     const session = await harness.manager.ensureSession("room_1", "Board.md");
     await harness.manager.ensureSession("room_1", "Other.md");
     harness.manager.bindToEditor("room_1", "Board.md");
@@ -503,13 +530,13 @@ describe("CrdtSessionManager - bidirectional handshake and outbound recovery", (
     session.doc.transact(() => session.ytext.insert(0, "typed while blocked"), null);
     expect(harness.sent.some((message) => message.type === "crdt_update")).toBe(false);
     // Still blocked: nothing to resume.
-    harness.manager.resumeRoom("room_1");
+    await harness.manager.resumeRoom("room_1");
     expect(harness.sent.filter((message) => message.type === "crdt_sync_step1").map((message) => message.relativePath)).toEqual(["Other.md"]);
 
     blocked = false;
     harness.sent.length = 0;
-    harness.manager.resumeRoom("room_1");
-    harness.manager.resumeRoom("room_2");
+    await harness.manager.resumeRoom("room_1");
+    await harness.manager.resumeRoom("room_2");
     expect(harness.sent.filter((message) => message.type === "crdt_sync_step1").map((message) => message.relativePath).sort()).toEqual(["Board.md", "Other.md"]);
     await ack(harness, {
       type: "crdt_sync_step1", roomId: "room_1", relativePath: "Board.md", epoch: 0,
@@ -519,6 +546,272 @@ describe("CrdtSessionManager - bidirectional handshake and outbound recovery", (
     const relay = new Y.Doc();
     Y.applyUpdate(relay, Buffer.from(reply.update, "base64"));
     expect(relay.getText(CRDT_TEXT_KEY).toString()).toBe("typed while blocked");
+  });
+
+  it.each([false, true])("keeps a disk edit made while blocked when the handshake brings a missed remote edit (live update during resume: %s)", async (liveUpdate) => {
+    let blocked = false;
+    const harness = createHarness({ isPathBlocked: () => blocked });
+    harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
+    harness.disk.set("room_1/Board.md", "");
+    const session = await harness.manager.ensureSession("room_1", "Board.md");
+    session.doc.transact(() => session.ytext.insert(0, "base"), null);
+    harness.disk.set("room_1/Board.md", "base");
+    const relay = new Y.Doc();
+    Y.applyUpdate(relay, Y.encodeStateAsUpdate(session.doc));
+    const initialStep1 = harness.sent.find((message) => message.type === "crdt_sync_step1") as Extract<SyncClientMessage, { type: "crdt_sync_step1" }>;
+    await ack(harness, {
+      type: "crdt_sync_step2", requestId: initialStep1.requestId, roomId: "room_1", relativePath: "Board.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(relay, Buffer.from(initialStep1.stateVector, "base64"))).toString("base64")
+    });
+    // The initial sync established a baseline before the teammate made an edit this device missed.
+    const relayBefore = Y.encodeStateVector(relay);
+    relay.getText(CRDT_TEXT_KEY).insert(0, "remote ");
+    const missed = Y.encodeStateAsUpdate(relay, relayBefore);
+
+    blocked = true;
+    harness.disk.set("room_1/Board.md", "base local");
+    blocked = false;
+    harness.sent.length = 0;
+    const resuming = harness.manager.resumeRoom("room_1");
+    if (liveUpdate) {
+      await ack(harness, {
+        type: "remote_crdt_update", roomId: "room_1", relativePath: "Board.md", epoch: 0,
+        update: Buffer.from(missed).toString("base64"), updatedBy: { userId: "usr_peer", displayName: "Peer" }
+      });
+    }
+    await resuming;
+    const step1 = harness.sent.find((message) => message.type === "crdt_sync_step1") as Extract<SyncClientMessage, { type: "crdt_sync_step1" }>;
+    await ack(harness, { type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "Board.md", epoch: 0, update: Buffer.from(missed).toString("base64") });
+
+    await vi.waitFor(() => expect(harness.disk.get("room_1/Board.md")).toBe("remote base local"));
+    expect(session.ytext.toString()).toBe("remote base local");
+    // The local half reached the relay as well.
+    for (const message of harness.sent) {
+      if (message.type === "crdt_update") Y.applyUpdate(relay, Buffer.from(message.update, "base64"));
+    }
+    expect(relay.getText(CRDT_TEXT_KEY).toString()).toBe("remote base local");
+  });
+
+  it.each([
+    { diskEdited: false, editorOpened: false },
+    { diskEdited: true, editorOpened: false },
+    { diskEdited: false, editorOpened: true }
+  ])("keeps a teammate's edit that was not yet on disk when the note was blocked (%o)", async ({ diskEdited, editorOpened }) => {
+    let blocked = false;
+    const preserveRecoveredText = vi.fn().mockResolvedValue(undefined);
+    const harness = createHarness({ isPathBlocked: () => blocked, preserveRecoveredText });
+    harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
+    harness.disk.set("room_1/Board.md", "");
+    const session = await harness.manager.ensureSession("room_1", "Board.md");
+    const relay = new Y.Doc();
+    relay.getText(CRDT_TEXT_KEY).insert(0, "base");
+    const step1 = harness.sent.find((message) => message.type === "crdt_sync_step1") as Extract<SyncClientMessage, { type: "crdt_sync_step1" }>;
+    await ack(harness, { type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "Board.md", epoch: 0, update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64") });
+    await session.initialSync;
+    expect(harness.disk.get("room_1/Board.md")).toBe("base");
+    if (editorOpened) {
+      // Open in an editor and closed again; Obsidian saved the text it showed.
+      harness.manager.bindToEditor("room_1", "Board.md");
+      harness.manager.unbindFromEditor("room_1", "Board.md");
+    }
+
+    // A teammate's edit lands just before the room blocks Markdown; its write to disk is skipped.
+    const before = Y.encodeStateVector(relay);
+    relay.getText(CRDT_TEXT_KEY).insert(0, "peer ");
+    await ack(harness, {
+      type: "remote_crdt_update", roomId: "room_1", relativePath: "Board.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(relay, before)).toString("base64"), updatedBy: { userId: "usr_peer", displayName: "Peer" }
+    });
+    blocked = true;
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(harness.disk.get("room_1/Board.md")).toBe("base");
+    if (diskEdited) harness.disk.set("room_1/Board.md", "base local");
+    blocked = false;
+    harness.sent.length = 0;
+    await harness.manager.resumeRoom("room_1");
+
+    await vi.waitFor(() => expect(harness.disk.get("room_1/Board.md")).toBe("peer base"));
+    expect(session.ytext.toString()).toBe("peer base");
+    for (const message of harness.sent) {
+      if (message.type === "crdt_update") Y.applyUpdate(relay, Buffer.from(message.update, "base64"));
+    }
+    expect(relay.getText(CRDT_TEXT_KEY).toString()).toBe("peer base");
+    // Both sides changed while blocked: the disk edit is kept next to the note, not merged blindly.
+    expect(preserveRecoveredText.mock.calls).toEqual(diskEdited ? [["room_1", "Board.md", "base local", null]] : []);
+  });
+
+  async function syncedBoard(overrides: Partial<CrdtSessionManagerDeps>) {
+    const harness = createHarness(overrides);
+    harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
+    harness.disk.set("room_1/Board.md", "");
+    const session = await harness.manager.ensureSession("room_1", "Board.md");
+    const relay = new Y.Doc();
+    relay.getText(CRDT_TEXT_KEY).insert(0, "base");
+    const step1 = harness.sent.find((message) => message.type === "crdt_sync_step1") as Extract<SyncClientMessage, { type: "crdt_sync_step1" }>;
+    await ack(harness, { type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "Board.md", epoch: 0, update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64") });
+    await session.initialSync;
+    const teammateEdit = async (text: string) => {
+      const before = Y.encodeStateVector(relay);
+      relay.getText(CRDT_TEXT_KEY).insert(0, text);
+      await ack(harness, {
+        type: "remote_crdt_update", roomId: "room_1", relativePath: "Board.md", epoch: 0,
+        update: Buffer.from(Y.encodeStateAsUpdate(relay, before)).toString("base64"), updatedBy: { userId: "usr_peer", displayName: "Peer" }
+      });
+    };
+    const relayText = () => {
+      for (const message of harness.sent) {
+        if (message.type === "crdt_update") Y.applyUpdate(relay, Buffer.from(message.update, "base64"));
+      }
+      return relay.getText(CRDT_TEXT_KEY).toString();
+    };
+    return { harness, session, teammateEdit, relayText };
+  }
+
+  it("keeps a teammate's edit when the editor closed before Obsidian saved it", async () => {
+    let blocked = false;
+    const { harness, session, teammateEdit, relayText } = await syncedBoard({ isPathBlocked: () => blocked });
+    harness.manager.bindToEditor("room_1", "Board.md");
+    await teammateEdit("peer ");
+    // Closed before Obsidian's save reached disk.
+    harness.manager.unbindFromEditor("room_1", "Board.md");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    blocked = true;
+    blocked = false;
+    await harness.manager.resumeRoom("room_1");
+    await vi.waitFor(() => expect(harness.disk.get("room_1/Board.md")).toBe("peer base"));
+    expect(session.ytext.toString()).toBe("peer base");
+    expect(relayText()).toBe("peer base");
+  });
+
+  it("waits for the editor-close disk read when Markdown is immediately unblocked", async () => {
+    let blocked = false;
+    let holdNextRead = false;
+    let diskText = "base";
+    const finishCloseRead = deferred();
+    const { harness, teammateEdit, relayText } = await syncedBoard({
+      isPathBlocked: () => blocked,
+      readDiskText: async () => {
+        const text = diskText;
+        if (holdNextRead) {
+          holdNextRead = false;
+          await finishCloseRead.promise;
+        }
+        return text;
+      },
+      writeDiskText: async (_roomId, _path, text) => {
+        diskText = text;
+      }
+    });
+    try {
+      harness.manager.bindToEditor("room_1", "Board.md");
+      await teammateEdit("peer ");
+      blocked = true;
+      holdNextRead = true;
+      harness.manager.unbindFromEditor("room_1", "Board.md");
+      blocked = false;
+      harness.sent.length = 0;
+      const resumed = harness.manager.resumeRoom("room_1");
+      const reopened = harness.manager.ensureSession("room_1", "Board.md");
+
+      // Give any unguarded disk diff, including one started by the snapshot, time to finish.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(relayText()).toBe("peer base");
+      expect(harness.sent).toEqual([]);
+      finishCloseRead.resolve();
+
+      await resumed;
+      await reopened;
+      expect(diskText).toBe("peer base");
+      expect(relayText()).toBe("peer base");
+      expect(harness.sent.map(({ type }) => type)).toEqual(["crdt_sync_step1"]);
+    } finally {
+      finishCloseRead.resolve();
+      harness.manager.dispose();
+    }
+  });
+
+  it("keeps a save made while the earlier disk edit was being copied", async () => {
+    let blocked = false;
+    const harness0 = { disk: undefined as Map<string, string> | undefined };
+    const preserveRecoveredText = vi.fn(async (_roomId: string, _path: string, text: string) => {
+      if (text === "base local") harness0.disk!.set("room_1/Board.md", "base local, saved again");
+    });
+    const { harness, session, teammateEdit, relayText } = await syncedBoard({ isPathBlocked: () => blocked, preserveRecoveredText });
+    harness0.disk = harness.disk;
+    await teammateEdit("peer ");
+    blocked = true;
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    harness.disk.set("room_1/Board.md", "base local");
+    blocked = false;
+    await harness.manager.resumeRoom("room_1");
+    expect(preserveRecoveredText.mock.calls.map((call) => call[2])).toEqual(["base local", "base local, saved again"]);
+    expect(harness.disk.get("room_1/Board.md")).toBe("peer base");
+    expect(session.ytext.toString()).toBe("peer base");
+    expect(relayText()).toBe("peer base");
+  });
+
+  it("does not write the note back when its type is blocked again while the disk edit is being kept", async () => {
+    let blocked = false;
+    const preserveRecoveredText = vi.fn(async () => { blocked = true; });
+    const harness = createHarness({ isPathBlocked: () => blocked, preserveRecoveredText });
+    harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
+    harness.disk.set("room_1/Board.md", "");
+    const session = await harness.manager.ensureSession("room_1", "Board.md");
+    const relay = new Y.Doc();
+    relay.getText(CRDT_TEXT_KEY).insert(0, "base");
+    const step1 = harness.sent.find((message) => message.type === "crdt_sync_step1") as Extract<SyncClientMessage, { type: "crdt_sync_step1" }>;
+    await ack(harness, { type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "Board.md", epoch: 0, update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64") });
+    await session.initialSync;
+    const before = Y.encodeStateVector(relay);
+    relay.getText(CRDT_TEXT_KEY).insert(0, "peer ");
+    await ack(harness, {
+      type: "remote_crdt_update", roomId: "room_1", relativePath: "Board.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(relay, before)).toString("base64"), updatedBy: { userId: "usr_peer", displayName: "Peer" }
+    });
+    blocked = true;
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    harness.disk.set("room_1/Board.md", "base local");
+    blocked = false;
+    await harness.manager.resumeRoom("room_1");
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(preserveRecoveredText).toHaveBeenCalledOnce();
+    expect(harness.disk.get("room_1/Board.md")).toBe("base local");
+  });
+
+  it("keeps a note deleted while blocked off disk after unblock, even when a teammate's edit arrives first", async () => {
+    let blocked = false;
+    let deletePending = false;
+    const harness = createHarness({
+      isPathBlocked: () => blocked,
+      isLocalDeletePending: (_roomId, relativePath) => deletePending && relativePath === "Gone.md"
+    });
+    harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "Gone.md", crdtEpoch: 0 }, { relativePath: "Kept.md", crdtEpoch: 0 }]);
+    harness.disk.set("room_1/Gone.md", "");
+    harness.disk.set("room_1/Kept.md", "kept");
+    const gone = await harness.manager.ensureSession("room_1", "Gone.md");
+    await harness.manager.ensureSession("room_1", "Kept.md");
+    gone.doc.transact(() => gone.ytext.insert(0, "base"), null);
+    const relay = new Y.Doc();
+    Y.applyUpdate(relay, Y.encodeStateAsUpdate(gone.doc));
+    relay.getText(CRDT_TEXT_KEY).insert(0, "peer ");
+
+    blocked = true;
+    // As the plugin does for a held delete: the delete waits for the REST retry, the document retires now.
+    harness.disk.delete("room_1/Gone.md");
+    deletePending = true;
+    await harness.manager.forgetLocalDelete("room_1", "Gone.md");
+    blocked = false;
+    harness.sent.length = 0;
+    await harness.manager.resumeRoom("room_1");
+    await ack(harness, {
+      type: "remote_crdt_update", roomId: "room_1", relativePath: "Gone.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64"), updatedBy: { userId: "usr_peer", displayName: "Peer" }
+    });
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const step1s = harness.sent.filter((message) => message.type === "crdt_sync_step1") as Array<Extract<SyncClientMessage, { type: "crdt_sync_step1" }>>;
+    expect(step1s.map((message) => message.relativePath)).toEqual(["Kept.md"]);
+    expect(harness.manager.isSessionOpen("room_1", "Gone.md")).toBe(false);
+    expect(harness.disk.has("room_1/Gone.md")).toBe(false);
   });
 
   it("does not reconnect-handshake a live session whose old path is protected by the operation journal", async () => {

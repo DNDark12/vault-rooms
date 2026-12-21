@@ -259,7 +259,9 @@ Vault Rooms never grants permission to run someone else's plugin code.
   `*.excalidraw.md` - re-uploads on rename.
 - Offline create/rename replay covers CRDT Markdown notes only. Other file types still reconcile the ordinary way
   on reconnect, which for a rename means a re-upload under the new name.
-- Device tokens are stored unencrypted in Obsidian's plugin data. A lost device can be revoked on its own.
+- Device tokens are kept in Obsidian's secret storage where available (Obsidian 1.11.4 and later), outside the
+  vault folder but not encrypted by Vault Rooms. Without it they stay in the plugin's `data.json`. A lost device
+  can be revoked on its own.
 - Single-host topology: whoever hosts must stay running. If their machine sleeps, sync stops for everyone.
 - No clustering, and not built for load-balancing - one process, one database. Fine for a small team editing
   occasionally, not for a write-heavy workload.

@@ -111,8 +111,17 @@ per-path ACL checks.
   `.bak-v1` archive. Missing or unverifiable archive evidence leaves the legacy delete refused.
   Guarded requests without an identity must match the tracked version. When that fails for a live note
   tracked before the plugin saved identities, the plugin retries with the legacy request, so the relay's
-  history check decides. Notes whose history starts after their creation (v0.1 rows edited under 0.2) get
-  no baseline, because a note revived at a reused name has the same history. The plugin sends ordinary Markdown
+  history check decides. The audit log alone gives no baseline to a note whose history starts after its
+  creation, because a note revived at a reused name has the same history; only the `.bak-v1` evidence
+  above can. Relays before 0.2.9 moved a renamed note in place and left no tombstone at the old name, so a
+  note created there later can have the version a stale device still tracks. The relay reads its audit log
+  once to find names that another file held. At those names, it refuses a delete without an identity unless
+  the current note's version is past the previous holder's, and it always refuses the legacy request there.
+  A v0.1 note renamed that way has no audit at its old name; the `.bak-v1` archive supplies it. Without the
+  archive, every note that arrived at its name after that rename, by creation or by rename, is treated as
+  possibly at the old name. The order comes from the audit log's write order, not timestamps. A
+  missing or foreign archive is looked for again on every start.
+  The plugin sends ordinary Markdown
   deletes only after the relay's hello reports `guardedMarkdownDeletes`. Until then, deletes stay pending in
   every room because the saved live-editing mode may be stale. The plugin retries after a room snapshot.
 - **A journal entry names files, and is not encrypted at rest.** See "Token storage" below - the same `data.json`
