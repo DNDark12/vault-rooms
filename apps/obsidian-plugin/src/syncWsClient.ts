@@ -1,7 +1,15 @@
-import { PRODUCT_VERSION, portablePathKey, type SyncClientMessage, type SyncServerMessage } from "@vault-rooms/protocol";
+import {
+  decodeRawFileFrame,
+  PRODUCT_VERSION,
+  portablePathKey,
+  type RawFileFrameMetadata,
+  type SyncClientMessage,
+  type SyncServerMessage
+} from "@vault-rooms/protocol";
 import { WebSocket as NodeWebSocket } from "ws";
 import { requestUrlWithTimeout, type RelayApiClient } from "./apiClient.js";
 import type { CrdtWsBridge } from "./crdtSession.js";
+import { RAW_WS_MAX_PAYLOAD_BYTES, RawBinaryCapability } from "./rawBinaryCapability.js";
 import {
   assertPinMaterial,
   InvalidPinMaterialError,
@@ -10,8 +18,8 @@ import {
 } from "./pinnedTransport.js";
 import { certDerBase64UrlToPem } from "vault-rooms-relay/embedded-core";
 import type { ServerConnection } from "./settings.js";
-import type { MountedRoomState } from "./syncClient.js";
-import { collisionRecoveryPaths, completePathRecovery, getMountedFileEntry, rememberSyncedFileIdentity, isMountedPathBlocked, updatePathCollisionKeys, VaultSyncEngine } from "./syncClient.js";
+import type { MountedRoomState, RemoteFileContent } from "./syncClient.js";
+import { collisionRecoveryPaths, completePathRecovery, getMountedFileEntry, rememberSyncedFileIdentity, isMountedPathBlocked, isRoomBlockedFileType, pullRemoteFile, updatePathCollisionKeys, VaultSyncEngine } from "./syncClient.js";
 
 export type SyncConnectionState = "connected" | "connecting" | "offline";
 
@@ -58,12 +66,22 @@ export type RoomSyncSocketDeps = {
   onRoomFilePolicyChanged?: (roomId: string, blockExecutables: boolean, blockedFileExtensions: string[] | undefined) => void;
   /** Bridges CRDT messages and reconnect handshakes. */
   crdt?: CrdtWsBridge;
+  /** Per-server raw binary state shared with the API clients; a private one is used when absent. */
+  rawBinaryCapability?: RawBinaryCapability;
 };
 
 const MIN_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const HEALTH_PROBE_TIMEOUT_MS = 2500;
 const HELLO_ACK_TIMEOUT_MS = 10_000;
+
+/** Answers to a pull that say this device may not have the file, or that it is gone. Neither is a delete event. */
+const UNREADABLE_FILE_CODES: ReadonlySet<unknown> = new Set(["PERMISSION_DENIED", "NOT_FOUND", "FILE_DELETED"]);
+
+type AvailableRevision = Omit<RawFileFrameMetadata, "type">;
+
+/** A download for `remote_file_available` that has not been applied yet. `live`: the file was synced here when it started. */
+type StagedPull = { version: number; live: boolean };
 
 /**
  * Keeps a live WebSocket connection to the relay's /sync endpoint so remote edits made by
@@ -88,10 +106,24 @@ export class RoomSyncSocket {
   private guardedJournalDeletes = false;
   private guardedMarkdownDeletes = false;
 
+  private readonly rawBinaryCapability: RawBinaryCapability;
+  private rawBinaryGeneration: number;
+  /** This connection's `hello_ok` agreed to raw frames. Unlike the capability, only the connection's end takes it back. */
+  private rawBinaryNegotiated = false;
+  /** Newest unfinished pull per room and portable path. A pull that is no longer in here must not be applied. */
+  private readonly stagedPulls = new Map<string, Map<string, StagedPull>>();
+  /** Rooms whose snapshot was asked for because a revision was lost on the way, and has not arrived yet. */
+  private readonly recoveringRooms = new Set<string>();
+  /** Per room, the paused names (as portable keys) that a snapshot has already been asked for because their file changed. */
+  private readonly retriedPausedNames = new Map<string, Set<string>>();
+
   constructor(
     private readonly server: ServerConnection,
     private readonly deps: RoomSyncSocketDeps
-  ) {}
+  ) {
+    this.rawBinaryCapability = deps.rawBinaryCapability ?? new RawBinaryCapability(server.id);
+    this.rawBinaryGeneration = this.rawBinaryCapability.generation();
+  }
 
   /** False until hello_ok says the relay accepts `guard` on POST files/delete. */
   supportsGuardedJournalDeletes(): boolean {
@@ -144,7 +176,18 @@ export class RoomSyncSocket {
     this.crdtOperationReceiptsSupported = false;
     this.guardedJournalDeletes = false;
     this.guardedMarkdownDeletes = false;
+    this.resetRawBinary();
     this.setState("offline");
+  }
+
+  /** Forgets the negotiation and everything still pending from it; the next `hello_ok` starts over. */
+  private resetRawBinary(): number {
+    this.rawBinaryNegotiated = false;
+    this.stagedPulls.clear();
+    this.recoveringRooms.clear();
+    this.retriedPausedNames.clear();
+    this.rawBinaryGeneration = this.rawBinaryCapability.invalidate();
+    return this.rawBinaryGeneration;
   }
 
   subscribe(roomId: string): void {
@@ -165,6 +208,10 @@ export class RoomSyncSocket {
   }
 
   unsubscribe(roomId: string): void {
+    // Deletes are missed from here on, so a download still under way may name a file that is gone by the
+    // time the room is mounted again.
+    this.stagedPulls.delete(roomId);
+    this.retriedPausedNames.delete(roomId);
     if (!this.desiredSubscriptions.delete(roomId)) {
       return;
     }
@@ -224,6 +271,8 @@ export class RoomSyncSocket {
       return;
     }
     this.socket = socket;
+    // A new socket is a new negotiation: drop what the previous one (or an older list response) said.
+    const rawBinaryGeneration = this.resetRawBinary();
     let messageChain: Promise<void> = Promise.resolve();
     socket.addEventListener("open", () => {
       if (!this.isCurrentSocket(socket, generation)) return;
@@ -240,7 +289,10 @@ export class RoomSyncSocket {
         // extendedBinarySync (2026-08-03 sync-widening): this build understands the default-to-
         // binary rule (@vault-rooms/protocol's isEligibleBinaryPath), so it's safe to receive fanout
         // and room_snapshot entries for any path, not just the pre-widening whitelist.
-        capabilities: { crdt: true, presence: true, extendedBinarySync: true, portablePaths: true }
+        // rawBinarySyncV1: this build can receive raw binary frames and remote_file_available notices.
+        capabilities: { crdt: true, presence: true, extendedBinarySync: true, portablePaths: true, rawBinarySyncV1: true },
+        // Largest file body this build accepts in one raw frame; the relay announces a larger file instead of sending it.
+        rawBinaryMaxPayloadBytes: RAW_WS_MAX_PAYLOAD_BYTES
       });
       this.clearHelloAckTimer();
       this.helloAckTimer = window.setTimeout(() => {
@@ -254,7 +306,15 @@ export class RoomSyncSocket {
       messageChain = messageChain
         .then(async () => {
           if (this.isCurrentSocket(socket, generation)) {
-            await this.handleMessage(String(event.data));
+            const data: unknown = event.data;
+            if (data instanceof ArrayBuffer) {
+              await this.handleBinaryMessage(new Uint8Array(data), rawBinaryGeneration);
+            } else if (ArrayBuffer.isView(data)) {
+              // The pinned Node socket delivers a Buffer, which may be a view into a larger one.
+              await this.handleBinaryMessage(new Uint8Array(data.buffer, data.byteOffset, data.byteLength), rawBinaryGeneration);
+            } else {
+              await this.handleMessage(String(data));
+            }
           }
         })
         .catch((error: unknown) => {
@@ -270,6 +330,8 @@ export class RoomSyncSocket {
       this.crdtOperationReceiptsSupported = false;
       this.guardedJournalDeletes = false;
       this.guardedMarkdownDeletes = false;
+      // The negotiation died with the socket; raw transfer must stay off until the next hello_ok.
+      this.resetRawBinary();
       // Announced here, not only from `setState`, because several paths below leave the state alone: the
       // pinned-transport branch returns early to let its classifier decide, and its `retry`/`normal`
       // decisions reopen the socket without ever leaving `"connected"`. The socket is gone either way, so
@@ -386,6 +448,11 @@ export class RoomSyncSocket {
         this.crdtOperationReceiptsSupported = message.capabilities?.crdtOperationReceipts === true;
         this.guardedJournalDeletes = message.capabilities?.guardedJournalDeletes === true;
         this.guardedMarkdownDeletes = message.capabilities?.guardedMarkdownDeletes === true;
+        this.rawBinaryNegotiated = message.capabilities?.rawBinarySyncV1 === true;
+        this.rawBinaryCapability.setFromHello(this.rawBinaryGeneration, {
+          rawBinarySyncV1: this.rawBinaryNegotiated,
+          ...(message.capabilities?.maxFileBytes !== undefined ? { maxFileBytes: message.capabilities.maxFileBytes } : {})
+        });
         this.setState("connected");
         this.deps.onHelloOk?.();
         if (this.server.securityMode === "plain" && !this.upgradeProbeRequested) {
@@ -424,54 +491,54 @@ export class RoomSyncSocket {
         // reconciliation below - independent concerns over the same message, same as how a CRDT-
         // eligible file's entry still also participates in ordinary CAS-lane bookkeeping until a
         // session actually opens for it.
+        this.recoveringRooms.delete(message.roomId);
+        const isSameConnection = this.connectionCheck();
+        let finished = true;
         await this.enqueueRemoteApply(async () => {
           const room = this.deps.getMountedRoom(message.roomId);
           if (!room) return;
+          // Tracking may change hands while this waits: after an unmount or on a new connection, edits go
+          // unwatched until that mount or its own snapshot has looked at them.
+          const isCurrent = () => isSameConnection() && this.deps.getMountedRoom(message.roomId) === room;
+          if (!isCurrent()) {
+            finished = false;
+            return;
+          }
           const previousPaths = collisionRecoveryPaths(room);
           const previousCollisions = new Set(previousPaths.map(portablePathKey));
           updatePathCollisionKeys(room, message.files);
           await this.deps.crdt?.handleRoomSnapshot(message.roomId, message.files, previousPaths);
-          await this.reconcileSnapshot(message.roomId, message.files, previousCollisions);
+          finished = await this.reconcileSnapshot(room, message.files, previousCollisions, isCurrent);
         });
-        this.deps.onRoomSnapshotApplied?.(message.roomId, this.crdtOperationReceiptsSupported);
+        if (finished) this.deps.onRoomSnapshotApplied?.(message.roomId, this.crdtOperationReceiptsSupported);
         return;
       }
       case "remote_file_change": {
-        await this.enqueueRemoteApply(async () => {
-          const room = this.deps.getMountedRoom(message.roomId);
-          if (!room || isMountedPathBlocked(room, message.relativePath)) return;
-          if (this.deps.isCrdtPathProtected?.(message.roomId, message.relativePath)) return;
-          // An open CRDT session owns the path; otherwise apply the materialized fallback.
-          // Record the document's epoch BEFORE writing anything to disk. That write makes this
-          // device's own vault watcher fire a local "create"/"modify", which calls ensureSession -
-          // and without a known epoch that would crdt_create a path the server already has a document
-          // at. Once collisions auto-renamed instead of failing, each such collision produced a fresh
-          // suffixed name that gets announced back, escalating without bound.
-          if (message.crdtEpoch !== undefined) {
-            this.deps.crdt?.registerKnownEpoch(message.roomId, message.relativePath, message.crdtEpoch);
-          }
-          if (this.deps.crdt?.isSessionOpen(message.roomId, message.relativePath)) {
-            if (rememberSyncedFileIdentity(getMountedFileEntry(room, message.relativePath)?.[1], message)) this.deps.onApplied();
-            return;
-          }
-          await this.deps.syncEngine.applyRemoteChange(
-            room,
-            {
-              relativePath: message.relativePath,
-              version: message.version,
-              sha256: message.sha256,
-              content: message.content,
-              contentEncoding: message.contentEncoding,
-              ...(message.fileIdentity && { fileIdentity: message.fileIdentity })
-            },
-            message.updatedBy.displayName
-          );
-          this.deps.onApplied();
-        });
+        const { roomId, relativePath, version, sha256, content, contentEncoding, fileIdentity, updatedBy, crdtEpoch } = message;
+        await this.enqueueRemoteApply(() =>
+          this.applyRevision(
+            roomId,
+            { relativePath, version, sha256, content, contentEncoding, ...(fileIdentity && { fileIdentity }) },
+            updatedBy.displayName,
+            crdtEpoch
+          )
+        );
+        return;
+      }
+      case "remote_file_available": {
+        // Before hello_ok, or without the capability, a relay has no business sending these.
+        if (this.rawBinaryNegotiated) await this.stageAvailableRevision(message);
+        return;
+      }
+      case "file_change_rejected": {
+        // This client uploads over HTTP, so only a subscribe request is answered this way. No snapshot follows.
+        this.recoveringRooms.clear();
+        this.retriedPausedNames.clear();
         return;
       }
       case "remote_file_delete": {
         await this.enqueueRemoteApply(async () => {
+          this.supersedeStagedPull(message.roomId, message.relativePath, message.version);
           const room = this.deps.getMountedRoom(message.roomId);
           if (!room || isMountedPathBlocked(room, message.relativePath)) return;
           if (this.deps.isCrdtPathProtected?.(message.roomId, message.relativePath)) {
@@ -556,6 +623,160 @@ export class RoomSyncSocket {
     }
   }
 
+  /** Handles one raw file frame. `generation` is the raw binary generation of the socket that received it. */
+  private async handleBinaryMessage(frame: Uint8Array, generation: number): Promise<void> {
+    if (!this.rawBinaryNegotiated || generation !== this.rawBinaryGeneration) return;
+    const relayLimit = Math.min(RAW_WS_MAX_PAYLOAD_BYTES, this.rawBinaryCapability.relayMaxFileBytes() ?? RAW_WS_MAX_PAYLOAD_BYTES);
+    let decoded = decodeRawFileFrame(frame, { maxBodyBytes: relayLimit });
+    // Above only the limit the relay announced: the metadata still names a revision to pull.
+    const overRelayLimit = !decoded.ok && decoded.reason === "body_too_large";
+    if (overRelayLimit) decoded = decodeRawFileFrame(frame, { maxBodyBytes: RAW_WS_MAX_PAYLOAD_BYTES });
+    if (!decoded.ok) {
+      // A failed frame names no room that can be trusted, and any subscribed room may have lost a revision.
+      console.warn(`Vault Rooms: received a damaged file message (${decoded.reason}); checking the shared rooms again.`);
+      for (const roomId of this.desiredSubscriptions) this.recoverLostFrame(roomId);
+      return;
+    }
+    const { metadata, bytes } = decoded;
+    if (!this.rawBinaryCapability.wsEnabled(generation)) {
+      // An HTTP pull found that raw support is gone, while the relay keeps sending frames on this socket.
+      this.recoverLostFrame(metadata.roomId);
+      return;
+    }
+    if (overRelayLimit) {
+      await this.stageAvailableRevision(metadata);
+      return;
+    }
+    const isSameConnection = this.connectionCheck();
+    const { roomId, relativePath, version, sha256, updatedBy } = metadata;
+    await this.enqueueRemoteApply(async () => {
+      if (isSameConnection()) await this.applyRevision(roomId, { relativePath, version, sha256, bytes }, updatedBy.displayName);
+    });
+  }
+
+  /**
+   * Asks for the room's full snapshot, which pulls what a frame or an announced download failed to deliver. The
+   * relay builds a snapshot after every revision it sent before it, so one open request per room covers all of
+   * them. A file that fails again while a snapshot is applied is only logged, so this cannot repeat itself.
+   */
+  private recoverLostFrame(roomId: string): void {
+    // A room that is still mounting is not subscribed; its own subscription brings a snapshot.
+    if (!this.desiredSubscriptions.has(roomId) || this.recoveringRooms.has(roomId)) return;
+    this.recoveringRooms.add(roomId);
+    this.refreshRoom(roomId);
+  }
+
+  /**
+   * Asks for one more snapshot when the file of a paused name changed while the last snapshot downloaded it: the
+   * live change that followed was ignored because of the pause. Each name counts once until a snapshot needs no
+   * further one, so a file that changes on every attempt cannot keep the requests going. This does not join a
+   * request made by `recoverLostFrame`, whose snapshot may be older than the change.
+   */
+  private retryPausedNames(roomId: string, changedKeys: string[]): void {
+    const retried = this.retriedPausedNames.get(roomId) ?? new Set<string>();
+    const pending = changedKeys.filter((key) => !retried.has(key));
+    if (pending.length === 0) {
+      this.retriedPausedNames.delete(roomId);
+      return;
+    }
+    this.retriedPausedNames.set(roomId, new Set([...retried, ...pending]));
+    this.refreshRoom(roomId);
+  }
+
+  /** Remembers the connection in use now; the result tells whether it still is. */
+  private connectionCheck(): () => boolean {
+    const generation = this.socketGeneration;
+    const socket = this.socket;
+    return () => generation === this.socketGeneration && socket === this.socket;
+  }
+
+  /** True when snapshots and live changes must leave this path alone. */
+  private isPathOffLimits(room: MountedRoomState, relativePath: string, recovering = false): boolean {
+    return isMountedPathBlocked(room, relativePath, recovering) || Boolean(this.deps.isCrdtPathProtected?.(room.roomId, relativePath));
+  }
+
+  /** Applies one received revision by the rules of a live change, whichever encoding carried it. Runs on the remote apply chain. */
+  private async applyRevision(roomId: string, remote: RemoteFileContent, author: string, crdtEpoch?: number): Promise<void> {
+    this.supersedeStagedPull(roomId, remote.relativePath, remote.version);
+    const room = this.deps.getMountedRoom(roomId);
+    if (!room || this.isPathOffLimits(room, remote.relativePath)) return;
+    // An open CRDT session owns the path; otherwise apply the materialized fallback.
+    // Record the document's epoch BEFORE writing anything to disk. That write makes this
+    // device's own vault watcher fire a local "create"/"modify", which calls ensureSession -
+    // and without a known epoch that would crdt_create a path the server already has a document
+    // at. Once collisions auto-renamed instead of failing, each such collision produced a fresh
+    // suffixed name that gets announced back, escalating without bound.
+    if (crdtEpoch !== undefined) {
+      this.deps.crdt?.registerKnownEpoch(roomId, remote.relativePath, crdtEpoch);
+    }
+    if (this.deps.crdt?.isSessionOpen(roomId, remote.relativePath)) {
+      if (rememberSyncedFileIdentity(getMountedFileEntry(room, remote.relativePath)?.[1], remote)) this.deps.onApplied();
+      return;
+    }
+    await this.deps.syncEngine.applyRemoteChange(room, remote, author);
+    this.deps.onApplied();
+  }
+
+  /** Starts the download of one announced revision. The apply chain only decides on it and never waits for it. */
+  private async stageAvailableRevision(revision: AvailableRevision): Promise<void> {
+    const { roomId, relativePath, version } = revision;
+    const isSameConnection = this.connectionCheck();
+    await this.enqueueRemoteApply(async () => {
+      // While a room mounts it is unsubscribed and has no watcher yet. A download started now could end in that
+      // time and overwrite an unnoticed edit; the snapshot after the mount brings this revision instead.
+      if (!this.desiredSubscriptions.has(roomId)) return;
+      const room = this.deps.getMountedRoom(roomId);
+      if (!room || !isSameConnection() || this.isPathOffLimits(room, relativePath) || isRoomBlockedFileType(room, relativePath)) return;
+      if (this.deps.crdt?.isSessionOpen(roomId, relativePath)) return;
+      const local = getMountedFileEntry(room, relativePath)?.[1];
+      if (local && local.serverVersion >= version) return;
+      let pulls = this.stagedPulls.get(roomId);
+      if (!pulls) this.stagedPulls.set(roomId, (pulls = new Map<string, StagedPull>()));
+      const key = portablePathKey(relativePath);
+      const underWay = pulls.get(key);
+      if (underWay && underWay.version >= version) return;
+      const pull: StagedPull = { version, live: local !== undefined && local.serverSha256 !== null };
+      pulls.set(key, pull);
+      void this.pullAvailableRevision(room, revision, pull, () => isSameConnection() && this.deps.getMountedRoom(roomId) === room);
+    });
+  }
+
+  private async pullAvailableRevision(room: MountedRoomState, revision: AvailableRevision, pull: StagedPull, isCurrent: () => boolean): Promise<void> {
+    const { roomId, relativePath, updatedBy } = revision;
+    const key = portablePathKey(relativePath);
+    const isNewest = () => this.stagedPulls.get(roomId)?.get(key) === pull;
+    try {
+      const api = this.deps.getApi();
+      const content = await pullRemoteFile(api, room, revision, api.rawBinary?.capability.generation() ?? 0);
+      // A revision that moved on is followed by its own message.
+      if (content === "retry_later") return;
+      if (content === "check_failed") {
+        if (isCurrent() && isNewest()) this.recoverLostFrame(roomId);
+        return;
+      }
+      await this.enqueueRemoteApply(async () => {
+        if (!isCurrent() || !isNewest()) return;
+        // Tracking of a synced file that disappeared means this device deleted or renamed the file while it downloaded.
+        if (pull.live && !getMountedFileEntry(room, relativePath)) return;
+        await this.applyRevision(roomId, content, updatedBy.displayName);
+      });
+    } catch (error) {
+      if (!isCurrent() || UNREADABLE_FILE_CODES.has((error as { code?: unknown } | null)?.code)) return;
+      console.error(`Vault Rooms: failed to download "${relativePath}"`, toError(error));
+      if (isNewest()) this.recoverLostFrame(roomId);
+    } finally {
+      if (isNewest()) this.stagedPulls.get(roomId)?.delete(key);
+    }
+  }
+
+  /** Drops a download that the given revision or tombstone has made obsolete, even if tracking forgets the latter. */
+  private supersedeStagedPull(roomId: string, relativePath: string, version: number): void {
+    const pulls = this.stagedPulls.get(roomId);
+    const key = portablePathKey(relativePath);
+    const pull = pulls?.get(key);
+    if (pull && pull.version <= version) pulls?.delete(key);
+  }
+
   /** Passthrough for the CRDT session bridge to send client->server CRDT-lane messages through
    *  this socket's normal send() (which already guards on OPEN readyState) - kept as its own method
    *  rather than exposing send() itself, since send() is otherwise private implementation detail. */
@@ -573,26 +794,29 @@ export class RoomSyncSocket {
     return execution;
   }
 
+  /** Returns false when it stopped early because `isCurrent` no longer holds: the mount or the connection is gone. */
   private async reconcileSnapshot(
-    roomId: string,
+    room: MountedRoomState,
     files: Extract<SyncServerMessage, { type: "room_snapshot" }>["files"],
-    previousCollisions = new Set<string>()
-  ): Promise<void> {
-    const room = this.deps.getMountedRoom(roomId);
-    if (!room) {
-      return;
-    }
+    previousCollisions: Set<string>,
+    isCurrent: () => boolean
+  ): Promise<boolean> {
+    const { roomId } = room;
     const api = this.deps.getApi();
+    const generation = api.rawBinary?.capability.generation() ?? 0;
     let changed = previousCollisions.size !== (room.pathCollisionKeys?.length ?? 0) ||
       (room.pathCollisionKeys ?? []).some((key) => !previousCollisions.has(key));
     const liveKeys = new Set(files.filter((file) => !file.deleted).map((file) => portablePathKey(file.relativePath)));
+    const changedPausedKeys: string[] = [];
     for (const file of files) {
+      if (!isCurrent()) break;
       if (file.deleted && liveKeys.has(portablePathKey(file.relativePath))) continue;
       try {
         const recovering = previousCollisions.has(portablePathKey(file.relativePath));
         if (isMountedPathBlocked(room, file.relativePath, recovering)) continue;
         if (recovering) {
           await this.deps.syncEngine.preserveRecoveredLocalFile(room, file, this.server.deviceName);
+          if (!isCurrent()) break;
         }
         if (this.deps.isCrdtPathProtected?.(roomId, file.relativePath)) {
           continue;
@@ -605,6 +829,7 @@ export class RoomSyncSocket {
           continue;
         }
         if (file.deleted) {
+          this.supersedeStagedPull(roomId, file.relativePath, file.version);
           if (local && local.serverSha256 !== null) {
             await this.deps.syncEngine.applyRemoteDelete(room, { relativePath: file.relativePath, version: file.version }, "sync", true, recovering);
             changed = true;
@@ -620,12 +845,33 @@ export class RoomSyncSocket {
           continue;
         }
         if (previousCollisions.has(portablePathKey(file.relativePath)) || !local || local.serverVersion !== file.version || local.serverSha256 !== file.sha256) {
-          const content = await api.readFile(roomId, file.relativePath);
+          const content = await pullRemoteFile(api, room, file, generation);
+          if (!isCurrent()) break;
+          if (content === "retry_later" || content === "check_failed") {
+            // A revision that moved on follows as its own live change. A paused name ignores that change, so it
+            // needs another snapshot. A download that failed its check waits for the next one.
+            if (recovering) {
+              if (content === "retry_later") changedPausedKeys.push(portablePathKey(file.relativePath));
+              (room.pathRecoveryErrors ??= {})[portablePathKey(file.relativePath)] = content === "retry_later"
+                ? "The shared file changed while it was downloading. It will be tried again."
+                : "The download did not match the server's file. It will be tried again.";
+              changed = true;
+            }
+            continue;
+          }
+          // The checks above were made before the download. What the user did since goes through the normal
+          // push and conflict path; a recovering name keeps the current file as a copy while applying.
+          const current = getMountedFileEntry(room, file.relativePath)?.[1];
+          if (!recovering && (current?.dirty || current?.localDeleted)) continue;
+          if (this.isPathOffLimits(room, file.relativePath, recovering)) continue;
+          if (file.crdtEpoch !== undefined && this.deps.crdt?.isSessionOpen(roomId, file.relativePath)) continue;
+          this.supersedeStagedPull(roomId, file.relativePath, content.version);
           await this.deps.syncEngine.applyRemoteChange(room, content, "sync", true, recovering);
           changed = true;
         }
         if (recovering) completePathRecovery(room, file.relativePath);
       } catch (error) {
+        if (!isCurrent()) break;
         if (previousCollisions.has(portablePathKey(file.relativePath))) {
           (room.pathRecoveryErrors ??= {})[portablePathKey(file.relativePath)] = toError(error).message;
           changed = true;
@@ -633,17 +879,22 @@ export class RoomSyncSocket {
         console.error(`Vault Rooms: failed to reconcile snapshot file "${file.relativePath}"`, toError(error));
       }
     }
-    if (await this.deps.syncEngine.recoverAbsentSnapshotPaths(room, files, this.server.deviceName)) changed = true;
+    const finished = isCurrent();
+    if (finished) this.retryPausedNames(roomId, changedPausedKeys);
+    if (finished && await this.deps.syncEngine.recoverAbsentSnapshotPaths(room, files, this.server.deviceName)) changed = true;
     if (changed) {
       this.deps.onApplied();
     }
+    return finished;
   }
 }
 
 export function openSyncSocket(server: ServerConnection): WebSocket {
   const pinned = pinnedInfoForServer(server);
   if (!pinned) {
-    return new WebSocket(toWsUrl(server.baseUrl));
+    const socket = new WebSocket(toWsUrl(server.baseUrl));
+    socket.binaryType = "arraybuffer";
+    return socket;
   }
   assertPinMaterial(pinned);
   const options: NodeWebSocket.ClientOptions & { servername: string } = {

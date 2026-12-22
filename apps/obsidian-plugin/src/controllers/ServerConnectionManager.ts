@@ -10,6 +10,7 @@ import {
   type LanShareReachability
 } from "../lanShareReachability.js";
 import { classifyLanAddress } from "../lanAddress.js";
+import { RawBinaryCapability } from "../rawBinaryCapability.js";
 import {
   assertPinMaterial,
   fetchRotationProbe,
@@ -59,6 +60,9 @@ export class ServerConnectionManager {
   /** Connection ids whose pin-mismatch prompt is being raised right now - see the catch in
    *  handlePinnedConnectionFailure. */
   private readonly pinMismatchPromptsInFlight = new Set<string>();
+
+  /** One raw-binary capability per saved server id. `apiFor` builds a new client per call, so the state lives here. */
+  private readonly rawBinaryCapabilities = new Map<string, RawBinaryCapability>();
 
   constructor(private readonly ctx: ServerConnectionManagerContext) {
     this.lanShareReachability = new LanShareReachabilityMonitor(probeLanShareTarget, () => {
@@ -584,6 +588,8 @@ export class ServerConnectionManager {
     candidate: ServerConnection
   ): Promise<ServerConnection> {
     const target = this.currentConnection(original);
+    // New token, URL or pin: whatever the old credentials negotiated no longer describes this connection.
+    this.rawBinaryCapabilities.get(target.id)?.invalidate();
     const targetSnapshot: ServerConnection = { ...target };
     const originalSnapshot: ServerConnection = { ...original };
     applyConnectionState(target, candidate);
@@ -676,6 +682,21 @@ export class ServerConnectionManager {
     });
   }
 
+  rawBinaryCapabilityFor(server: ServerConnection): RawBinaryCapability {
+    let capability = this.rawBinaryCapabilities.get(server.id);
+    if (!capability) {
+      capability = new RawBinaryCapability(server.id);
+      this.rawBinaryCapabilities.set(server.id, capability);
+    }
+    return capability;
+  }
+
+  /** Drops the state of a server that was removed. Credential replacement invalidates in place instead, so live holders keep one instance. */
+  forgetRawBinaryCapability(serverId: string): void {
+    this.rawBinaryCapabilities.get(serverId)?.invalidate();
+    this.rawBinaryCapabilities.delete(serverId);
+  }
+
   apiFor(server: ServerConnection): RelayApiClient {
     return new RelayApiClient(
       server.baseUrl,
@@ -688,7 +709,8 @@ export class ServerConnectionManager {
       // VaultSyncEngine client on a superseded identity - see RelayApiClient's `pinned` parameter.
       () => pinnedInfoForServer(this.currentConnection(server)),
       server.securityMode === "pinned-tls" ? () => this.markSuccessfulPinnedConnection(server) : undefined,
-      server.securityMode === "pinned-tls" ? (error) => this.recoverPinnedTransport(server, error) : undefined
+      server.securityMode === "pinned-tls" ? (error) => this.recoverPinnedTransport(server, error) : undefined,
+      this.rawBinaryCapabilityFor(server)
     );
   }
 
@@ -803,6 +825,7 @@ export class ServerConnectionManager {
           }
         : {})
     };
+    this.rawBinaryCapabilities.get(config.id)?.invalidate();
     this.ctx.settings.servers = [...this.ctx.settings.servers.filter((server) => server.id !== config.id), config];
     this.ctx.settings.activeServerId = config.id;
   }

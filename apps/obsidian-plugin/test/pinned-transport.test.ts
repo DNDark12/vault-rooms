@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:https";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -15,7 +16,7 @@ import {
   pinnedRequest,
   type PinnedServerInfo
 } from "../src/pinnedTransport.js";
-import { RelayApiClient } from "../src/apiClient.js";
+import { RawVersionConflictError, RelayApiClient } from "../src/apiClient.js";
 import { openSyncSocket } from "../src/syncWsClient.js";
 import type { ServerConnection } from "../src/settings.js";
 
@@ -96,7 +97,7 @@ describe("pinned REST transport", () => {
     expect(requestBytes).toEqual(Buffer.from(uploadBytes));
   });
 
-  it("uploads RelayApiClient.writeFileRaw bytes through the pinned transport", async () => {
+  it("uploads RelayApiClient.writeFileRawBytes bytes through the pinned transport", async () => {
     // The client hands the transport an ArrayBuffer (the shape `requestUrl` needs); Node's
     // ClientRequest#write rejects that with ERR_INVALID_ARG_TYPE unless the transport normalizes it.
     const identity = await generateServerIdentity("srv_pinned_raw_upload");
@@ -125,7 +126,7 @@ describe("pinned REST transport", () => {
     const backing = new Uint8Array([9, 0, 1, 2, 127, 128, 255, 9]);
     const uploadBytes = backing.subarray(1, 7);
 
-    const result = await new RelayApiClient(baseUrl, "tr_device", undefined, pinnedInfo(identity)).writeFileRaw(
+    const result = await new RelayApiClient(baseUrl, "tr_device", undefined, pinnedInfo(identity)).writeFileRawBytes(
       "room",
       "image.bin",
       0,
@@ -135,6 +136,112 @@ describe("pinned REST transport", () => {
     expect(result).toEqual({ ok: true, relativePath: "image.bin", version: 1, sha256: "hash" });
     expect(requestContentType).toBe("application/octet-stream");
     expect(requestBytes).toEqual(Buffer.from([0, 1, 2, 127, 128, 255]));
+  });
+
+  it("reads a revision-bound raw GET with response headers through the real pinned transport", async () => {
+    const identity = await generateServerIdentity("srv_pinned_raw_get");
+    const body = Buffer.from([0, 1, 2, 255]);
+    const digest = createHash("sha256").update(body).digest("hex");
+    const server = createServer(
+      { key: identity.leafKeyPem, cert: tlsCertificateChainPem(identity) },
+      (_request, response) => {
+        response.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "X-Vault-Rooms-Version": "3",
+          "X-Vault-Rooms-Sha256": "b".repeat(64),
+          "X-Vault-Rooms-Raw-Sha256": digest
+        });
+        response.end(body);
+      }
+    );
+    servers.push(server);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const baseUrl = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const result = await new RelayApiClient(baseUrl, "tr_device", undefined, pinnedInfo(identity)).readFileRawRevision(
+      "room",
+      "image.bin",
+      3
+    );
+
+    expect(result).toEqual({ kind: "ok", bytes: new Uint8Array(body), version: 3, sha256: "b".repeat(64), rawSha256: digest });
+  });
+
+  it("does not decode a raw body to text unless a caller reads it", async () => {
+    const identity = await generateServerIdentity("srv_pinned_raw_no_decode");
+    // An odd length that nothing else in the exchange has, so a decode of the body can be recognized.
+    const body = Buffer.alloc(70_001, "a");
+    const server = createServer(
+      { key: identity.leafKeyPem, cert: tlsCertificateChainPem(identity) },
+      (_request, response) => {
+        response.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "x-vault-rooms-version": "3",
+          "x-vault-rooms-sha256": "b".repeat(64),
+          "x-vault-rooms-raw-sha256": createHash("sha256").update(body).digest("hex")
+        });
+        response.end(body);
+      }
+    );
+    servers.push(server);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const baseUrl = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const toText = vi.spyOn(Buffer.prototype, "toString");
+    const decode = vi.spyOn(TextDecoder.prototype, "decode");
+    const decodedBodies = () =>
+      toText.mock.contexts.filter((buffer) => (buffer as Buffer).byteLength === body.byteLength).length +
+      decode.mock.calls.filter(([input]) => input?.byteLength === body.byteLength).length;
+    try {
+      const client = new RelayApiClient(baseUrl, "tr_device", undefined, pinnedInfo(identity));
+      await expect(client.readFileRawRevision("room", "image.bin", 3)).resolves.toMatchObject({ kind: "ok", version: 3 });
+      expect(decodedBodies()).toBe(0);
+
+      const response = await pinnedRawRequest(pinnedInfo(identity), { url: `${baseUrl}/raw` });
+      expect(response.arrayBuffer.byteLength).toBe(body.byteLength);
+      expect(decodedBodies()).toBe(0);
+      expect(response.text).toBe("a".repeat(body.byteLength));
+    } finally {
+      toText.mockRestore();
+      decode.mockRestore();
+    }
+  });
+
+  it("turns a 409 on a raw upload into the same RawVersionConflictError as the mocked transport", async () => {
+    const identity = await generateServerIdentity("srv_pinned_raw_conflict");
+    const requests: string[] = [];
+    const server = createServer(
+      { key: identity.leafKeyPem, cert: tlsCertificateChainPem(identity) },
+      (request, response) => {
+        requests.push(`${request.method} ${request.url}`);
+        request.resume();
+        request.on("end", () => {
+          response.writeHead(409, { "content-type": "application/json" });
+          // The body apiClient.test.ts feeds the mocked transport.
+          response.end(JSON.stringify({ error: { code: "VERSION_CONFLICT", message: "changed", details: { serverVersion: 9, serverSha256: "s9" } } }));
+        });
+      }
+    );
+    servers.push(server);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const baseUrl = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const error = await new RelayApiClient(baseUrl, "tr_device", undefined, pinnedInfo(identity))
+      .writeFileRawBytes("room", "a.bin", 1, new Uint8Array([1, 2, 255]))
+      .catch((thrown: unknown) => thrown);
+
+    expect(requests).toEqual(["PUT /api/rooms/room/files/raw?path=a.bin&baseVersion=1"]);
+    expect(error).toBeInstanceOf(RawVersionConflictError);
+    expect(error).toMatchObject({ message: "changed", code: "VERSION_CONFLICT", serverVersion: 9, serverSha256: "s9" });
+    expect(error).not.toHaveProperty("serverContent");
   });
 
   it("rejects tampered local pin material before opening a network request", async () => {
@@ -206,6 +313,20 @@ describe("pinned REST transport", () => {
 
     await expect(client.testConnection()).resolves.toEqual({ ok: true, version: "0.1.0" });
     expect(remote.requests()).toBe(1);
+  });
+
+  it.each([
+    ["a new key for the same server name", "srv_code_saved", "CERT_SIGNATURE_FAILURE"],
+    ["another server name", "srv_code_other", "SELF_SIGNED_CERT_IN_CHAIN"]
+  ])("surfaces the certificate error code on the thrown error for %s", async (_name, presentedId, code) => {
+    // A mount stops on these codes (stopsMount in RoomMountController.ts), so they must not be wrapped.
+    const saved = await generateServerIdentity("srv_code_saved");
+    const remote = await startServer(await generateServerIdentity(presentedId), {});
+    const client = new RelayApiClient(remote.baseUrl, "tr_device", undefined, pinnedInfo(saved));
+
+    await expect(client.readFileRawRevision("r", "a.png", 1)).rejects.toMatchObject({ code });
+    await expect(client.readFile("r", "a.png")).rejects.toMatchObject({ code });
+    expect(remote.requests()).toBe(0);
   });
 
   it("reports the same identity pin when only the leaf is expired", async () => {

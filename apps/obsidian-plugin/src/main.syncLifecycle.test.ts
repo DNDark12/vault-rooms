@@ -6,6 +6,7 @@ import type { CrdtSessionManager } from "./crdtSession.js";
 import VaultRoomsPlugin from "./main.js";
 import type { EmbeddedServerStatus } from "./serverManager.js";
 import type { ServerConnection, VaultRoomsSettings } from "./settings.js";
+import { RawBinaryCapability } from "./rawBinaryCapability.js";
 
 const socketMocks = vi.hoisted(() => ({
   instances: [] as Array<{
@@ -167,7 +168,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       vaultAdapter: { list?: ReturnType<typeof vi.fn> };
       crdtDocStore: Record<string, never>;
       syncSocket: null;
-      serverConnectionManager: { apiFor: () => Record<string, never>; stopSilently: ReturnType<typeof vi.fn> };
+      serverConnectionManager: { apiFor: () => Record<string, never>; rawBinaryCapabilityFor: () => RawBinaryCapability; stopSilently: ReturnType<typeof vi.fn> };
       renderOpenRoomsViews: ReturnType<typeof vi.fn>;
       handleActiveEditorChanged: ReturnType<typeof vi.fn>;
       activeServerIsOwnStoppedServer: () => boolean;
@@ -185,7 +186,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     internals.vaultAdapter = {};
     internals.crdtDocStore = {};
     internals.syncSocket = null;
-    internals.serverConnectionManager = { apiFor: () => ({}), stopSilently: vi.fn().mockResolvedValue(undefined) };
+    internals.serverConnectionManager = { apiFor: () => ({}), rawBinaryCapabilityFor: () => new RawBinaryCapability("test-server"), stopSilently: vi.fn().mockResolvedValue(undefined) };
     internals.renderOpenRoomsViews = vi.fn();
     internals.handleActiveEditorChanged = vi.fn();
     internals.activeServerIsOwnStoppedServer = () => false;
@@ -291,7 +292,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     plugin.settings = settings(active);
     const connectSyncSocket = vi.fn();
     const internals = plugin as unknown as {
-      serverConnectionManager: { startEmbeddedServer: () => Promise<EmbeddedServerStatus> };
+      serverConnectionManager: { startEmbeddedServer: () => Promise<EmbeddedServerStatus>; rawBinaryCapabilityFor: () => RawBinaryCapability };
       getActiveServer: () => ServerConnection;
       connectSyncSocket: (options?: { preserveCrdtSessions?: boolean }) => void;
       refreshTeams: () => Promise<void>;
@@ -299,7 +300,8 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       renderOpenRoomsViews: () => void;
     };
     internals.serverConnectionManager = {
-      startEmbeddedServer: vi.fn(async () => ({ running: true, localUrl: active.baseUrl }) as EmbeddedServerStatus)
+      startEmbeddedServer: vi.fn(async () => ({ running: true, localUrl: active.baseUrl }) as EmbeddedServerStatus),
+      rawBinaryCapabilityFor: () => new RawBinaryCapability("test-server")
     };
     internals.getActiveServer = () => active;
     internals.connectSyncSocket = connectSyncSocket;
@@ -438,7 +440,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       crdtEditorController: { unbindAll: () => void };
       roomWatchers: Map<string, () => void>;
       roomCoordinators: Map<string, unknown>;
-      serverConnectionManager: { apiFor: () => Record<string, never> };
+      serverConnectionManager: { apiFor: () => Record<string, never>; rawBinaryCapabilityFor: () => RawBinaryCapability };
       getActiveServer: () => ServerConnection;
       activeServerIsOwnStoppedServer: () => boolean;
       handleActiveEditorChanged: () => void;
@@ -452,7 +454,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     internals.crdtEditorController = { unbindAll };
     internals.roomWatchers = new Map([["room_1", unsubscribeWatcher]]);
     internals.roomCoordinators = new Map();
-    internals.serverConnectionManager = { apiFor: () => ({}) };
+    internals.serverConnectionManager = { apiFor: () => ({}), rawBinaryCapabilityFor: () => new RawBinaryCapability("test-server") };
     internals.getActiveServer = () => active;
     internals.activeServerIsOwnStoppedServer = () => false;
     internals.handleActiveEditorChanged = vi.fn();
@@ -485,7 +487,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       roomWatchers: Map<string, () => void>;
       roomCoordinators: Map<string, unknown>;
       vaultAdapter: Record<string, never>;
-      serverConnectionManager: { apiFor: () => Record<string, never> };
+      serverConnectionManager: { apiFor: () => Record<string, never>; rawBinaryCapabilityFor: () => RawBinaryCapability };
       getActiveServer: () => ServerConnection;
       activeServerIsOwnStoppedServer: () => boolean;
       handleActiveEditorChanged: () => void;
@@ -502,7 +504,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     internals.roomWatchers = new Map();
     internals.roomCoordinators = new Map();
     internals.vaultAdapter = {};
-    internals.serverConnectionManager = { apiFor: () => ({}) };
+    internals.serverConnectionManager = { apiFor: () => ({}), rawBinaryCapabilityFor: () => new RawBinaryCapability("test-server") };
     internals.getActiveServer = () => active;
     internals.activeServerIsOwnStoppedServer = () => false;
     internals.handleActiveEditorChanged = vi.fn();
@@ -564,7 +566,7 @@ describe("pending CRDT edits after a room policy change", () => {
         read: async (path: string) => disk.get(path),
         write: async (path: string, value: string) => { disk.set(path, value); }
       },
-      serverConnectionManager: { apiFor: () => ({}) },
+      serverConnectionManager: { apiFor: () => ({}), rawBinaryCapabilityFor: () => new RawBinaryCapability("test-server") },
       getActiveServer: () => active, activeServerIsOwnStoppedServer: () => false,
       handleActiveEditorChanged: vi.fn(), renderOpenRoomsViews: vi.fn(), watchMountedRoom: vi.fn(),
       saveSettings: vi.fn().mockResolvedValue(undefined)
@@ -619,7 +621,7 @@ describe("a Markdown delete waiting to reach the relay", () => {
       crdtOperationJournal: { isPathProtected: () => false, markDisconnected: vi.fn() },
       roomWatchers: new Map(), roomCoordinators: new Map(),
       vaultAdapter: { list: async () => [], exists: async () => false, read: async () => "", write: async () => undefined },
-      serverConnectionManager: { apiFor: () => ({}) },
+      serverConnectionManager: { apiFor: () => ({}), rawBinaryCapabilityFor: () => new RawBinaryCapability("test-server") },
       getActiveServer: () => active, activeServerIsOwnStoppedServer: () => false,
       handleActiveEditorChanged: vi.fn(), renderOpenRoomsViews: vi.fn(), watchMountedRoom: vi.fn(),
       saveSettings: vi.fn().mockResolvedValue(undefined)

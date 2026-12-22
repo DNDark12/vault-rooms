@@ -4,7 +4,10 @@ import type { ErrorCode } from "./errors.js";
 export type FileIdentity = { fileId: string; epoch: number };
 
 /** Optional capabilities default to false for older clients. */
-export type SyncClientCapabilities = { crdt?: boolean; presence?: boolean; extendedBinarySync?: boolean; portablePaths?: boolean };
+export type SyncClientCapabilities = { crdt?: boolean; presence?: boolean; extendedBinarySync?: boolean; portablePaths?: boolean;
+  /** Accepts raw binary frames and remote_file_available notices (Phase C). */
+  rawBinarySyncV1?: boolean;
+};
 
 /** JSON-serialized Yjs relative positions. */
 export type PresenceCursor = {
@@ -63,7 +66,9 @@ export type PresenceRejected = {
 };
 
 export type SyncClientMessage =
-  | { type: "hello"; requestId: string; token: string; client: { kind: "obsidian-plugin"; version: string; deviceName: string }; capabilities?: SyncClientCapabilities }
+  | { type: "hello"; requestId: string; token: string; client: { kind: "obsidian-plugin"; version: string; deviceName: string }; capabilities?: SyncClientCapabilities;
+      /** Largest raw file body the client accepts in one frame. */
+      rawBinaryMaxPayloadBytes?: number }
   | { type: "subscribe_room"; requestId: string; roomId: string }
   | { type: "unsubscribe_room"; requestId: string; roomId: string }
   | {
@@ -95,6 +100,25 @@ export type SyncClientMessage =
   | { type: "crdt_rename"; requestId: string; operationId?: string; roomId: string; oldRelativePath: string; relativePath: string }
   | PresenceSet;
 
+/** Metadata that prefixes a raw binary frame; the original file bytes follow it. */
+export type RawFileFrameMetadata = {
+  type: "remote_file_change";
+  roomId: string;
+  relativePath: string;
+  version: number;
+  /** SHA-256 of the standard padded base64 text (the legacy sync hash). */
+  sha256: string;
+  /** SHA-256 of the original bytes (the blob key). Never comparable with sha256. */
+  rawSha256: string;
+  byteLength: number;
+  updatedBy: { userId: string; displayName: string };
+  updatedAt: string;
+};
+
+export type RoomFileListEntry = { relativePath: string; version: number; sha256: string | null; deleted: boolean; pathCollision?: boolean; fileId?: string; crdtEpoch?: number; fileIdentity?: FileIdentity };
+
+export type ListFilesResponse = { files: RoomFileListEntry[]; capabilities?: { rawBinarySyncV1?: boolean } };
+
 export type SyncServerMessage =
   | {
       type: "hello_ok";
@@ -109,6 +133,10 @@ export type SyncServerMessage =
         guardedJournalDeletes?: boolean;
         /** POST files/delete checks the file ID and epoch on ordinary Markdown deletes. */
         guardedMarkdownDeletes?: boolean;
+        /** The relay sends raw binary frames and remote_file_available notices to clients that negotiate them. */
+        rawBinarySyncV1?: boolean;
+        /** The relay's per-file limit in original bytes. */
+        maxFileBytes?: number;
       };
     }
   | {
@@ -141,6 +169,7 @@ export type SyncServerMessage =
       crdtEpoch?: number;
       fileIdentity?: FileIdentity;
     }
+  | (Omit<RawFileFrameMetadata, "type"> & { type: "remote_file_available" })
   | { type: "remote_file_delete"; roomId: string; relativePath: string; version: number; deletedBy: { userId: string; displayName: string }; deletedAt: string }
   | { type: "file_change_rejected"; requestId: string; code: string; message: string; serverVersion?: number; serverSha256?: string | null; serverContent?: string }
   | { type: "revoked"; message: string }

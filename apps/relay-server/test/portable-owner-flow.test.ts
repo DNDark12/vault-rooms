@@ -41,8 +41,8 @@ async function setup() {
     const messages: SyncServerMessage[] = [];
     const connection: SyncConnection = {
       id: member.device.id, principal: repo.authenticateDeviceToken(member.deviceToken), subscriptions: new Set([room.id]),
-      capabilities: { crdt: true, presence: false, extendedBinarySync: true, portablePaths: true },
-      socket: { OPEN: 1, readyState: 1, send: payload => { messages.push(JSON.parse(payload)); }, close() { }, ping() { } }
+      capabilities: { crdt: true, presence: false, extendedBinarySync: true, portablePaths: true, rawBinarySyncV1: false }, rawBinaryMaxPayloadBytes: 0,
+      socket: { OPEN: 1, readyState: 1, send: payload => { messages.push(JSON.parse(String(payload))); }, close() { }, ping() { } }
     };
     registry.add(connection);
     return { messages, member };

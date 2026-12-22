@@ -4,7 +4,7 @@ import type { DevicePrincipal } from "../db/repositories/relayRepository.js";
 export type SyncSocket = {
   readonly OPEN: number;
   readonly readyState: number;
-  send(payload: string): void;
+  send(payload: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
   ping(): void;
 };
@@ -15,7 +15,9 @@ export type SyncConnection = {
   principal: DevicePrincipal | null;
   subscriptions: Set<string>;
   /** Advertised capabilities; presence requires CRDT and binary sync is opt-in. */
-  capabilities: { crdt: boolean; presence: boolean; extendedBinarySync: boolean; portablePaths?: boolean };
+  capabilities: { crdt: boolean; presence: boolean; extendedBinarySync: boolean; portablePaths?: boolean; rawBinarySyncV1: boolean };
+  /** Largest raw file payload this client accepts, clamped to [0, relay max file size]; 0 unless raw binary was negotiated. */
+  rawBinaryMaxPayloadBytes: number;
 };
 
 export class ConnectionRegistry {
@@ -35,7 +37,8 @@ export class ConnectionRegistry {
 
   broadcastToRoom(
     roomId: string,
-    message: SyncServerMessage | ((connection: SyncConnection) => SyncServerMessage),
+    // A function may return an already-serialized string or a binary frame, sent as-is.
+    message: SyncServerMessage | ((connection: SyncConnection) => SyncServerMessage | string | Uint8Array),
     options?: {
       exclude?: SyncConnection;
       excludeDeviceId?: string;
@@ -48,6 +51,8 @@ export class ConnectionRegistry {
       connectionFilter?: (connection: SyncConnection) => boolean;
     }
   ): void {
+    // An object message is identical for every recipient: serialize it once, not per socket.
+    const serialized = typeof message === "function" ? undefined : JSON.stringify(message);
     for (const connection of this.connections) {
       if (
         connection === options?.exclude ||
@@ -64,7 +69,13 @@ export class ConnectionRegistry {
       // frequency), but the hazard predates it and applies to every broadcast. Deliberately does not
       // close the socket - its own error/close lifecycle stays canonical and owns cleanup.
       try {
-        sendJson(connection.socket, typeof message === "function" ? message(connection) : message);
+        if (typeof message !== "function") {
+          connection.socket.send(serialized!);
+        } else {
+          const payload = message(connection);
+          if (typeof payload === "string" || payload instanceof Uint8Array) connection.socket.send(payload);
+          else sendJson(connection.socket, payload);
+        }
       } catch (error) {
         console.warn("Vault Rooms relay: could not deliver a room broadcast", error);
       }

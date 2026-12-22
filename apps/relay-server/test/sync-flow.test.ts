@@ -909,6 +909,96 @@ describe("WebSocket admission timeout", () => {
   });
 });
 
+describe("raw binary negotiation", () => {
+  const MAX = 5_242_880;
+  const helloBase = { type: "hello", requestId: "h1", token: "token", client: { kind: "obsidian-plugin", version: "0.3.0", deviceName: "Laptop" } };
+
+  function openConnection() {
+    const registry = new ConnectionRegistry();
+    const added = vi.spyOn(registry, "add");
+    const socket = new FakeSyncSocket();
+    const repo = {
+      authenticateDeviceToken: () => ({
+        deviceId: "device_1",
+        deviceDisplayName: "Laptop",
+        deviceRevokedAt: null,
+        userId: "user_1",
+        userDisplayName: "Owner",
+        userRevokedAt: null,
+        isServerOwner: true,
+        tokenSecurity: "plain"
+      }),
+      getSecurityState: () => "plain_legacy",
+      isLegacyPlainToken: () => false,
+      markDeviceTransport: vi.fn(),
+      audit: vi.fn()
+    } as unknown as RelayRepository;
+    handleSyncSocket(socket, repo, registry, {
+      maxFileBytes: MAX,
+      maxConnections: 5,
+      transport: "http",
+      timerHost: new FakeSyncTimerHost(),
+      crdtDocManager: {} as unknown as CrdtDocManager,
+      contentWriteService: {} as unknown as ContentWriteService,
+      presenceService: { removeConnection: () => undefined } as unknown as PresenceService
+    });
+    const connection = added.mock.calls[0]![0];
+    const helloOk = async (index: number) => {
+      await vi.waitFor(() => expect(socket.sent.length).toBeGreaterThan(index));
+      return JSON.parse(socket.sent[index]!);
+    };
+    return { socket, connection, helloOk };
+  }
+
+  it("negotiates raw binary when the client advertises it", async () => {
+    const { socket, connection, helloOk } = openConnection();
+    socket.emitMessage(JSON.stringify({ ...helloBase, capabilities: { rawBinarySyncV1: true }, rawBinaryMaxPayloadBytes: 1_000_000 }));
+    const ok = await helloOk(0);
+    expect(ok.type).toBe("hello_ok");
+    expect(ok.capabilities.rawBinarySyncV1).toBe(true);
+    expect(ok.capabilities.maxFileBytes).toBe(MAX);
+    expect(connection.capabilities.rawBinarySyncV1).toBe(true);
+    expect(connection.rawBinaryMaxPayloadBytes).toBe(1_000_000);
+    socket.emitClose();
+  });
+
+  it("keeps a 0.3.0-shaped hello working without raw binary", async () => {
+    const { socket, connection, helloOk } = openConnection();
+    socket.emitMessage(JSON.stringify(helloBase));
+    const ok = await helloOk(0);
+    expect(ok.type).toBe("hello_ok");
+    expect(ok.capabilities.rawBinarySyncV1).toBe(true);
+    expect(connection.capabilities.rawBinarySyncV1).toBe(false);
+    expect(connection.rawBinaryMaxPayloadBytes).toBe(0);
+    socket.emitClose();
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, 2 ** 40, "5"])("clamps a hostile client limit %p", async (limit) => {
+    const { socket, connection, helloOk } = openConnection();
+    socket.emitMessage(JSON.stringify({ ...helloBase, capabilities: { rawBinarySyncV1: true }, rawBinaryMaxPayloadBytes: limit }));
+    await helloOk(0);
+    expect(Number.isInteger(connection.rawBinaryMaxPayloadBytes)).toBe(true);
+    expect(connection.rawBinaryMaxPayloadBytes).toBeGreaterThanOrEqual(0);
+    expect(connection.rawBinaryMaxPayloadBytes).toBeLessThanOrEqual(MAX);
+    expect(connection.rawBinaryMaxPayloadBytes).toBe(limit === 2 ** 40 ? MAX : 0);
+    socket.emitClose();
+  });
+
+  it("does not let a re-hello change the negotiated capability", async () => {
+    const { socket, connection, helloOk } = openConnection();
+    socket.emitMessage(JSON.stringify({ ...helloBase, capabilities: { rawBinarySyncV1: true }, rawBinaryMaxPayloadBytes: 1_000_000 }));
+    await helloOk(0);
+    socket.emitMessage(JSON.stringify({ ...helloBase, requestId: "h2" }));
+    const second = await helloOk(1);
+    expect(second.requestId).toBe("h2");
+    expect(second.capabilities.rawBinarySyncV1).toBe(true);
+    expect(second.capabilities.maxFileBytes).toBe(MAX);
+    expect(connection.capabilities.rawBinarySyncV1).toBe(true);
+    expect(connection.rawBinaryMaxPayloadBytes).toBe(1_000_000);
+    socket.emitClose();
+  });
+});
+
 class FakeSyncTimerHost implements SyncTimerHost {
   readonly clearedTimeouts: unknown[] = [];
   private readonly timeouts = new Map<number, { callback: () => void; delayMs: number }>();

@@ -146,7 +146,7 @@ describe("embedded TLS startup state", () => {
       await expect(deleteFile).resolves.toMatchObject({ ok: true });
     } else {
       await expect(deleteFile).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
-      expect((await api.readFile("room_a", "note.md")).content).toBe("edited under 0.2");
+      await expect(api.readFile("room_a", "note.md")).resolves.toMatchObject({ content: "edited under 0.2" });
     }
     expect(adapter.store.get(`${dbPath}.bak-v1`)).toEqual(archived);
   });

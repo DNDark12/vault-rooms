@@ -204,3 +204,48 @@ describe("room blocked-type lists", () => {
     expect(isBlockedFileType("Tool.app/Contents/run", new Set(["app"]))).toBe(true);
   });
 });
+
+describe("isValidBase64", () => {
+  // The pattern the function must agree with. It recurses once per group, so only short strings can be compared.
+  const pattern = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+  const characters = ["A", "R", "z", "9", "+", "/", "=", "-", "_", " ", "\t", "\n", "\r", "\u2028", "é", "\0"];
+  const differences = (inputs: Iterable<string>) => [...inputs].filter((input) => isValidBase64(input) !== pattern.test(input));
+
+  it("accepts and rejects exactly what the pattern does for short strings", () => {
+    const inputs = new Set<string>(["", "QQ==", "QR==", "QUJ=", "/wCAQR==", "QQ==\n", "\nQQ==", "QQ==QQ==", "===="]);
+    for (let length = 0; length <= 12; length++) {
+      const base = "QUJDREVGR0hJ".slice(0, length);
+      inputs.add(base);
+      // Padding in every combination of positions.
+      for (let mask = 0; mask < 1 << length; mask++) {
+        inputs.add([...base].map((character, index) => (mask & (1 << index) ? "=" : character)).join(""));
+      }
+      // Every kind of character at every position, alone and before each padding.
+      for (let index = 0; index < length; index++) {
+        for (const character of characters) {
+          const changed = base.slice(0, index) + character + base.slice(index + 1);
+          inputs.add(changed);
+          inputs.add(changed.slice(0, -1) + "=");
+          inputs.add(changed.slice(0, -2) + "==");
+        }
+      }
+    }
+    // Every string of up to six characters over a small alphabet.
+    let previous = [""];
+    for (let length = 1; length <= 6; length++) {
+      previous = previous.flatMap((prefix) => ["A", "=", "-", "\n"].map((character) => prefix + character));
+      for (const input of previous) inputs.add(input);
+    }
+    expect(differences(inputs)).toEqual([]);
+    // Noncanonical trailing bits stay accepted.
+    expect(isValidBase64("QR==")).toBe(true);
+  });
+
+  it.each([5 * 1024 * 1024, 20 * 1024 * 1024])("validates the base64 of %i bytes and finds one bad character anywhere", (byteLength) => {
+    const valid = Buffer.alloc(byteLength, 0xfb).toString("base64");
+    expect(isValidBase64(valid)).toBe(true);
+    for (const index of [0, Math.floor(valid.length / 2), valid.length - 1]) {
+      expect(isValidBase64(valid.slice(0, index) + "-" + valid.slice(index + 1)), `bad character at ${index}`).toBe(false);
+    }
+  });
+});

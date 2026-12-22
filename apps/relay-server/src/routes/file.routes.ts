@@ -9,6 +9,7 @@ import {
   isValidBase64,
   isValidUtf8,
   normalizeRelativePath,
+  rawSha256,
   type FileIdentity
 } from "@vault-rooms/protocol";
 import type { RelayRepository } from "../db/repositories/relayRepository.js";
@@ -17,11 +18,12 @@ import { assertRoomPermission, hasRoomPermission } from "../services/policyServi
 import { roomSnapshot, visibleRoomFiles } from "../services/roomSnapshot.js";
 import { formatFileLimit } from "../services/userFacingMessages.js";
 import { fileContentByteLength } from "../services/fileContentSize.js";
-import type { ConnectionRegistry } from "../sync/connectionRegistry.js";
+import type { ConnectionRegistry, SyncConnection } from "../sync/connectionRegistry.js";
 import type { CrdtDocManager } from "../sync/crdtDocManager.js";
 import type { PresenceService } from "../sync/presenceService.js";
 import type { ContentWriteService } from "../storage/contentWriteService.js";
 import { decodeTransportContent } from "../storage/contentWriteService.js";
+import { deliverBinaryRevision } from "../sync/binaryDelivery.js";
 import { rawHttpResponse } from "../services/rawHttpResponse.js";
 
 export type FileRoutesOptions = {
@@ -91,7 +93,10 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
     let needsSnapshot = Boolean(before.path_collision);
     try {
       if (!before.path_collision) {
-        const { content, file: current } = await options.contentWriteService.readFileContent({ roomId: room.id, relativePath: file.relative_path });
+        const binaryFile = contentTypeForPath(file.relative_path) === "binary";
+        const binaryRead = binaryFile ? await options.contentWriteService.readFileBytes({ roomId: room.id, relativePath: file.relative_path, ifVersion: file.version }) : null;
+        const textRead = binaryFile ? null : await options.contentWriteService.readFileContent({ roomId: room.id, relativePath: file.relative_path });
+        const current = (binaryRead ?? textRead)!.file;
         const latest = repo.getFileById(file.id);
         const currentRoom = repo.getRoom(room.id);
         if (currentRoom && latest && !latest.deleted_at && latest.id === current.id && latest.relative_path === file.relative_path && latest.version === file.version && latest.crdt_epoch === file.crdt_epoch && current.version === file.version) {
@@ -110,10 +115,29 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
               canReceive: recipient => canRead(recipient, before.relative_path),
               connectionFilter: connection => (connection.capabilities.extendedBinarySync || isLegacyEligiblePath(before.relative_path)) && !(liveEditing && connection.capabilities.crdt && connection.principal && canRead(connection.principal, file.relative_path))
             });
-          options.connectionRegistry?.broadcastToRoom(room.id, { type: "remote_file_change", roomId: room.id, relativePath: file.relative_path, version: current.version, sha256: current.sha256 ?? "", content, contentEncoding: current.content_type === "binary" ? "base64" : "utf8", updatedBy, updatedAt: new Date().toISOString(), ...(liveEditing ? { crdtEpoch: file.crdt_epoch, fileIdentity: { fileId: file.id, epoch: file.crdt_epoch } } : {}) }, {
-            canReceive: recipient => canRead(recipient, file.relative_path),
-            connectionFilter: connection => (connection.capabilities.extendedBinarySync || isLegacyEligiblePath(file.relative_path)) && !(liveEditing && connection.capabilities.crdt && connection.principal && canRead(connection.principal, before.relative_path))
-          });
+          const renamedAt = new Date().toISOString();
+          const liveExtra = liveEditing ? { crdtEpoch: file.crdt_epoch, fileIdentity: { fileId: file.id, epoch: file.crdt_epoch } } : {};
+          const renameRecipients = {
+            canReceive: (recipient: typeof principal) => canRead(recipient, file.relative_path),
+            connectionFilter: (connection: SyncConnection) => (connection.capabilities.extendedBinarySync || isLegacyEligiblePath(file.relative_path)) && !(liveEditing && connection.capabilities.crdt && connection.principal && canRead(connection.principal, before.relative_path))
+          };
+          if (binaryRead) {
+            if (options.connectionRegistry)
+              deliverBinaryRevision(options.connectionRegistry, {
+                roomId: room.id,
+                relativePath: file.relative_path,
+                version: current.version,
+                sha256: current.sha256 ?? "",
+                rawSha256: binaryRead.rawSha256,
+                bytes: binaryRead.bytes,
+                updatedBy,
+                updatedAt: renamedAt,
+                extra: liveExtra,
+                ...renameRecipients
+              });
+          }
+          else
+            options.connectionRegistry?.broadcastToRoom(room.id, { type: "remote_file_change", roomId: room.id, relativePath: file.relative_path, version: current.version, sha256: current.sha256 ?? "", content: textRead!.content, contentEncoding: "utf8", updatedBy, updatedAt: renamedAt, ...liveExtra }, renameRecipients);
           if (!sameKey)
             options.presenceService.removeDocument(room.id, before.relative_path, before.crdt_epoch);
         }
@@ -142,6 +166,7 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
       roomId: string;
     }).roomId);
     return {
+      capabilities: { rawBinarySyncV1: true },
       files: visibleRoomFiles(repo, principal, room, {
         extendedBinarySync: hasCapability(request, "extendedBinarySync"), portablePaths: hasCapability(request, "portablePaths")
       }).map(file => ({
@@ -184,13 +209,22 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
   app.get("/api/rooms/:roomId/files/raw", async (request) => {
     const principal = getActivePrincipal(repo, request);
     const room = requireRoom(repo, (request.params as { roomId: string }).roomId);
-    const query = request.query as Partial<{ path: string }>;
+    const query = request.query as Partial<{ path: string; ifVersion: string }>;
     const relativePath = normalizeRelativePath(query.path ?? "");
+    const ifVersion = query.ifVersion === undefined ? undefined : Number(query.ifVersion);
+    if (ifVersion !== undefined && (!Number.isSafeInteger(ifVersion) || ifVersion < 0)) {
+      throw new AppError("VALIDATION_ERROR", "This raw sync request is invalid.", 422);
+    }
     assertRoomPermission({ repo, principal, room, permission: "file:read", relativePath });
-    const { file, content } = await options.contentWriteService.readFileContent({ roomId: room.id, relativePath });
-    return rawHttpResponse(decodeTransportContent(content, contentTypeForPath(relativePath)), "application/octet-stream", {
+    const { file, bytes, rawSha256 } = await options.contentWriteService.readFileBytes({
+      roomId: room.id,
+      relativePath,
+      ...(ifVersion === undefined ? {} : { ifVersion })
+    });
+    return rawHttpResponse(bytes, "application/octet-stream", {
       "x-vault-rooms-version": String(file.version),
-      "x-vault-rooms-sha256": file.sha256 ?? ""
+      "x-vault-rooms-sha256": file.sha256 ?? "",
+      "x-vault-rooms-raw-sha256": rawSha256
     });
   });
 
@@ -225,17 +259,54 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
     if (contentType !== "binary" && !isValidUtf8(request.body)) {
       throw new AppError("VALIDATION_ERROR", "This file isn't UTF-8 text, so syncing it would damage it.", 422);
     }
-    const content = Buffer.from(request.body).toString(contentType === "binary" ? "base64" : "utf8");
+    const revealServerContent = hasRoomPermission({ repo, principal, room, permission: "file:read", relativePath });
+    // Read the ACL after the write commits, as the broadcast always has.
+    const recipientsAfterWrite = () => {
+      const aclRules = repo.listAclRulesForRoom(room.id);
+      return {
+        excludeDeviceId: principal.deviceId,
+        canReceive: (recipient: typeof principal) =>
+          hasRoomPermission({ repo, principal: recipient, room, permission: "file:read", relativePath, aclRules }),
+        connectionFilter: (recipient: SyncConnection) => recipient.capabilities.extendedBinarySync || isLegacyEligiblePath(relativePath)
+      };
+    };
+    const updatedBy = { userId: principal.userId, displayName: principal.userDisplayName };
+    if (contentType === "binary") {
+      // Binary bytes go straight to the byte path; the dispatcher picks each recipient's encoding.
+      const result = await options.contentWriteService.writeFileBytes({
+        roomId: room.id,
+        relativePath,
+        baseVersion,
+        bytes: request.body,
+        actorUserId: principal.userId,
+        revealServerContent,
+        wholeFileLane: true
+      });
+      if (options.connectionRegistry) {
+        deliverBinaryRevision(options.connectionRegistry, {
+          roomId: room.id,
+          relativePath: result.relativePath,
+          version: result.version,
+          sha256: result.sha256,
+          rawSha256: result.rawSha256,
+          bytes: request.body,
+          updatedBy,
+          updatedAt: new Date().toISOString(),
+          ...recipientsAfterWrite()
+        });
+      }
+      return { ok: true, relativePath: result.relativePath, version: result.version, sha256: result.sha256 };
+    }
+    const content = Buffer.from(request.body).toString("utf8");
     const result = await options.contentWriteService.writeFile({
       roomId: room.id,
       relativePath,
       baseVersion,
       content,
       actorUserId: principal.userId,
-      revealServerContent: hasRoomPermission({ repo, principal, room, permission: "file:read", relativePath }),
+      revealServerContent,
       wholeFileLane: true
     });
-    const aclRules = repo.listAclRulesForRoom(room.id);
     options.connectionRegistry?.broadcastToRoom(
       room.id,
       {
@@ -245,16 +316,11 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
         version: result.version,
         sha256: result.sha256,
         content,
-        contentEncoding: contentType === "binary" ? "base64" : "utf8",
-        updatedBy: { userId: principal.userId, displayName: principal.userDisplayName },
+        contentEncoding: "utf8",
+        updatedBy,
         updatedAt: new Date().toISOString()
       },
-      {
-        excludeDeviceId: principal.deviceId,
-        canReceive: (recipient) =>
-          hasRoomPermission({ repo, principal: recipient, room, permission: "file:read", relativePath, aclRules }),
-        connectionFilter: (recipient) => recipient.capabilities.extendedBinarySync || isLegacyEligiblePath(relativePath)
-      }
+      recipientsAfterWrite()
     );
     return { ok: true, relativePath: result.relativePath, version: result.version, sha256: result.sha256 };
   });
@@ -306,27 +372,48 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
       wholeFileLane: true
     });
     const fileChangeAclRules = repo.listAclRulesForRoom(room.id);
-    options.connectionRegistry?.broadcastToRoom(
-      room.id,
-      {
-        type: "remote_file_change",
-        roomId: room.id,
-        relativePath: result.relativePath,
-        version: result.version,
-        sha256: result.sha256,
-        content: body.content,
-        contentEncoding,
-        updatedBy: { userId: principal.userId, displayName: principal.userDisplayName },
-        updatedAt: new Date().toISOString()
-      },
-      {
-        excludeDeviceId: principal.deviceId,
-        canReceive: (recipient) =>
-          hasRoomPermission({ repo, principal: recipient, room, permission: "file:read", relativePath, aclRules: fileChangeAclRules }),
-        // Older clients receive only the original file types.
-        connectionFilter: (recipient) => recipient.capabilities.extendedBinarySync || isLegacyEligiblePath(relativePath)
+    const recipients = {
+      excludeDeviceId: principal.deviceId,
+      canReceive: (recipient: typeof principal) =>
+        hasRoomPermission({ repo, principal: recipient, room, permission: "file:read", relativePath, aclRules: fileChangeAclRules }),
+      // Older clients receive only the original file types.
+      connectionFilter: (recipient: SyncConnection) => recipient.capabilities.extendedBinarySync || isLegacyEligiblePath(relativePath)
+    };
+    const updatedBy = { userId: principal.userId, displayName: principal.userDisplayName };
+    if (contentEncoding === "base64") {
+      if (options.connectionRegistry) {
+        const bytes = decodeTransportContent(body.content, "binary");
+        deliverBinaryRevision(options.connectionRegistry, {
+          roomId: room.id,
+          relativePath: result.relativePath,
+          version: result.version,
+          sha256: result.sha256,
+          rawSha256: rawSha256(bytes),
+          bytes,
+          submittedBase64: body.content,
+          updatedBy,
+          updatedAt: new Date().toISOString(),
+          ...recipients
+        });
       }
-    );
+    }
+    else {
+      options.connectionRegistry?.broadcastToRoom(
+        room.id,
+        {
+          type: "remote_file_change",
+          roomId: room.id,
+          relativePath: result.relativePath,
+          version: result.version,
+          sha256: result.sha256,
+          content: body.content,
+          contentEncoding,
+          updatedBy,
+          updatedAt: new Date().toISOString()
+        },
+        recipients
+      );
+    }
     return { ok: true, relativePath: result.relativePath, version: result.version, sha256: result.sha256 };
   });
 

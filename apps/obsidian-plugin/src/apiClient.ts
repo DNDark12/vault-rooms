@@ -1,7 +1,8 @@
 import { requestUrl, type RequestUrlParam } from "obsidian";
-import type { FileIdentity, SecurityUpgradeInfo } from "@vault-rooms/protocol";
+import type { FileIdentity, ListFilesResponse, SecurityUpgradeInfo } from "@vault-rooms/protocol";
+import type { RawBinaryCapability } from "./rawBinaryCapability.js";
 import { pinnedRawRequest, pinnedRequest, type PinnedServerInfo } from "./pinnedTransport.js";
-import type { RelayFileApi, RemoteFileContent } from "./syncClient.js";
+import type { RawBinaryFileApi, RelayFileApi, RemoteFileContent } from "./syncClient.js";
 
 export type RoomSummary = {
   id: string;
@@ -164,8 +165,21 @@ export class RelayApiClient implements RelayFileApi {
      */
     private readonly pinned?: PinnedServerInfo | (() => PinnedServerInfo | undefined),
     private readonly onAuthenticated?: () => void,
-    private readonly onPinnedTransportFailure?: (error: Error) => Promise<"retry" | "normal" | "stop">
+    private readonly onPinnedTransportFailure?: (error: Error) => Promise<"retry" | "normal" | "stop">,
+    /** Per-server raw binary state, owned by ServerConnectionManager so it outlives this short-lived client. */
+    readonly rawBinaryCapability?: RawBinaryCapability
   ) {}
+
+  /** Present only when this client shares its server's capability state; without it every file travels as base64. */
+  get rawBinary(): RawBinaryFileApi | undefined {
+    const capability = this.rawBinaryCapability;
+    return capability && {
+      capability,
+      readFileRawRevision: (roomId, relativePath, ifVersion) => this.readFileRawRevision(roomId, relativePath, ifVersion),
+      writeFileRawBytes: (roomId, relativePath, baseVersion, bytes) => this.writeFileRawBytes(roomId, relativePath, baseVersion, bytes),
+      listFiles: (roomId) => this.listFiles(roomId)
+    };
+  }
 
   /** Never read `this.pinned` directly - a resolver is always truthy, which would route an
    *  unpinned server away from `requestUrl` into the pinned transport with undefined material. */
@@ -444,8 +458,12 @@ export class RelayApiClient implements RelayFileApi {
   // that never sends this at all.
   private static readonly CAPABILITIES_QUERY = "capabilities=extendedBinarySync,portablePaths";
 
-  async listFiles(roomId: string): Promise<{ files: Array<{ relativePath: string; version: number; sha256: string | null; deleted: boolean; pathCollision?: boolean; fileId?: string; crdtEpoch?: number; fileIdentity?: FileIdentity }> }> {
-    return this.request(`/api/rooms/${roomId}/files?${RelayApiClient.CAPABILITIES_QUERY}`);
+  async listFiles(roomId: string): Promise<ListFilesResponse> {
+    // Read the generation before the request so an answer that straddles a reconnect is ignored.
+    const generation = this.rawBinaryCapability?.generation();
+    const response = await this.request<ListFilesResponse>(`/api/rooms/${roomId}/files?${RelayApiClient.CAPABILITIES_QUERY}`);
+    if (generation !== undefined) this.rawBinaryCapability?.setFromList(generation, response);
+    return response;
   }
 
   async readFile(
@@ -464,26 +482,72 @@ export class RelayApiClient implements RelayFileApi {
     });
   }
 
-  async readFileRaw(roomId: string, relativePath: string): Promise<Uint8Array> {
-    const response = await this.rawRequest(
-      `/api/rooms/${roomId}/files/raw?path=${encodeURIComponent(relativePath)}`,
-      "GET"
-    );
-    return new Uint8Array(response.arrayBuffer);
+  /**
+   * Reads exactly revision `ifVersion` as raw bytes. Returns `not_phase_c` for a 200 without the
+   * raw digest header (a 0.3.0 relay) and `invalid` when the response disagrees with the request
+   * or its own digests; the caller owns capability invalidation and retry. Permission, missing-file
+   * and transport errors throw exactly as `readFile` does.
+   */
+  async readFileRawRevision(roomId: string, relativePath: string, ifVersion: number): Promise<RawRevisionRead> {
+    let response: RawResponse;
+    try {
+      response = await this.rawRequest(
+        `/api/rooms/${roomId}/files/raw?path=${encodeURIComponent(relativePath)}&ifVersion=${ifVersion}`,
+        "GET"
+      );
+    } catch (error) {
+      const conflict = error instanceof Error ? (error as Error & Record<string, unknown>) : undefined;
+      if (conflict?.code === "VERSION_CONFLICT") {
+        if (typeof conflict.serverVersion !== "number") return { kind: "invalid" };
+        return {
+          kind: "conflict",
+          serverVersion: conflict.serverVersion,
+          serverSha256: typeof conflict.serverSha256 === "string" ? conflict.serverSha256 : null
+        };
+      }
+      throw error;
+    }
+    const rawDigest = response.headers["x-vault-rooms-raw-sha256"];
+    if (rawDigest === undefined) return { kind: "not_phase_c" };
+    const versionHeader = response.headers["x-vault-rooms-version"];
+    const sha256 = response.headers["x-vault-rooms-sha256"];
+    if (versionHeader === undefined || !/^\d+$/.test(versionHeader) || Number(versionHeader) !== ifVersion) {
+      return { kind: "invalid" };
+    }
+    if (sha256 === undefined || !HEX_SHA256.test(sha256) || !HEX_SHA256.test(rawDigest)) return { kind: "invalid" };
+    const bytes = new Uint8Array(response.arrayBuffer);
+    if ((await sha256Hex(bytes)) !== rawDigest) return { kind: "invalid" };
+    return { kind: "ok", bytes, version: ifVersion, sha256, rawSha256: rawDigest };
   }
 
-  async writeFileRaw(
+  /** PUTs the original bytes. A 409 VERSION_CONFLICT becomes a `RawVersionConflictError`; other errors stay typed relay errors. */
+  async writeFileRawBytes(
     roomId: string,
     relativePath: string,
     baseVersion: number,
     bytes: Uint8Array
   ): Promise<{ ok: true; relativePath: string; version: number; sha256: string }> {
-    const response = await this.rawRequest(
-      `/api/rooms/${roomId}/files/raw?path=${encodeURIComponent(relativePath)}&baseVersion=${baseVersion}`,
-      "PUT",
-      bytes
-    );
-    return response.json as { ok: true; relativePath: string; version: number; sha256: string };
+    try {
+      const response = await this.rawRequest(
+        `/api/rooms/${roomId}/files/raw?path=${encodeURIComponent(relativePath)}&baseVersion=${baseVersion}`,
+        "PUT",
+        bytes,
+        true,
+        true
+      );
+      return response.json as { ok: true; relativePath: string; version: number; sha256: string };
+    } catch (error) {
+      const conflict = error instanceof Error ? (error as Error & Record<string, unknown>) : undefined;
+      if (conflict?.code === "VERSION_CONFLICT") {
+        // The relay omits serverVersion/serverSha256 for a writer that cannot read the file.
+        throw new RawVersionConflictError(
+          conflict.message,
+          typeof conflict.serverVersion === "number" ? conflict.serverVersion : null,
+          typeof conflict.serverSha256 === "string" ? conflict.serverSha256 : null
+        );
+      }
+      throw error;
+    }
   }
 
   /** Keep the version inside the guard so legacy relays cannot silently ignore the precondition. */
@@ -565,13 +629,15 @@ export class RelayApiClient implements RelayFileApi {
     path: string,
     method: "GET" | "PUT",
     body?: Uint8Array,
-    allowPinnedRecovery = true
-  ): Promise<{ status: number; json: unknown; arrayBuffer: ArrayBuffer }> {
+    allowPinnedRecovery = true,
+    parseJson = false
+  ): Promise<RawResponse> {
     const headers = {
       ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
-      ...(body ? { "content-type": "application/octet-stream" } : {})
+      ...(body !== undefined ? { "content-type": "application/octet-stream" } : {})
     };
-    const requestBody = body
+    // `!== undefined`, not truthiness: a zero-byte upload is still an upload.
+    const requestBody = body !== undefined
       ? (body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer)
       : undefined;
     let response: Awaited<ReturnType<typeof pinnedRawRequest>> | Awaited<ReturnType<typeof requestUrl>>;
@@ -586,7 +652,7 @@ export class RelayApiClient implements RelayFileApi {
       if (allowPinnedRecovery && pinned && this.onPinnedTransportFailure) {
         const decision = await this.onPinnedTransportFailure(normalized);
         if (decision === "retry") {
-          return this.rawRequest(path, method, body, false);
+          return this.rawRequest(path, method, body, false, parseJson);
         }
       }
       throw normalized;
@@ -605,14 +671,53 @@ export class RelayApiClient implements RelayFileApi {
       throw error;
     }
     this.onAuthenticated?.();
+    // A successful raw GET body is bytes: only the JSON answer of a write is parsed.
     let json: unknown;
-    try {
-      json = response.json;
-    } catch {
-      json = undefined;
+    if (parseJson) {
+      try {
+        json = response.json;
+      } catch {
+        json = undefined;
+      }
     }
-    return { status: response.status, json, arrayBuffer: response.arrayBuffer };
+    return { status: response.status, json, arrayBuffer: response.arrayBuffer, headers: lowerCaseHeaders(response.headers) };
   }
+}
+
+type RawResponse = { status: number; json: unknown; arrayBuffer: ArrayBuffer; headers: Record<string, string> };
+
+export type RawRevisionRead =
+  | { kind: "ok"; bytes: Uint8Array; version: number; sha256: string; rawSha256: string }
+  | { kind: "conflict"; serverVersion: number; serverSha256: string | null }
+  | { kind: "not_phase_c" }
+  | { kind: "invalid" };
+
+/** A raw PUT lost a version race. The relay omits the server metadata for a writer without read access, hence `null`. */
+export class RawVersionConflictError extends Error {
+  readonly code = "VERSION_CONFLICT" as const;
+  constructor(
+    message: string,
+    readonly serverVersion: number | null,
+    readonly serverSha256: string | null
+  ) {
+    super(message);
+    this.name = "RawVersionConflictError";
+  }
+}
+
+const HEX_SHA256 = /^[0-9a-f]{64}$/;
+
+// Web Crypto hashes off the UI thread. `@vault-rooms/protocol`'s rawSha256 is synchronous, so a large download would
+// freeze Obsidian while it is checked.
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function lowerCaseHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+  const lowered: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers ?? {})) lowered[name.toLowerCase()] = value;
+  return lowered;
 }
 
 export function requestUrlWithTimeout(request: RequestUrlParam, timeoutMs: number): Promise<Awaited<ReturnType<typeof requestUrl>>> {

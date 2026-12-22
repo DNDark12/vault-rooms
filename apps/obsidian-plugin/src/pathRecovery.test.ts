@@ -89,6 +89,23 @@ describe("collision recovery replacement ownership", () => {
     expect(files.has("Room/Note.png")).toBe(false);
     expect(room.files["Note.png"]?.serverSha256).toBeNull();
   });
+
+  it.each(["base64", "bytes"])("creates the exact survivor bytes from a %s source beside the preserved local file", async (source) => {
+    const { files, vault, adapter, room } = fixture("png");
+    files.set("Room/Note.png", "AP+Aqg==");
+    room.pathCollisionKeys = [];
+    room.pathRecoveryKeys = ["note.png"];
+    const engine = new VaultSyncEngine(adapter, {} as never);
+    // A view into a larger buffer: only its own bytes may reach the vault.
+    const survivor = Uint8Array.from([9, 9, 0xff, 0x00, 0x80, 9]).subarray(2, 5);
+    const body = source === "bytes"
+      ? { bytes: survivor }
+      : { content: Buffer.from(survivor).toString("base64"), contentEncoding: "base64" as const };
+    await engine.applyRemoteChange(room, { relativePath: "note.png", version: 6, sha256: "server", ...body }, "device", true, true);
+    expect(vault.createBinary).toHaveBeenCalledOnce();
+    expect(files.get("Room/Note.png")).toBe("/wCA");
+    expect([...files.values()].sort()).toEqual(["/wCA", "AP+Aqg=="]);
+  });
 });
 
 describe("preserving cached text under an ambiguous folder", () => {
@@ -106,5 +123,22 @@ describe("preserving cached text under an ambiguous folder", () => {
     await engine.preserveRecoveredText(room, "secret/b.md", "unique cached second child", null, "device");
     expect([...copies.values()]).toEqual(["unique cached first child", "unique cached second child"]);
     expect([...copies.keys()].every(path => path.split("/").length === 2)).toBe(true);
+  });
+
+  it.each([["raw bytes", "png", "AQID", "BAUG"], ["text", "md", "local text", "edited text"]])("keeps one copy of %s across repeated attempts, and another once the file changes", async (_kind, extension, first, second) => {
+    const { files, adapter, room } = fixture(extension);
+    room.pathCollisionKeys = [];
+    room.pathRecoveryKeys = [`note.${extension}`];
+    const engine = new VaultSyncEngine(adapter, {} as never);
+    const preserve = () => engine.preserveRecoveredLocalFile(room, { relativePath: `note.${extension}`, sha256: "server" }, "device");
+    const copies = () => [...files].filter(([path]) => path.includes("(conflict")).map(([, content]) => content);
+    files.set(`Room/Note.${extension}`, first);
+    await preserve();
+    await preserve();
+    expect(copies()).toEqual([first]);
+    files.set(`Room/Note.${extension}`, second);
+    await preserve();
+    await preserve();
+    expect(copies()).toEqual([first, second]);
   });
 });

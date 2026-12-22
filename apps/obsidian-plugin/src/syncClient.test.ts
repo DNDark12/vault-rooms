@@ -1,6 +1,8 @@
+import { canonicalBase64Sha256 } from "@vault-rooms/protocol";
 import { describe, expect, it, vi } from "vitest";
-import { isTerminalSyncError } from "./pushCoordinator.js";
-import { canonicalPathForConflictCopy, createConflictCopyPath, isRoomBlockedFileType, isRoomListedFileType, mountPathForRoom, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type VaultAdapter } from "./syncClient.js";
+import { isTerminalSyncError, RoomPushCoordinator } from "./pushCoordinator.js";
+import { FakeBinaryRelay } from "../test/fakeBinaryRelay.js";
+import { canonicalPathForConflictCopy, createConflictCopyPath, isRoomBlockedFileType, isRoomListedFileType, mountPathForRoom, pullRemoteFile, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type RemoteFileContent, type VaultAdapter } from "./syncClient.js";
 
 class FakeVaultAdapter implements VaultAdapter {
   files = new Map<string, string>();
@@ -37,11 +39,11 @@ class FakeVaultAdapter implements VaultAdapter {
     this.files.delete(path);
   }
 
-  async recoverFile(path: string, copyPath: string, replacement?: { content: string; contentEncoding: "utf8" | "base64" }): Promise<void> {
+  async recoverFile(path: string, copyPath: string, replacement?: { text: string } | { bytes: Uint8Array }): Promise<void> {
     if (this.files.has(path)) await this.rename(path, copyPath);
     if (replacement) {
       if (this.files.has(path)) throw new Error("Destination exists");
-      this.files.set(path, replacement.content);
+      this.files.set(path, "bytes" in replacement ? Buffer.from(replacement.bytes).toString("base64") : replacement.text);
     }
   }
 
@@ -883,5 +885,519 @@ describe("ordinary Markdown deletes", () => {
     await engine.pushLocalDelete(room, "Note.md");
     expect(remove).toHaveBeenCalledWith("room", "Note.md", 4, { identity: { fileId: "note", epoch: 1 } });
     expect(room.files["Note.md"]).toBeUndefined();
+  });
+});
+
+describe("binary content carried as bytes", () => {
+  type Source = "base64" | "bytes";
+  const COPY = "Room/photo (conflict B 2026-07-06T120000).png";
+  const OLD = Uint8Array.from([0xff, 0x00, 0x80, 0x7f]);
+  const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0xff]);
+  // localSha256 recorded by the 0.3.0 engine for PNG: SHA-256 of the text "iVBORw0KGgoAAQL/".
+  const PNG_LOCAL_SHA256 = "365593c144d8163fee019cd0ae5672eaa588704a255dc804cb2a1a8a3be9c00c";
+
+  const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
+
+  /** The 0.3.0 fingerprint formula, kept independent of the code under test. */
+  async function legacySha256(bytes: Uint8Array): Promise<string> {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(base64(bytes)));
+    return Buffer.from(digest).toString("hex");
+  }
+
+  function remoteFile(source: Source, relativePath: string, version: number, bytes: Uint8Array): RemoteFileContent {
+    const meta = { relativePath, version, sha256: `server-${version}` };
+    if (source === "base64") return { ...meta, content: base64(bytes), contentEncoding: "base64" };
+    // A received frame hands over a view into a larger buffer, so the offset has to be honored.
+    const frame = new Uint8Array(bytes.byteLength + 9).fill(0xee);
+    frame.set(bytes, 5);
+    return { ...meta, bytes: frame.subarray(5, 5 + bytes.byteLength) };
+  }
+
+  async function setup(local?: Uint8Array, tracked?: { dirty: boolean }) {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const recoverFile = vi.spyOn(vault, "recoverFile");
+    const write = vi.spyOn(vault, "write");
+    const engine = new VaultSyncEngine(vault, api, () => new Date("2026-07-06T12:00:00Z"));
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, files: {} };
+    if (local) await vault.writeBinary("Room/photo.png", Uint8Array.from(local).buffer);
+    if (tracked) {
+      room.files["photo.png"] = { serverVersion: 1, serverSha256: "server-1", localSha256: await legacySha256(OLD), dirty: tracked.dirty };
+    }
+    return { vault, api, engine, room, recoverFile, write };
+  }
+
+  const disk = (vault: FakeVaultAdapter) => Object.fromEntries(vault.files);
+
+  it.each([0, 1, 2, 3, 4, 5, 4096, 3 * 65_536 - 1, 3 * 65_536, 3 * 65_536 + 1])("fingerprints %i bytes exactly as 0.3.0 did", async (length) => {
+    const bytes = Uint8Array.from({ length }, (_, index) => (index * 31 + 7) & 0xff);
+    expect(canonicalBase64Sha256(bytes)).toBe(await legacySha256(bytes));
+    expect(canonicalBase64Sha256(bytes)).toBe(await VaultSyncEngine.sha256(base64(bytes)));
+  });
+
+  describe.each<Source>(["base64", "bytes"])("from a %s source", (source) => {
+    it("applies a new and an updated file, and the next dirty scan finds nothing to push", async () => {
+      const { vault, engine, room, write } = await setup();
+      await engine.applyRemoteChange(room, remoteFile(source, "photo.png", 1, OLD), "B");
+      expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
+      expect(room.files).toEqual({
+        "photo.png": { serverVersion: 1, serverSha256: "server-1", localSha256: await legacySha256(OLD), dirty: false }
+      });
+
+      await engine.applyRemoteChange(room, remoteFile(source, "photo.png", 2, PNG), "B");
+      const applied = { serverVersion: 2, serverSha256: "server-2", localSha256: PNG_LOCAL_SHA256, dirty: false };
+      expect(disk(vault)).toEqual({ "Room/photo.png": base64(PNG) });
+      expect(room.files).toEqual({ "photo.png": applied });
+
+      await engine.reconcileLocalEdits(room);
+      expect(room.files).toEqual({ "photo.png": applied });
+
+      await vault.writeBinary("Room/photo.png", Uint8Array.from(OLD).buffer);
+      await engine.reconcileLocalEdits(room);
+      expect(room.files).toEqual({ "photo.png": { ...applied, localSha256: await legacySha256(OLD), dirty: true } });
+      expect(write).not.toHaveBeenCalled();
+    });
+
+    it("applies an empty file", async () => {
+      const { vault, engine, room } = await setup(OLD, { dirty: false });
+      const empty = new Uint8Array();
+      await engine.applyRemoteChange(room, remoteFile(source, "photo.png", 2, empty), "B");
+      expect(disk(vault)).toEqual({ "Room/photo.png": "" });
+      expect(room.files["photo.png"]?.localSha256).toBe(await legacySha256(empty));
+    });
+
+    it("keeps the old bytes of a dirty file in one conflict copy", async () => {
+      const { vault, engine, room, recoverFile } = await setup(OLD, { dirty: true });
+      await engine.applyRemoteChange(room, remoteFile(source, "photo.png", 2, PNG), "B");
+      expect(disk(vault)).toEqual({ "Room/photo.png": base64(PNG), [COPY]: base64(OLD) });
+      expect(room.files).toEqual({
+        "photo.png": { serverVersion: 2, serverSha256: "server-2", localSha256: PNG_LOCAL_SHA256, dirty: false }
+      });
+      expect(recoverFile).not.toHaveBeenCalled();
+    });
+
+    it.each(["local-only file", "paused collision"])("replaces a %s through recoverFile with bytes", async (kind) => {
+      const paused = kind === "paused collision";
+      const { vault, engine, room, recoverFile } = await setup(OLD, paused ? { dirty: false } : undefined);
+      await engine.applyRemoteChange(room, remoteFile(source, "photo.png", 2, PNG), "B", paused, paused);
+      expect(recoverFile).toHaveBeenCalledOnce();
+      const [path, copyPath, replacement] = recoverFile.mock.calls[0]!;
+      expect([path, copyPath]).toEqual(["Room/photo.png", COPY]);
+      expect(Object.keys(replacement!)).toEqual(["bytes"]);
+      expect([...(replacement as { bytes: Uint8Array }).bytes]).toEqual([...PNG]);
+      expect(disk(vault)).toEqual({ "Room/photo.png": base64(PNG), [COPY]: base64(OLD) });
+      expect(room.files).toEqual({
+        "photo.png": { serverVersion: 2, serverSha256: "server-2", localSha256: PNG_LOCAL_SHA256, dirty: false }
+      });
+    });
+
+    it("adopts a local-only file that already holds the incoming bytes without a copy", async () => {
+      const { vault, engine, room, recoverFile } = await setup(PNG);
+      await engine.applyRemoteChange(room, remoteFile(source, "photo.png", 1, PNG), "B");
+      expect(disk(vault)).toEqual({ "Room/photo.png": base64(PNG) });
+      expect(recoverFile).not.toHaveBeenCalled();
+      expect(room.files).toEqual({
+        "photo.png": { serverVersion: 1, serverSha256: "server-1", localSha256: PNG_LOCAL_SHA256, dirty: false }
+      });
+    });
+
+    it("lands Photo.PNG on the tracked photo.png entry", async () => {
+      const { vault, engine, room } = await setup(OLD, { dirty: false });
+      await engine.applyRemoteChange(room, remoteFile(source, "Photo.PNG", 2, PNG), "B");
+      expect(disk(vault)).toEqual({ "Room/photo.png": base64(PNG) });
+      expect(room.files).toEqual({
+        "photo.png": { serverVersion: 2, serverSha256: "server-2", localSha256: PNG_LOCAL_SHA256, dirty: false }
+      });
+    });
+  });
+
+  it("compares bytes, not base64 text, and keeps the wire hash of a noncanonical legacy encoding", async () => {
+    const { vault, engine, room, recoverFile } = await setup(OLD);
+    const unpadded = base64(OLD).replace(/=+$/, "");
+    expect(unpadded).not.toBe(base64(OLD));
+    await engine.applyRemoteChange(room, { relativePath: "photo.png", version: 1, sha256: "server-1", content: unpadded, contentEncoding: "base64" }, "B");
+    expect(recoverFile).not.toHaveBeenCalled();
+    expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
+    expect(room.files["photo.png"]?.localSha256).toBe(await VaultSyncEngine.sha256(unpadded));
+  });
+
+  it("preserves a quarantined binary only when it differs from the surviving version", async () => {
+    const { vault, engine, room } = await setup(OLD, { dirty: false });
+    await engine.preserveRecoveredLocalFile(room, { relativePath: "photo.png", sha256: await legacySha256(OLD) }, "B");
+    expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
+    await engine.preserveRecoveredLocalFile(room, { relativePath: "photo.png", sha256: await legacySha256(PNG) }, "B");
+    expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD), [COPY]: base64(OLD) });
+  });
+
+  it("still pushes base64 and keeps both binaries when that push conflicts", async () => {
+    const { vault, api, engine, room } = await setup(OLD, { dirty: true });
+    api.nextWrite = { ok: false, code: "VERSION_CONFLICT", serverVersion: 3, serverSha256: "server-3", serverContent: base64(PNG) };
+    await engine.pushLocalChange(room, "photo.png", "B");
+    expect(api.writes).toEqual([{ roomId: "r", relativePath: "photo.png", baseVersion: 1, content: base64(OLD) }]);
+    expect(disk(vault)).toEqual({ "Room/photo.png": base64(PNG), [COPY]: base64(OLD) });
+    expect(room.files).toEqual({
+      "photo.png": { serverVersion: 3, serverSha256: "server-3", localSha256: PNG_LOCAL_SHA256, dirty: false }
+    });
+  });
+
+  it.each(["the relay", "this device"])("adopts an empty local-only file when only %s treats its type as text", async (textSide) => {
+    const { vault, engine, room, recoverFile } = await setup();
+    const relayIsText = textSide === "the relay";
+    const relativePath = relayIsText ? "empty.png" : "empty.txt";
+    vault.files.set(`Room/${relativePath}`, "");
+    await engine.applyRemoteChange(room, { relativePath, version: 1, sha256: "server-1", content: "", contentEncoding: relayIsText ? "utf8" : "base64" }, "B");
+    expect(recoverFile).not.toHaveBeenCalled();
+    expect(disk(vault)).toEqual({ [`Room/${relativePath}`]: "" });
+    expect(room.files[relativePath]).toMatchObject({ serverVersion: 1, dirty: false });
+  });
+
+  it("does not adopt an empty local-only file for a body with content", async () => {
+    const { vault, engine, room } = await setup(new Uint8Array());
+    await engine.applyRemoteChange(room, { relativePath: "photo.png", version: 1, sha256: "server-1", content: "text", contentEncoding: "utf8" }, "B");
+    expect(disk(vault)).toEqual({ "Room/photo.png": "text", [COPY]: "" });
+  });
+
+  it("reads tracking after the file and before hashing it", async () => {
+    const { vault, api, engine, room } = await setup();
+    const track = (serverVersion: number) => {
+      room.files["Board.txt"] = { serverVersion, serverSha256: `server-${serverVersion}`, localSha256: null, dirty: true };
+    };
+    track(1);
+    vi.spyOn(vault, "read").mockImplementation(async () => {
+      track(5);
+      return "local";
+    });
+    const sha256 = vi.spyOn(VaultSyncEngine, "sha256").mockImplementation(async () => {
+      track(9);
+      return "local-sha";
+    });
+    vault.files.set("Room/Board.txt", "local");
+    await engine.pushLocalChange(room, "Board.txt", "B").finally(() => sha256.mockRestore());
+    expect(api.writes.map((write) => write.baseVersion)).toEqual([5]);
+  });
+
+  describe("over raw HTTP", () => {
+    type Encoding = "base64" | "raw";
+    const NEWER = Uint8Array.from([1, 2, 3]);
+    const encodings: Encoding[] = ["base64", "raw"];
+
+    /** `photo.png` holds a local edit of version 1 on disk; the relay serves `server` as its live file. */
+    async function pushSetup(encoding: Encoding, server: { version: number; bytes: Uint8Array } = { version: 1, bytes: NEWER }, local = OLD) {
+      const base = await setup(local, { dirty: true });
+      const relay = new FakeBinaryRelay();
+      relay.put("photo.png", server.version, server.bytes);
+      if (encoding === "raw") relay.enableRaw();
+      const engine = new VaultSyncEngine(base.vault, relay, () => new Date("2026-07-06T12:00:00Z"));
+      return { ...base, relay, engine, before: structuredClone(base.room.files) };
+    }
+
+    describe.each(encodings)("%s push", (encoding) => {
+      // An embedded 0.3.0 relay refuses a raw PUT without a body, so an empty file always travels as JSON.
+      it.each([["a binary", OLD, encoding], ["an empty", new Uint8Array(), "base64"]])("stores %s file and records the same tracking", async (_name, local, sentAs) => {
+        const { relay, engine, room, vault } = await pushSetup(encoding, undefined, local);
+        await engine.pushLocalChange(room, "photo.png", "B");
+        expect(relay.calls).toEqual([`PUT ${sentAs} photo.png@1`]);
+        expect([...relay.files.get("photo.png")!.bytes]).toEqual([...local]);
+        expect(disk(vault)).toEqual({ "Room/photo.png": base64(local) });
+        const sha256 = await legacySha256(local);
+        expect(room.files).toEqual({ "photo.png": { serverVersion: 2, serverSha256: sha256, localSha256: sha256, dirty: false } });
+      });
+
+      it("keeps both on a push conflict", async () => {
+        const { relay, engine, room, vault } = await pushSetup(encoding, { version: 3, bytes: PNG });
+        await engine.pushLocalChange(room, "photo.png", "B");
+        expect(relay.calls).toEqual(encoding === "raw" ? ["PUT raw photo.png@1", "GET raw photo.png@3"] : ["PUT base64 photo.png@1"]);
+        expect(disk(vault)).toEqual({ "Room/photo.png": base64(PNG), [COPY]: base64(OLD) });
+        expect(room.files).toEqual({
+          "photo.png": { serverVersion: 3, serverSha256: PNG_LOCAL_SHA256, localSha256: PNG_LOCAL_SHA256, dirty: false }
+        });
+      });
+
+      it("leaves the file and tracking alone when the writer may not read the server copy", async () => {
+        const { relay, engine, room, vault, before } = await pushSetup(encoding, { version: 3, bytes: PNG });
+        relay.canRead = false;
+        await expect(engine.pushLocalChange(room, "photo.png", "B")).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+        expect(relay.calls).toEqual([`PUT ${encoding} photo.png@1`]);
+        expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
+        expect(room.files).toEqual(before);
+      });
+
+      it("routes FILE_DELETED the same way", async () => {
+        const { relay, engine, room, vault, before } = await pushSetup(encoding);
+        relay.files.get("photo.png")!.deleted = true;
+        const error: unknown = await engine.pushLocalChange(room, "photo.png", "B").catch((reason: unknown) => reason);
+        expect(error).toMatchObject({ code: "FILE_DELETED" });
+        expect(isTerminalSyncError(error)).toBe(false);
+        expect(relay.calls).toEqual([`PUT ${encoding} photo.png@1`]);
+        expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
+        expect(room.files).toEqual(before);
+      });
+
+      it("bases the write on tracking that changed while the file was read", async () => {
+        const { relay, engine, room, vault } = await pushSetup(encoding, { version: 5, bytes: PNG });
+        const readBinary = vault.readBinary.bind(vault);
+        vi.spyOn(vault, "readBinary").mockImplementation(async (path) => {
+          const data = await readBinary(path);
+          room.files["photo.png"] = { ...room.files["photo.png"]!, serverVersion: 5 };
+          return data;
+        });
+        await engine.pushLocalChange(room, "photo.png", "B");
+        expect(relay.calls).toEqual([`PUT ${encoding} photo.png@5`]);
+      });
+    });
+
+    it("pushes text and Markdown as text even when raw is on", async () => {
+      const { relay, engine, room, vault } = await pushSetup("raw");
+      vault.files.set("Room/Board.md", "# hi");
+      const writeFile = vi.spyOn(relay, "writeFile").mockResolvedValue({ ok: true, relativePath: "Board.md", version: 1, sha256: "s" });
+      await engine.pushLocalChange(room, "Board.md", "B");
+      expect(writeFile).toHaveBeenCalledWith("r", "Board.md", 0, "# hi");
+      expect(relay.calls).toEqual([]);
+    });
+
+    it("never reads over raw to resolve a base64 conflict that came without the server copy", async () => {
+      const { relay, engine, room, vault, before } = await pushSetup("base64", { version: 3, bytes: PNG });
+      vi.spyOn(relay, "writeFile").mockRejectedValue(Object.assign(new Error("conflict"), { code: "VERSION_CONFLICT", serverVersion: 3, serverSha256: PNG_LOCAL_SHA256 }));
+      await expect(engine.pushLocalChange(room, "photo.png", "B")).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+      expect(relay.calls).toEqual([]);
+      expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
+      expect(room.files).toEqual(before);
+    });
+
+    it("leaves a conflict pending when a newer revision overtakes the follow-up read, then keeps both on that revision", async () => {
+      const { relay, engine, room, vault, before } = await pushSetup("raw", { version: 3, bytes: PNG });
+      relay.onRequest = (call) => {
+        if (call.startsWith("GET")) relay.put("photo.png", 4, NEWER);
+      };
+      await engine.pushLocalChange(room, "photo.png", "B");
+      expect(relay.calls).toEqual(["PUT raw photo.png@1", "GET raw photo.png@3"]);
+      expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
+      expect(room.files).toEqual(before);
+      expect(room.files["photo.png"]?.dirty).toBe(true);
+
+      await engine.applyRemoteChange(room, { ...relay.entry("photo.png"), bytes: NEWER }, "B");
+      expect(disk(vault)).toEqual({ "Room/photo.png": base64(NEWER), [COPY]: base64(OLD) });
+      expect(room.files["photo.png"]).toMatchObject({ serverVersion: 4, dirty: false });
+    });
+
+    it("surfaces the conflict when read access is lost before the follow-up read", async () => {
+      const { relay, engine, room, vault, before } = await pushSetup("raw", { version: 3, bytes: PNG });
+      relay.onRequest = (call) => {
+        if (call.startsWith("GET")) relay.canRead = false;
+      };
+      await expect(engine.pushLocalChange(room, "photo.png", "B")).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+      expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
+      expect(room.files).toEqual(before);
+    });
+
+    it("surfaces a failed follow-up read without touching the file", async () => {
+      const { relay, engine, room, vault, before } = await pushSetup("raw", { version: 3, bytes: PNG });
+      relay.onRequest = (call) => {
+        if (call.startsWith("GET")) throw new Error("connection dropped");
+      };
+      await expect(engine.pushLocalChange(room, "photo.png", "B")).rejects.toThrow("connection dropped");
+      expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
+      expect(room.files).toEqual(before);
+    });
+
+    describe("when the follow-up read fails its check", () => {
+      const MESSAGE = "The download did not match the server's file. It will be tried again.";
+      const failures: Array<[string, (relay: FakeBinaryRelay) => void]> = [
+        ["is not the requested revision", (relay) => {
+          relay.rawBinary.readFileRawRevision = async () => ({ kind: "invalid" });
+        }],
+        ["has other content for the same version", (relay) => {
+          relay.onRequest = (call) => {
+            if (call.startsWith("GET")) relay.put("photo.png", 3, NEWER);
+          };
+        }]
+      ];
+
+      it.each(failures)("fails the push without touching the file when the answer %s", async (_name, fail) => {
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const { relay, engine, room, vault, before } = await pushSetup("raw", { version: 3, bytes: PNG });
+        fail(relay);
+        const error = await engine.pushLocalChange(room, "photo.png", "B").catch((thrown: unknown) => thrown);
+        expect(error).toMatchObject({ message: MESSAGE, cause: { code: "VERSION_CONFLICT" } });
+        expect(isTerminalSyncError(error)).toBe(false);
+        expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
+        expect(room.files).toEqual(before);
+        expect(room.files["photo.png"]?.dirty).toBe(true);
+        warn.mockRestore();
+      });
+
+      it("is reported once per attempt, and the next normal trigger keeps both", async () => {
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const { relay, engine, room, vault, before } = await pushSetup("raw", { version: 3, bytes: PNG });
+        const read = relay.rawBinary.readFileRawRevision;
+        const attempts = vi.fn(async () => ({ kind: "invalid" as const }));
+        relay.rawBinary.readFileRawRevision = attempts;
+        const onError = vi.fn();
+        const onPersist = vi.fn();
+        const schedule = vi.fn(() => 0);
+        const coordinator = new RoomPushCoordinator({
+          room, syncEngine: engine, deviceName: "B", onPersist, onError, debounceMs: 1, isStillMounted: () => true, schedule, cancel: () => undefined
+        });
+        coordinator.retryPending();
+        await vi.waitFor(() => expect(onError).toHaveBeenCalled());
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        // Nothing retries on its own, and the file is not parked as a permanent failure.
+        expect(onError).toHaveBeenCalledOnce();
+        expect(onError).toHaveBeenCalledWith("photo.png", expect.objectContaining({ message: MESSAGE }));
+        expect(attempts).toHaveBeenCalledOnce();
+        expect(schedule).not.toHaveBeenCalled();
+        expect(room.files).toEqual(before);
+
+        relay.rawBinary.readFileRawRevision = read;
+        coordinator.retryPending();
+        await vi.waitFor(() => expect(room.files["photo.png"]?.dirty).toBe(false));
+        expect(disk(vault)).toEqual({ "Room/photo.png": base64(PNG), [COPY]: base64(OLD) });
+        expect(onError).toHaveBeenCalledOnce();
+        warn.mockRestore();
+      });
+    });
+
+    type Push = Awaited<ReturnType<typeof pushSetup>>;
+    it.each<[string, (push: Push) => void]>([
+      ["was deleted on the relay", ({ relay }) => { relay.files.get("photo.png")!.deleted = true; }],
+      ["was renamed on the relay", ({ relay }) => { relay.files.delete("photo.png"); }],
+      ["was edited locally", ({ vault }) => { vault.files.set("Room/photo.png", base64(NEWER)); }],
+      ["was deleted locally", ({ vault }) => { vault.files.delete("Room/photo.png"); }],
+      ["got new tracking", ({ room }) => { room.files["photo.png"] = { ...room.files["photo.png"]!, serverVersion: 2 }; }],
+      ["is in a room that was unmounted", ({ room }) => { room.unmounted = true; }],
+      ["is in a room that moved to another folder", ({ room }) => { room.mountPath = "Elsewhere"; }],
+      ["became a type the room refuses", ({ room }) => { room.blockExecutables = true; room.blockedFileExtensions = [".png"]; }],
+      ["was paused by a name collision", ({ room }) => { room.pathCollisionKeys = ["photo.png"]; }],
+      ["lost write access", ({ room }) => { room.canPushLocalEdits = false; }],
+      ["is on a connection that was replaced", ({ relay }) => { relay.capability.invalidate(); }]
+    ])("does not resolve a conflict for a file that %s during the follow-up read", async (_name, change) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const push = await pushSetup("raw", { version: 3, bytes: PNG });
+      const { relay, engine, room, vault } = push;
+      let expectedDisk!: Record<string, string>;
+      let expectedTracking!: MountedRoomState["files"];
+      relay.onRequest = (call) => {
+        if (!call.startsWith("GET")) return;
+        change(push);
+        expectedDisk = disk(vault);
+        expectedTracking = structuredClone(room.files);
+      };
+      await expect(engine.pushLocalChange(room, "photo.png", "B")).resolves.toBeUndefined();
+      expect(relay.calls).toEqual(["PUT raw photo.png@1", "GET raw photo.png@3"]);
+      expect(disk(vault)).toEqual(expectedDisk);
+      expect(room.files).toEqual(expectedTracking);
+      expect(room.files["photo.png"]?.dirty).toBe(true);
+      warn.mockRestore();
+    });
+
+    describe("against a relay swapped to 0.3.0 after raw was discovered", () => {
+      it("stores a raw PUT with the tracking a base64 push would record", async () => {
+        const { relay, engine, room } = await pushSetup("raw");
+        relay.phaseC = false;
+        await engine.pushLocalChange(room, "photo.png", "B");
+        expect(relay.calls).toEqual(["PUT raw photo.png@1"]);
+        expect([...relay.files.get("photo.png")!.bytes]).toEqual([...OLD]);
+        const sha256 = await legacySha256(OLD);
+        expect(room.files).toEqual({ "photo.png": { serverVersion: 2, serverSha256: sha256, localSha256: sha256, dirty: false } });
+      });
+
+      it("discards the unverified server copy and keeps both over base64 on the next attempt", async () => {
+        const { relay, engine, room, vault, before } = await pushSetup("raw", { version: 3, bytes: PNG });
+        relay.phaseC = false;
+        await engine.pushLocalChange(room, "photo.png", "B");
+        expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
+        expect(room.files).toEqual(before);
+        expect(relay.capability.httpEnabled(relay.capability.generation())).toBe(false);
+
+        await engine.pushLocalChange(room, "photo.png", "B");
+        expect(relay.calls).toEqual(["PUT raw photo.png@1", "GET raw photo.png@3", "LIST", "PUT base64 photo.png@1"]);
+        expect(disk(vault)).toEqual({ "Room/photo.png": base64(PNG), [COPY]: base64(OLD) });
+        expect(room.files["photo.png"]).toEqual({ serverVersion: 3, serverSha256: PNG_LOCAL_SHA256, localSha256: PNG_LOCAL_SHA256, dirty: false });
+      });
+    });
+
+    describe("pullRemoteFile", () => {
+      const room = { roomId: "r" };
+      function relayWith(bytes: Uint8Array) {
+        const relay = new FakeBinaryRelay();
+        relay.put("photo.png", 3, bytes);
+        return relay;
+      }
+
+      it("reads the listed revision as bytes when raw is on, and base64 otherwise", async () => {
+        const relay = relayWith(PNG);
+        const entry = relay.entry("photo.png");
+        expect(await pullRemoteFile(relay, room, entry, relay.capability.generation())).toMatchObject({ version: 3, content: base64(PNG) });
+        expect(await pullRemoteFile(relay, room, entry, relay.enableRaw())).toEqual({ ...entry, bytes: PNG });
+        expect(relay.calls).toEqual(["GET base64 photo.png", "GET raw photo.png@3"]);
+      });
+
+      it("uses base64 for text, for an older generation, and for an API without raw support", async () => {
+        const relay = relayWith(PNG);
+        relay.put("Board.txt", 1, NEWER);
+        const old = relay.enableRaw();
+        await pullRemoteFile(relay, room, relay.entry("Board.txt"), old);
+        relay.capability.invalidate();
+        relay.enableRaw();
+        await pullRemoteFile(relay, room, relay.entry("photo.png"), old);
+        await pullRemoteFile({ readFile: relay.readFile.bind(relay) }, room, relay.entry("photo.png"), old);
+        expect(relay.calls).toEqual(["GET base64 Board.txt", "GET base64 photo.png", "GET base64 photo.png"]);
+      });
+
+      it("asks for a later retry when the revision moved, without falling back to base64", async () => {
+        const relay = relayWith(PNG);
+        const entry = relay.entry("photo.png");
+        const generation = relay.enableRaw();
+        relay.put("photo.png", 4, NEWER);
+        expect(await pullRemoteFile(relay, room, entry, generation)).toBe("retry_later");
+        expect(relay.calls).toEqual(["GET raw photo.png@3"]);
+        expect(relay.capability.httpEnabled(generation)).toBe(true);
+      });
+
+      it.each(["an invalid response", "a hash other than the listed one"])("reports a failed check and logs %s", async (kind) => {
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const relay = relayWith(PNG);
+        const generation = relay.enableRaw();
+        const entry = relay.entry("photo.png");
+        if (kind === "an invalid response") relay.rawBinary.readFileRawRevision = async () => ({ kind: "invalid" });
+        else entry.sha256 = "b".repeat(64);
+        expect(await pullRemoteFile(relay, room, entry, generation)).toBe("check_failed");
+        expect(warn).toHaveBeenCalledOnce();
+        expect(relay.capability.httpEnabled(generation)).toBe(true);
+        warn.mockRestore();
+      });
+
+      it("discards an unverifiable body, re-lists once and pulls over base64 from a 0.3.0 relay", async () => {
+        const relay = relayWith(PNG);
+        const generation = relay.enableRaw();
+        relay.phaseC = false;
+        expect(await pullRemoteFile(relay, room, relay.entry("photo.png"), generation)).toMatchObject({ content: base64(PNG) });
+        expect(relay.calls).toEqual(["GET raw photo.png@3", "LIST", "GET base64 photo.png"]);
+        expect(relay.capability.generation()).toBeGreaterThan(generation);
+        expect(relay.capability.httpEnabled(relay.capability.generation())).toBe(false);
+      });
+
+      it("does not let a late 0.3.0 answer reset what a newer connection negotiated", async () => {
+        const relay = relayWith(PNG);
+        const generation = relay.enableRaw();
+        relay.phaseC = false;
+        relay.onRequest = (call) => {
+          if (!call.startsWith("GET raw")) return;
+          relay.capability.invalidate();
+          relay.enableRaw();
+        };
+        await pullRemoteFile(relay, room, relay.entry("photo.png"), generation);
+        expect(relay.calls).toEqual(["GET raw photo.png@3", "GET base64 photo.png"]);
+        expect(relay.capability.httpEnabled(relay.capability.generation())).toBe(true);
+      });
+
+      it("lets a permission error through instead of trying base64", async () => {
+        const relay = relayWith(PNG);
+        const generation = relay.enableRaw();
+        relay.canRead = false;
+        await expect(pullRemoteFile(relay, room, relay.entry("photo.png"), generation)).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+        expect(relay.calls).toEqual(["GET raw photo.png@3"]);
+      });
+    });
   });
 });

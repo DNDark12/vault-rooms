@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { App } from "obsidian";
+import { FakeBinaryRelay } from "../../test/fakeBinaryRelay.js";
 import type { RoomSummary } from "../apiClient.js";
+import { InvalidPinMaterialError, PinMismatchError } from "../pinnedTransport.js";
 import { VaultSyncEngine, type MountedRoomState, type RelayFileApi, type VaultAdapter } from "../syncClient.js";
+import { RoomSyncSocket } from "../syncWsClient.js";
 import { RoomMountController, type RoomMountControllerDeps } from "./RoomMountController.js";
 
 const notices = vi.hoisted(() => [] as string[]);
@@ -30,23 +33,24 @@ class FakeVaultAdapter implements VaultAdapter {
     this.files.set(path, content);
   }
 
-  async readBinary(): Promise<ArrayBuffer> {
-    throw new Error("not used in this test");
+  // Binary files are kept as their base64 text, as in syncClient.test.ts.
+  async readBinary(path: string): Promise<ArrayBuffer> {
+    return Uint8Array.from(Buffer.from(await this.read(path), "base64")).buffer;
   }
 
-  async writeBinary(): Promise<void> {
-    throw new Error("not used in this test");
+  async writeBinary(path: string, data: ArrayBuffer): Promise<void> {
+    this.files.set(path, Buffer.from(data).toString("base64"));
   }
 
   async delete(path: string): Promise<void> {
     this.files.delete(path);
   }
 
-  async recoverFile(path: string, copyPath: string, replacement?: { content: string; contentEncoding: "utf8" | "base64" }): Promise<void> {
+  async recoverFile(path: string, copyPath: string, replacement?: { text: string } | { bytes: Uint8Array }): Promise<void> {
     if (this.files.has(path)) await this.rename(path, copyPath);
     if (replacement) {
       if (this.files.has(path)) throw new Error("Destination exists");
-      this.files.set(path, replacement.content);
+      this.files.set(path, "bytes" in replacement ? Buffer.from(replacement.bytes).toString("base64") : replacement.text);
     }
   }
 
@@ -762,5 +766,596 @@ describe("remount with a pending journal delete", () => {
     });
     await controller.mountRoom(room);
     expect(await vault.exists("Room/" + assigned)).toBe(false);
+  });
+});
+
+describe("mounting binary files", () => {
+  const A = Uint8Array.from([0xff, 0x00, 0x80, 0x7f]);
+  const B = Uint8Array.from([1, 2, 3]);
+  const LOCAL = Uint8Array.from([9, 9]);
+  const EDITED = Uint8Array.from([7, 7, 7]);
+  const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
+
+  const relayError = (code: string) => Object.assign(new Error(code), { code });
+  const offline = () => Object.assign(new Error("offline"), { code: "ECONNREFUSED" });
+
+  function setup(phaseC = true) {
+    notices.length = 0;
+    const relay = new FakeBinaryRelay();
+    relay.phaseC = phaseC;
+    const vault = new FakeVaultAdapter();
+    const engine = new VaultSyncEngine(vault, relay);
+    const room: RoomSummary = { id: "r", name: "Room", type: "folder", sourcePath: "Room", mountName: "Room",
+      ownerUserId: "owner", conflictPolicy: "keep_both", permissions: ["sync:push"], capabilities: [], crdtEnabled: false, storedBytes: 0 };
+    const settings = { mountedRooms: {}, roomMountPaths: {}, mountRoot: "" } as unknown as RoomMountControllerDeps["settings"];
+    let activeServerId: string | undefined = "s";
+    const server = { id: "s", userId: "owner", deviceName: "device", securityState: "ok" };
+    // As in main.ts, only a mounted room gets a watcher.
+    const watching = new Set<string>();
+    const deps: RoomMountControllerDeps = {
+      app: { vault: { configDir: ".obsidian" } } as App, settings,
+      visibleRooms: [room], vaultAdapter: vault, getSyncEngine: () => engine, ensureCrdtSession: vi.fn(),
+      handleCrdtRoomSnapshot: vi.fn(async () => undefined), apiFor: () => relay as never,
+      requireActiveServer: () => {
+        if (!activeServerId) throw new Error("No active Vault Rooms server.");
+        return (activeServerId === server.id ? server : { ...server, id: activeServerId }) as never;
+      },
+      saveSettings: vi.fn(async () => undefined), renderOpenRoomsViews: vi.fn(),
+      stopWatchingRoom: vi.fn((id: string) => { watching.delete(id); }),
+      watchMountedRoom: vi.fn((id: string) => { if (settings.mountedRooms[id] && !settings.mountedRooms[id].unmounted) watching.add(id); }),
+      subscribeRoom: vi.fn(), unsubscribeRoom: vi.fn(), unbindCrdtRoom: vi.fn()
+    };
+    const switchServer = (id: string | undefined) => {
+      activeServerId = id;
+      relay.capability.invalidate();
+    };
+    // The live socket sees rooms the way main.ts shows them to it: an unmounted room does not exist.
+    const socket = new RoomSyncSocket({ id: "s", baseUrl: "http://localhost:1", deviceName: "device", securityMode: "plain" } as never, {
+      getMountedRoom: (id) => settings.mountedRooms[id]?.unmounted ? undefined : settings.mountedRooms[id],
+      getApi: () => relay as never, syncEngine: engine, rawBinaryCapability: relay.capability,
+      onApplied: () => undefined, onRevoked: () => undefined, onRoomDeleted: () => undefined, onAccessRevoked: () => undefined
+    });
+    const snapshot = () => (socket as unknown as { handleMessage(raw: string): Promise<void> }).handleMessage(JSON.stringify({
+      type: "room_snapshot", roomId: "r", files: [...relay.files.keys()].map((path) => ({ ...relay.entry(path), deleted: false }))
+    }));
+    return { relay, vault, engine, room, server, settings, deps, watching, switchServer, snapshot, controller: new RoomMountController(deps) };
+  }
+
+  /** A room tracked at version 1 and unmounted, edited on disk since, with version 2 on the relay. */
+  function setupEditedWhileUnmounted(phaseC = true) {
+    const world = setup(phaseC);
+    world.relay.put("a.png", 1, A);
+    const { sha256 } = world.relay.entry("a.png");
+    world.settings.mountedRooms.r = { roomId: "r", serverId: "s", mountPath: "Room", unmounted: true, canPushLocalEdits: true, files: {
+      "a.png": { serverVersion: 1, serverSha256: sha256, localSha256: sha256, dirty: false }
+    } };
+    world.relay.put("a.png", 2, B);
+    world.vault.files.set("Room/a.png", base64(LOCAL));
+    return world;
+  }
+
+  it.each([[true, "raw"], [false, "base64"]] as const)("pulls and pushes before hello_ok when the list says Phase C: %s", async (phaseC, encoding) => {
+    const { relay, vault, room, settings, controller } = setup(phaseC);
+    relay.put("a.png", 3, A);
+    vault.files.set("Room/local.png", base64(B));
+    await controller.mountRoom(room);
+    expect(relay.calls).toEqual(["LIST", encoding === "raw" ? "GET raw a.png@3" : "GET base64 a.png", `PUT ${encoding} local.png@0`]);
+    expect(Object.fromEntries(vault.files)).toEqual({ "Room/a.png": base64(A), "Room/local.png": base64(B) });
+    const a = relay.entry("a.png").sha256;
+    const local = relay.entry("local.png").sha256;
+    expect(settings.mountedRooms.r?.files).toEqual({
+      "a.png": { serverVersion: 3, serverSha256: a, localSha256: a, dirty: false },
+      "local.png": { serverVersion: 1, serverSha256: local, localSha256: local, dirty: false }
+    });
+    expect(notices).toEqual(["Mounted Room"]);
+  });
+
+  it("falls back to base64 once when the relay was swapped to 0.3.0 after the list", async () => {
+    const { relay, vault, room, controller } = setup();
+    relay.put("a.png", 3, A);
+    relay.put("b.png", 1, B);
+    const writeBinary = vi.spyOn(vault, "writeBinary");
+    const recoverFile = vi.spyOn(vault, "recoverFile");
+    relay.onRequest = (call) => {
+      if (call.startsWith("GET raw")) relay.phaseC = false;
+    };
+    await controller.mountRoom(room);
+    expect(relay.calls).toEqual(["LIST", "GET raw a.png@3", "LIST", "GET base64 a.png", "GET base64 b.png"]);
+    expect(relay.capability.httpEnabled(relay.capability.generation())).toBe(false);
+    expect(Object.fromEntries(vault.files)).toEqual({ "Room/a.png": base64(A), "Room/b.png": base64(B) });
+    expect(writeBinary.mock.calls.length + recoverFile.mock.calls.length).toBe(2);
+  });
+
+  it("leaves a file that changed during its pull to the room snapshot, and mounts the rest", async () => {
+    const { relay, vault, room, settings, deps, controller, snapshot } = setup();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    relay.put("a.png", 3, A);
+    relay.put("b.png", 1, B);
+    relay.onRequest = (call) => {
+      if (call.startsWith("GET raw a.png")) relay.put("a.png", 4, B);
+    };
+    await controller.mountRoom(room);
+    expect(Object.fromEntries(vault.files)).toEqual({ "Room/b.png": base64(B) });
+    expect(Object.keys(settings.mountedRooms.r!.files)).toEqual(["b.png"]);
+    expect(deps.subscribeRoom).toHaveBeenCalledWith("r");
+    // The snapshot that answers the subscription fetches it, so there is nothing for the user to look into.
+    expect(notices).toEqual(["Mounted Room"]);
+    expect(warn).not.toHaveBeenCalled();
+    await snapshot();
+    expect(vault.files.get("Room/a.png")).toBe(base64(B));
+    warn.mockRestore();
+  });
+
+  it("still reports a file whose download did not match the requested version", async () => {
+    const { relay, vault, room, settings, controller } = setup();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    relay.put("a.png", 3, A);
+    relay.rawBinary.readFileRawRevision = async () => ({ kind: "invalid" });
+    await controller.mountRoom(room);
+    expect(vault.files.size).toBe(0);
+    expect(settings.mountedRooms.r!.files).toEqual({});
+    expect(notices).toEqual(["Mounted Room, but 1 file couldn't sync. Check the console for details."]);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("keeps a paused name paused when its survivor changed during the pull", async () => {
+    const { relay, vault, room, settings, controller } = setup();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vault.files.set("Room/a.png", base64(A));
+    settings.mountedRooms.r = { roomId: "r", mountPath: "Room", pathCollisionKeys: ["a.png"], files: {} };
+    relay.put("a.png", 3, A);
+    relay.onRequest = (call) => {
+      if (call.startsWith("GET raw")) relay.put("a.png", 4, B);
+    };
+    await controller.mountRoom(room);
+    expect(settings.mountedRooms.r.pathRecoveryKeys).toEqual(["a.png"]);
+    expect(vault.files.get("Room/a.png")).toBe(base64(A));
+    warn.mockRestore();
+  });
+
+  it.each([
+    ["the list", "LIST", "other"],
+    ["a pull", "GET raw a.png", "other"],
+    ["a push", "PUT raw first.png", "other"],
+    ["a pull (signed out)", "GET raw a.png", undefined]
+  ])("stops writing when the active server changes during %s", async (_name, during, nextServer) => {
+    const { relay, vault, room, deps, switchServer, controller } = setup();
+    relay.put("a.png", 3, A);
+    relay.put("b.png", 1, B);
+    vault.files.set("Room/first.png", base64(A));
+    vault.files.set("Room/second.png", base64(B));
+    let diskAtSwitch!: Record<string, string>;
+    let callsAtSwitch!: string[];
+    relay.onRequest = (call) => {
+      if (!call.startsWith(during)) return;
+      switchServer(nextServer);
+      diskAtSwitch = Object.fromEntries(vault.files);
+      callsAtSwitch = [...relay.calls];
+    };
+    await controller.mountRoom(room);
+    expect(Object.fromEntries(vault.files)).toEqual(diskAtSwitch);
+    expect(relay.calls).toEqual(callsAtSwitch);
+    if (during === "LIST") expect(deps.handleCrdtRoomSnapshot).not.toHaveBeenCalled();
+    expect(deps.watchMountedRoom).not.toHaveBeenCalled();
+    expect(deps.subscribeRoom).not.toHaveBeenCalled();
+    expect(deps.saveSettings).toHaveBeenCalled();
+    expect(notices).toEqual(["Stopped mounting Room because the active server changed. Switch back and choose \"Add to this computer\" to finish."]);
+  });
+
+  describe.each([["raw", true], ["base64", false]] as const)("a room edited while it was unmounted (%s)", (_encoding, phaseC) => {
+    it.each(["LIST", "GET"])("keeps the edit when the active server changes during %s", async (during) => {
+      const { relay, vault, room, settings, switchServer, snapshot, controller } = setupEditedWhileUnmounted(phaseC);
+      relay.onRequest = (call) => {
+        if (call.startsWith(during)) switchServer("other");
+      };
+      await controller.mountRoom(room);
+      relay.onRequest = () => undefined;
+      // The panel offers "Add to this computer" again, which is what the notice asks for.
+      expect(controller.isRoomMounted("r")).toBe(false);
+
+      switchServer("s");
+      await snapshot();
+      expect(Object.fromEntries(vault.files)).toEqual({ "Room/a.png": base64(LOCAL) });
+      expect(settings.mountedRooms.r!.files["a.png"]).toMatchObject({ serverVersion: 1 });
+
+      await controller.mountRoom(room);
+      expect(controller.isRoomMounted("r")).toBe(true);
+      expect(vault.files.get("Room/a.png")).toBe(base64(B));
+      expect([...vault.files.values()].sort()).toEqual([base64(B), base64(LOCAL)].sort());
+    });
+
+    it("keeps an edit made after the switch to a file that this mount had already finished", async () => {
+      const { relay, vault, room, switchServer, snapshot, controller } = setupEditedWhileUnmounted(phaseC);
+      vault.files.set("Room/a.png", base64(A));
+      relay.put("b.png", 1, A);
+      const writeBinary = vault.writeBinary.bind(vault);
+      vault.writeBinary = async (path, data) => {
+        await writeBinary(path, data);
+        if (path === "Room/a.png") switchServer("other");
+      };
+      await controller.mountRoom(room);
+      expect(relay.calls.filter((call) => call.includes("b.png"))).toEqual([]);
+      expect(controller.isRoomMounted("r")).toBe(false);
+      vault.files.set("Room/a.png", base64(LOCAL));
+      relay.put("a.png", 3, A);
+
+      vault.writeBinary = writeBinary;
+      switchServer("s");
+      await snapshot();
+      expect(vault.files.get("Room/a.png")).toBe(base64(LOCAL));
+      await controller.mountRoom(room);
+      expect(vault.files.get("Room/a.png")).toBe(base64(A));
+      expect([...vault.files.values()]).toContain(base64(LOCAL));
+    });
+
+    it("keeps the edit when a snapshot arrives before the mount has looked for local edits", async () => {
+      const { relay, vault, room, deps, switchServer, snapshot, controller } = setupEditedWhileUnmounted(phaseC);
+      relay.onRequest = async (call) => {
+        if (call !== "LIST") return;
+        relay.onRequest = () => undefined;
+        switchServer("other");
+        switchServer("s");
+        await snapshot();
+      };
+      await controller.mountRoom(room);
+      expect(controller.isRoomMounted("r")).toBe(true);
+      expect(vault.files.get("Room/a.png")).toBe(base64(B));
+      expect([...vault.files.values()].sort()).toEqual([base64(B), base64(LOCAL)].sort());
+      // The live socket ignored the room until then; dropping its subscription makes the next one send a snapshot.
+      expect(deps.unsubscribeRoom).toHaveBeenCalledWith("r");
+      expect(vi.mocked(deps.unsubscribeRoom).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(deps.subscribeRoom).mock.invocationCallOrder[0]!);
+    });
+
+    it.each(["LIST", "GET"])("keeps the edit when the mount fails during %s", async (during) => {
+      const { relay, vault, room, deps, snapshot, controller } = setupEditedWhileUnmounted(phaseC);
+      relay.onRequest = (call) => {
+        if (call.startsWith(during)) throw offline();
+      };
+      await expect(controller.mountRoom(room)).rejects.toThrow("offline");
+      relay.onRequest = () => undefined;
+      expect(controller.isRoomMounted("r")).toBe(false);
+      expect(deps.saveSettings).toHaveBeenCalled();
+      await snapshot();
+      expect(Object.fromEntries(vault.files)).toEqual({ "Room/a.png": base64(LOCAL) });
+      await controller.mountRoom(room);
+      expect([...vault.files.values()].sort()).toEqual([base64(B), base64(LOCAL)].sort());
+    });
+  });
+
+  it.each(["LIST", "GET"])("stays unmounted when the room is unmounted during %s", async (during) => {
+    const { relay, vault, room, deps, controller } = setupEditedWhileUnmounted();
+    relay.onRequest = async (call) => {
+      if (call.startsWith(during)) await controller.unmountRoom("r");
+    };
+    await controller.mountRoom(room);
+    expect(controller.isRoomMounted("r")).toBe(false);
+    expect(Object.fromEntries(vault.files)).toEqual({ "Room/a.png": base64(LOCAL) });
+    expect(deps.subscribeRoom).not.toHaveBeenCalled();
+    expect(notices).toEqual(["Unmounted Room"]);
+  });
+
+  it("stays unmounted when the room is unmounted while the mount looks for local edits", async () => {
+    const { vault, room, deps, controller } = setupEditedWhileUnmounted();
+    vi.mocked(deps.handleCrdtRoomSnapshot!).mockImplementation(() => controller.unmountRoom("r"));
+    await controller.mountRoom(room);
+    expect(controller.isRoomMounted("r")).toBe(false);
+    expect(Object.fromEntries(vault.files)).toEqual({ "Room/a.png": base64(LOCAL) });
+  });
+
+  it("does not finish recovering paused names after the active server changed", async () => {
+    const { relay, vault, room, settings, switchServer, controller } = setup();
+    relay.put("a.png", 1, A);
+    settings.mountedRooms.r = { roomId: "r", mountPath: "Room", pathRecoveryKeys: ["absent.png"], files: {} };
+    vault.files.set("Room/absent.png", base64(LOCAL));
+    const recoverFile = vault.recoverFile.bind(vault);
+    vault.recoverFile = async (...args) => {
+      await recoverFile(...args);
+      switchServer("other");
+    };
+    await controller.mountRoom(room);
+    expect(vault.files.get("Room/a.png")).toBe(base64(A));
+    expect(vault.files.get("Room/absent.png")).toBe(base64(LOCAL));
+    expect(settings.mountedRooms.r.pathRecoveryKeys).toEqual(["absent.png"]);
+  });
+
+  it("does not unmount a room that a later attempt finished mounting", async () => {
+    const { relay, vault, room, switchServer, controller } = setupEditedWhileUnmounted();
+    let releaseList!: () => void;
+    relay.onRequest = (call) => {
+      if (call !== "LIST") return;
+      relay.onRequest = () => undefined;
+      return new Promise<void>((resolve) => { releaseList = resolve; });
+    };
+    const first = controller.mountRoom(room);
+    await controller.mountRoom(room);
+    const disk = Object.fromEntries(vault.files);
+    switchServer("other");
+    releaseList();
+    await first;
+    expect(controller.isRoomMounted("r")).toBe(true);
+    expect(Object.fromEntries(vault.files)).toEqual(disk);
+    expect(notices).toEqual(["Mounted Room"]);
+  });
+
+  // After any mount attempt ends, a room is either mounted and watched, or unmounted.
+  describe.each([["raw", true], ["base64", false]] as const)("overlapping mount attempts (%s)", (_encoding, phaseC) => {
+    it.each([
+      [2, "fails"], [3, "fails"], [2, "is abandoned by a server switch"], [3, "is abandoned by a server switch"]
+    ] as const)("returns the room to unmounted when the last of %i attempts %s", async (attempts, ending) => {
+      const { relay, vault, room, watching, switchServer, snapshot, controller } = setupEditedWhileUnmounted(phaseC);
+      let started = 1;
+      let lastFailed = false;
+      relay.onRequest = async (call) => {
+        // Every attempt gets past the check for local edits before the next one takes over.
+        if (call.startsWith("GET") && started < attempts) {
+          started += 1;
+          await controller.mountRoom(room).catch(() => { lastFailed = true; });
+        } else if (call === "LIST" && started === attempts) {
+          if (ending === "fails") throw offline();
+          switchServer("other");
+        }
+      };
+      await controller.mountRoom(room);
+      relay.onRequest = () => undefined;
+      expect(started).toBe(attempts);
+      expect(lastFailed).toBe(ending === "fails");
+      expect(controller.isRoomMounted("r")).toBe(false);
+      expect(watching.size).toBe(0);
+
+      switchServer("s");
+      vault.files.set("Room/a.png", base64(EDITED));
+      relay.put("a.png", 3, A);
+      await snapshot();
+      expect(vault.files.get("Room/a.png")).toBe(base64(EDITED));
+      await controller.mountRoom(room);
+      expect(controller.isRoomMounted("r")).toBe(true);
+      expect(watching.has("r")).toBe(true);
+      expect(vault.files.get("Room/a.png")).toBe(base64(A));
+      expect([...vault.files.values()]).toContain(base64(EDITED));
+    });
+
+    it("keeps a finished mount when another attempt, started while it saved its settings, fails", async () => {
+      const { relay, room, deps, watching, controller } = setupEditedWhileUnmounted(phaseC);
+      let second: Promise<unknown> | undefined;
+      vi.mocked(deps.saveSettings).mockImplementation(async () => {
+        if (second) return;
+        relay.onRequest = () => { throw offline(); };
+        second = controller.mountRoom(room).catch((error: unknown) => error);
+        await second;
+      });
+      await controller.mountRoom(room);
+      expect(await second).toMatchObject({ code: "ECONNREFUSED" });
+      expect(controller.isRoomMounted("r")).toBe(true);
+      expect(watching.has("r")).toBe(true);
+    });
+
+    it("keeps a mounted and watched room as it is when mounting it again fails", async () => {
+      const { relay, room, watching, controller } = setupEditedWhileUnmounted(phaseC);
+      await controller.mountRoom(room);
+      relay.onRequest = () => { throw offline(); };
+      await expect(controller.mountRoom(room)).rejects.toThrow("offline");
+      expect(controller.isRoomMounted("r")).toBe(true);
+      expect(watching.has("r")).toBe(true);
+    });
+
+    it.each(["the list request", "the check for local edits"])("returns a mounted room to unmounted when access is lost during %s of another mount", async (during) => {
+      const { relay, vault, engine, room, settings, deps, watching, snapshot, controller } = setupEditedWhileUnmounted(phaseC);
+      await controller.mountRoom(room);
+      relay.put("a.png", 3, A);
+      // What main.ts does on room_access_revoked and room_deleted.
+      const loseAccess = () => {
+        settings.mountedRooms.r!.unmounted = true;
+        deps.stopWatchingRoom("r");
+      };
+      relay.onRequest = (call) => {
+        if (call === "LIST" && during === "the list request") loseAccess();
+        if (call.startsWith("GET")) throw relayError("PERMISSION_DENIED");
+      };
+      if (during === "the check for local edits") {
+        const reconcile = engine.reconcileLocalEdits.bind(engine);
+        vi.spyOn(engine, "reconcileLocalEdits").mockImplementationOnce(async (state) => {
+          await reconcile(state);
+          loseAccess();
+        });
+      }
+      await expect(controller.mountRoom(room)).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+      expect(controller.isRoomMounted("r")).toBe(false);
+      expect(watching.size).toBe(0);
+
+      relay.onRequest = () => undefined;
+      vault.files.set("Room/a.png", base64(EDITED));
+      await snapshot();
+      expect(vault.files.get("Room/a.png")).toBe(base64(EDITED));
+      await controller.mountRoom(room);
+      expect(vault.files.get("Room/a.png")).toBe(base64(A));
+      expect([...vault.files.values()]).toContain(base64(EDITED));
+    });
+
+    it("leaves no watcher that a reconnect started during a mount that then fails", async () => {
+      const { relay, room, deps, watching, controller } = setupEditedWhileUnmounted(phaseC);
+      relay.onRequest = (call) => {
+        if (!call.startsWith("GET")) return;
+        deps.watchMountedRoom("r");
+        throw offline();
+      };
+      await expect(controller.mountRoom(room)).rejects.toThrow("offline");
+      expect(controller.isRoomMounted("r")).toBe(false);
+      expect(watching.size).toBe(0);
+    });
+  });
+
+  describe.each([["raw", true], ["base64", false]] as const)("a file that cannot be synced while mounting (%s)", (_encoding, phaseC) => {
+    const oneFailed = "Mounted Room, but 1 file couldn't sync. Check the console for details.";
+
+    function setupThreeFiles() {
+      const world = setup(phaseC);
+      world.relay.put("a.png", 1, A);
+      world.relay.put("b.png", 2, B);
+      world.relay.put("c.png", 1, A);
+      return { ...world, error: vi.spyOn(console, "error").mockImplementation(() => undefined) };
+    }
+
+    it.each(["cannot be read from the server", "is missing on the server", "cannot be written to disk"])("skips and reports a file that %s, and mounts the rest", async (problem) => {
+      const { relay, vault, room, settings, watching, snapshot, controller, error } = setupThreeFiles();
+      const recoverFile = vault.recoverFile.bind(vault);
+      if (problem === "cannot be written to disk") {
+        vault.recoverFile = async (path, ...rest) => {
+          // A disk error code looks like a network one; it still concerns this file only.
+          if (path === "Room/b.png") throw relayError("ENAMETOOLONG");
+          await recoverFile(path, ...rest);
+        };
+      } else {
+        relay.onRequest = (call) => {
+          if (call.includes("b.png")) throw relayError(problem === "is missing on the server" ? "NOT_FOUND" : "VALIDATION_ERROR");
+        };
+      }
+      await controller.mountRoom(room);
+      expect(Object.fromEntries(vault.files)).toEqual({ "Room/a.png": base64(A), "Room/c.png": base64(A) });
+      expect(Object.keys(settings.mountedRooms.r!.files)).toEqual(["a.png", "c.png"]);
+      expect(controller.isRoomMounted("r")).toBe(true);
+      expect(watching.has("r")).toBe(true);
+      expect(notices).toEqual([oneFailed]);
+      expect(error).toHaveBeenCalledOnce();
+      expect(error.mock.calls[0]![0]).toContain('"b.png"');
+
+      relay.onRequest = () => undefined;
+      vault.recoverFile = recoverFile;
+      await snapshot();
+      expect(vault.files.get("Room/b.png")).toBe(base64(B));
+      expect(settings.mountedRooms.r!.files["b.png"]).toMatchObject({ serverVersion: 2, dirty: false });
+      error.mockRestore();
+    });
+
+    it("keeps the tracking of an older synced version, so the next snapshot replaces it", async () => {
+      const { relay, vault, room, settings, snapshot, controller, error } = setupThreeFiles();
+      const { sha256 } = relay.entry("a.png");
+      const tracked = { serverVersion: 1, serverSha256: sha256, localSha256: sha256, dirty: false };
+      settings.mountedRooms.r = { roomId: "r", serverId: "s", mountPath: "Room", unmounted: true, files: { "b.png": { ...tracked } } };
+      vault.files.set("Room/b.png", base64(A));
+      relay.onRequest = (call) => {
+        if (call.includes("b.png")) throw relayError("VALIDATION_ERROR");
+      };
+      await controller.mountRoom(room);
+      expect(settings.mountedRooms.r.files["b.png"]).toEqual(tracked);
+      relay.onRequest = () => undefined;
+      await snapshot();
+      expect(vault.files.get("Room/b.png")).toBe(base64(B));
+      error.mockRestore();
+    });
+
+    it("leaves an edit made while unmounted waiting to be pushed", async () => {
+      const { relay, vault, room, settings, snapshot, controller } = setupEditedWhileUnmounted(phaseC);
+      const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      relay.onRequest = (call) => {
+        if (call.startsWith("GET")) throw relayError("VALIDATION_ERROR");
+      };
+      await controller.mountRoom(room);
+      relay.onRequest = () => undefined;
+      expect(settings.mountedRooms.r!.files["a.png"]).toMatchObject({ serverVersion: 1, dirty: true });
+      await snapshot();
+      expect(Object.fromEntries(vault.files)).toEqual({ "Room/a.png": base64(LOCAL) });
+      error.mockRestore();
+    });
+
+    it("skips and reports a deleted file that cannot be removed from disk", async () => {
+      const { relay, vault, room, settings, controller, error } = setupThreeFiles();
+      const { sha256 } = relay.entry("b.png");
+      settings.mountedRooms.r = { roomId: "r", serverId: "s", mountPath: "Room", unmounted: true, files: {
+        "b.png": { serverVersion: 1, serverSha256: sha256, localSha256: sha256, dirty: false }
+      } };
+      vault.files.set("Room/b.png", base64(B));
+      relay.files.get("b.png")!.deleted = true;
+      vault.delete = async () => { throw relayError("EBUSY"); };
+      await controller.mountRoom(room);
+      expect(Object.keys(Object.fromEntries(vault.files)).sort()).toEqual(["Room/a.png", "Room/b.png", "Room/c.png"]);
+      expect(settings.mountedRooms.r.files["b.png"]).toMatchObject({ serverVersion: 1, serverSha256: sha256 });
+      expect(notices).toEqual([oneFailed]);
+      error.mockRestore();
+    });
+
+    it.each<[string, () => Error]>([
+      ["the connection is refused", offline],
+      ["the request times out", () => relayError("ETIMEDOUT")],
+      ["Obsidian reports a network error", () => new Error("net::ERR_NETWORK_CHANGED")],
+      ["the login is refused", () => relayError("UNAUTHORIZED")],
+      ["access is refused", () => relayError("PERMISSION_DENIED")],
+      ["the server requires TLS", () => relayError("TLS_REQUIRED")],
+      ["the server presents another identity", () => new PinMismatchError("presented", "pinned")],
+      ["the saved identity is unusable", () => new InvalidPinMaterialError()],
+      ...["CERT_SIGNATURE_FAILURE", "CERT_UNTRUSTED", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+        "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "ERR_TLS_CERT_ALTNAME_INVALID", "ERR_TLS_HANDSHAKE_TIMEOUT",
+        "ERR_SSL_WRONG_VERSION_NUMBER", "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE"
+      ].map((code): [string, () => Error] => [`the certificate check fails with ${code}`, () => Object.assign(new Error("certificate failure"), { code })])
+    ])("stops at the first file when %s", async (_name, failure) => {
+      const { relay, vault, room, watching, controller } = setupThreeFiles();
+      const thrown = failure();
+      relay.onRequest = (call) => {
+        if (call.includes("b.png")) throw thrown;
+      };
+      await expect(controller.mountRoom(room)).rejects.toBe(thrown);
+      expect(relay.calls.filter((call) => call.includes("c.png"))).toEqual([]);
+      expect(controller.isRoomMounted("r")).toBe(false);
+      expect(watching.size).toBe(0);
+      expect(notices).toEqual([]);
+
+      relay.onRequest = () => undefined;
+      await controller.mountRoom(room);
+      expect(Object.fromEntries(vault.files)).toEqual({ "Room/a.png": base64(A), "Room/b.png": base64(B), "Room/c.png": base64(A) });
+    });
+
+    it.each(["securityState", "status"] as const)("stops when a failed request changes the connection's %s", async (field) => {
+      const { relay, room, server, controller } = setupThreeFiles();
+      relay.onRequest = (call) => {
+        if (!call.includes("b.png")) return;
+        // Set in place by ServerConnectionManager while it handles the failure.
+        Object.assign(server, field === "status" ? { status: "revoked" } : { securityState: "pin_mismatch" });
+        throw new Error("certificate signature failure");
+      };
+      await expect(controller.mountRoom(room)).rejects.toThrow("certificate signature failure");
+      expect(relay.calls.filter((call) => call.includes("c.png"))).toEqual([]);
+      expect(controller.isRoomMounted("r")).toBe(false);
+    });
+
+    it("stops when the room itself is gone", async () => {
+      const { relay, room, controller } = setupThreeFiles();
+      let gone = false;
+      relay.onRequest = (call) => {
+        if (call.includes("b.png")) gone = true;
+        if (gone) throw relayError("NOT_FOUND");
+      };
+      await expect(controller.mountRoom(room)).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(relay.calls.filter((call) => call.includes("c.png"))).toEqual([]);
+      expect(controller.isRoomMounted("r")).toBe(false);
+    });
+
+    it("explains the server switch instead of the request it broke", async () => {
+      const { relay, room, switchServer, controller } = setupThreeFiles();
+      relay.onRequest = (call) => {
+        if (!call.includes("b.png")) return;
+        switchServer("other");
+        throw offline();
+      };
+      await controller.mountRoom(room);
+      expect(controller.isRoomMounted("r")).toBe(false);
+      expect(notices).toEqual(["Stopped mounting Room because the active server changed. Switch back and choose \"Add to this computer\" to finish."]);
+    });
+  });
+
+  it("does not resolve an in-flight conflict for a room that was forgotten", async () => {
+    const { relay, vault, engine, settings, controller } = setup();
+    relay.put("a.png", 3, B);
+    relay.enableRaw();
+    vault.files.set("Room/a.png", base64(A));
+    const state: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, files: {
+      "a.png": { serverVersion: 1, serverSha256: "old", localSha256: "old", dirty: true }
+    } };
+    settings.mountedRooms.r = state;
+    relay.onRequest = async (call) => {
+      if (call.startsWith("GET")) await controller.forgetRoom("r");
+    };
+    await engine.pushLocalChange(state, "a.png", "device");
+    expect(relay.calls).toEqual(["PUT raw a.png@1", "GET raw a.png@3"]);
+    expect(Object.fromEntries(vault.files)).toEqual({ "Room/a.png": base64(A) });
   });
 });

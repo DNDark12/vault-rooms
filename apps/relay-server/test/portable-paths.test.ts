@@ -128,7 +128,7 @@ describe("portable path legacy preflight", () => {
       const registry = (app as unknown as {
         testConnectionRegistry: ConnectionRegistry;
       }).testConnectionRegistry;
-      registry.add({ id: owner.device.id, principal: repo.authenticateDeviceToken(owner.deviceToken), subscriptions: new Set([room.id]), capabilities: { crdt: true, presence: false, extendedBinarySync: true, portablePaths: true }, socket: { OPEN: 1, readyState: 1, send: payload => { messages.push(JSON.parse(payload)); }, close() { }, ping() { } } });
+      registry.add({ id: owner.device.id, principal: repo.authenticateDeviceToken(owner.deviceToken), subscriptions: new Set([room.id]), capabilities: { crdt: true, presence: false, extendedBinarySync: true, portablePaths: true, rawBinarySyncV1: false }, rawBinaryMaxPayloadBytes: 0, socket: { OPEN: 1, readyState: 1, send: payload => { messages.push(JSON.parse(String(payload))); }, close() { }, ping() { } } });
       const repaired = await app.inject({ method: "POST", url: `/api/rooms/${room.id}/files/rename`, headers, payload: { fileId: "a", relativePath: "Recovered.md" } });
       expect(repaired.statusCode).toBe(200);
       expect(repaired.json()).toMatchObject({ ok: true, fileId: "a", relativePath: "Recovered.md", oldRelativePath: "Note.md", epoch: 0 });

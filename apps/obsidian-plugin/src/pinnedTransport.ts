@@ -54,15 +54,15 @@ export async function pinnedRequest(
 export async function pinnedRawRequest(
   info: PinnedServerInfo,
   req: { url: string; method?: string; headers?: Record<string, string>; body?: ArrayBuffer | Uint8Array; timeoutMs?: number }
-): Promise<{ status: number; text: string; json: unknown; arrayBuffer: ArrayBuffer }> {
+): Promise<{ status: number; text: string; json: unknown; arrayBuffer: ArrayBuffer; headers: Record<string, string> }> {
   const response = await pinnedRequestBytes(info, req);
-  return withLazyJson(response.status, response.bytes);
+  return withLazyJson(response.status, response.bytes, response.headers);
 }
 
 async function pinnedRequestBytes(
   info: PinnedServerInfo,
   req: { url: string; method?: string; headers?: Record<string, string>; body?: string | ArrayBuffer | Uint8Array; timeoutMs?: number }
-): Promise<{ status: number; bytes: Buffer }> {
+): Promise<{ status: number; bytes: Buffer; headers: Record<string, string> }> {
   assertPinMaterial(info);
   return new Promise((resolve, reject) => {
     const request = httpsRequest(
@@ -95,7 +95,7 @@ async function pinnedRequestBytes(
         response.on("data", (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
         response.once("end", () => {
           window.clearTimeout(timeout);
-          resolve({ status: response.statusCode ?? 0, bytes: Buffer.concat(chunks) });
+          resolve({ status: response.statusCode ?? 0, bytes: Buffer.concat(chunks), headers: flattenHeaders(response.headers) });
         });
         response.once("error", (error) => {
           window.clearTimeout(timeout);
@@ -200,12 +200,36 @@ export async function fetchRotationProbe(baseUrl: string, timeoutMs = 10_000): P
   });
 }
 
-function withLazyJson(status: number, bytes: Buffer): { status: number; text: string; json: unknown; arrayBuffer: ArrayBuffer } {
+/** Node lower-cases header names; repeated headers arrive as arrays and are joined like fetch does. */
+function flattenHeaders(headers: Record<string, string | string[] | undefined>): Record<string, string> {
+  const flat: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (value !== undefined) flat[name.toLowerCase()] = Array.isArray(value) ? value.join(", ") : value;
+  }
+  return flat;
+}
+
+// Raw file downloads come through here, so the body is decoded only when a caller reads `text` or `json`:
+// decoding it always made them slower than base64 and kept a string of the file's size that nobody used.
+// `headers` rides along on the one object so callers never spread it: spreading would run both getters,
+// and a binary body is not JSON.
+function withLazyJson(
+  status: number,
+  bytes: Buffer,
+  headers: Record<string, string> = {}
+): { status: number; text: string; json: unknown; arrayBuffer: ArrayBuffer; headers: Record<string, string> } {
   const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
-  return Object.defineProperty({ status, text: bytes.toString("utf8"), arrayBuffer }, "json", {
-    enumerable: true,
-    get: () => JSON.parse(bytes.toString("utf8")) as unknown
-  }) as { status: number; text: string; json: unknown; arrayBuffer: ArrayBuffer };
+  return {
+    status,
+    arrayBuffer,
+    headers,
+    get text() {
+      return bytes.toString("utf8");
+    },
+    get json() {
+      return JSON.parse(bytes.toString("utf8")) as unknown;
+    }
+  };
 }
 
 function identitySpkiFromPeer(peer: DetailedPeerCertificate): string {

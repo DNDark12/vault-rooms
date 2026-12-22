@@ -362,6 +362,12 @@ function buildDevice(input: {
     controller.unbindTarget(roomId, relativePath);
   };
 
+  const readServerText = async (relativePath: string): Promise<string> => {
+    const file = await api.readFile(room.roomId, relativePath);
+    if (!("content" in file)) throw new Error(`Expected a text body for ${relativePath}`);
+    return file.content;
+  };
+
   return {
     name: input.name,
     vault,
@@ -413,7 +419,7 @@ function buildDevice(input: {
       await controller.syncOpenViews([{ vaultPath, view }]);
     },
     crdtMessageCount: () => sentCrdtMessages.length,
-    serverText: async () => (await api.readFile(room.roomId, NOTE)).content,
+    serverText: () => readServerText(NOTE),
     sessionOpen: () => crdt.isSessionOpen(room.roomId, NOTE),
     editorBound: () => controller.isBound(view),
     receivedCrdtTypes: () => receivedCrdtMessages.map((message) => message.type),
@@ -501,7 +507,7 @@ function buildDevice(input: {
     serverPaths: async () => (await api.listFiles(room.roomId)).files
       .filter((file) => !file.deleted)
       .map((file) => file.relativePath),
-    serverTextAt: async (relativePath) => (await api.readFile(room.roomId, relativePath)).content
+    serverTextAt: readServerText
   };
 }
 

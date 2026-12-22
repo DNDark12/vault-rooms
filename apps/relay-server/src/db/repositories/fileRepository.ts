@@ -13,6 +13,23 @@ export type FileWriteResult = {
   orphanedBlobKeys?: string[];
 };
 
+export type BinaryFileWriteResult = Omit<FileWriteResult, "content">;
+
+/** Values a byte write supplies in place of deriving them from base64 text. */
+export type BinaryWriteMetadata = { syncSha256: string; encodedLength: number; rawSizeBytes: number };
+
+export type FileWriteInput = {
+  roomId: string;
+  relativePath: string;
+  baseVersion: number;
+  actorUserId: string;
+  /** Raw-byte key already finalized by ContentWriteService. */
+  blobKey?: string;
+  /** A whole-file-lane write: rechecked here, as it commits, against the room switching this note
+   *  to live editing after the request's own check. */
+  wholeFileLane?: boolean;
+};
+
 export type FileDeleteResult = {
   ok: true;
   relativePath: string;
@@ -152,18 +169,9 @@ export class RelayFileRepository {
     return { file, content: version.content, blobKey: version.blob_key };
   }
 
-  writeFile(input: {
-    roomId: string;
-    relativePath: string;
-    baseVersion: number;
-    content: string;
-    actorUserId: string;
-    /** Raw-byte key already finalized by ContentWriteService. */
-    blobKey?: string;
-    /** A whole-file-lane write: rechecked here, as it commits, against the room switching this note
-     *  to live editing after the request's own check. */
-    wholeFileLane?: boolean;
-  }): FileWriteResult {
+  writeFile(input: FileWriteInput & { content: string; binary?: undefined }): FileWriteResult;
+  writeFile(input: FileWriteInput & { content?: undefined; binary: BinaryWriteMetadata; blobKey: string }): BinaryFileWriteResult;
+  writeFile(input: FileWriteInput & { content?: string; binary?: BinaryWriteMetadata }): FileWriteResult | BinaryFileWriteResult {
     input.relativePath = normalizeRelativePath(input.relativePath);
     const write = this.db.transaction(() => {
       if (input.wholeFileLane && isCrdtEligiblePath(input.relativePath) && this.getRoom(input.roomId)?.crdt_enabled) {
@@ -173,10 +181,18 @@ export class RelayFileRepository {
       const existing = this.getFile(input.roomId, input.relativePath);
       if (input.baseVersion === 0) assertPortablePath(input.relativePath);
       else if (existing) input.relativePath = existing.relative_path;
-      const sha256 = sha256Text(input.content);
-      const sizeBytes = Buffer.byteLength(input.content, "utf8");
       const contentType = contentTypeForPath(input.relativePath);
-      const rawSizeBytes = this.decodedByteLength(input.content, contentType);
+      if (input.binary && (contentType !== "binary" || !input.blobKey)) {
+        throw new AppError("VALIDATION_ERROR", "Byte writes are only valid for binary files stored as blobs.", 400);
+      }
+      if (input.content === undefined && !input.binary) {
+        throw new AppError("VALIDATION_ERROR", "A write needs either text content or binary metadata.", 400);
+      }
+      // Byte writes carry the values a base64 string would have produced, so no string is built.
+      const content = input.content ?? "";
+      const sha256 = input.binary ? input.binary.syncSha256 : sha256Text(content);
+      const sizeBytes = input.binary ? input.binary.encodedLength : Buffer.byteLength(content, "utf8");
+      const rawSizeBytes = input.binary ? input.binary.rawSizeBytes : this.decodedByteLength(content, contentType);
       const now = new Date().toISOString();
       const storageKey = input.blobKey ? `blob:${input.blobKey}` : `sha256:${sha256}`;
       const storedBytes = input.blobKey ? rawSizeBytes : sizeBytes;
@@ -201,9 +217,9 @@ export class RelayFileRepository {
             )
             .run(fileId, input.roomId, input.relativePath, contentType, version, sha256, sizeBytes, rawSizeBytes, input.actorUserId, now, now, portablePathKey(input.relativePath));
         }
-        const orphanedBlobKeys = this.insertFileVersion({ fileId, version, sha256, sizeBytes, rawSizeBytes, storageKey, content: input.content, actorUserId: input.actorUserId, now, blobKey: input.blobKey });
+        const orphanedBlobKeys = this.insertFileVersion({ fileId, version, sha256, sizeBytes, rawSizeBytes, storageKey, content, actorUserId: input.actorUserId, now, blobKey: input.blobKey });
         this.auditFileEvent(input.roomId, input.actorUserId, version === 1 ? "file.created" : "file.updated", fileId, input.relativePath, version);
-        return { ok: true as const, relativePath: input.relativePath, version, sha256, content: input.content, ...(orphanedBlobKeys.length ? { orphanedBlobKeys } : {}) };
+        return { ok: true as const, relativePath: input.relativePath, version, sha256, ...(input.binary ? {} : { content }), ...(orphanedBlobKeys.length ? { orphanedBlobKeys } : {}) };
       }
 
       if (!existing || existing.deleted_at) {
@@ -229,9 +245,9 @@ export class RelayFileRepository {
           "update files set version = ?, sha256 = ?, size_bytes = ?, raw_size_bytes = ?, updated_by_user_id = ?, updated_at = ? where id = ?"
         )
         .run(version, sha256, sizeBytes, rawSizeBytes, input.actorUserId, now, existing.id);
-      const orphanedBlobKeys = this.insertFileVersion({ fileId: existing.id, version, sha256, sizeBytes, rawSizeBytes, storageKey, content: input.content, actorUserId: input.actorUserId, now, blobKey: input.blobKey });
+      const orphanedBlobKeys = this.insertFileVersion({ fileId: existing.id, version, sha256, sizeBytes, rawSizeBytes, storageKey, content, actorUserId: input.actorUserId, now, blobKey: input.blobKey });
       this.auditFileEvent(input.roomId, input.actorUserId, "file.updated", existing.id, input.relativePath, version);
-      return { ok: true as const, relativePath: input.relativePath, version, sha256, content: input.content, ...(orphanedBlobKeys.length ? { orphanedBlobKeys } : {}) };
+      return { ok: true as const, relativePath: input.relativePath, version, sha256, ...(input.binary ? {} : { content }), ...(orphanedBlobKeys.length ? { orphanedBlobKeys } : {}) };
     });
     return write();
   }

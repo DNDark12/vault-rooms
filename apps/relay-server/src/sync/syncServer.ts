@@ -6,6 +6,7 @@ import {
   isLegacyEligiblePath,
   isValidBase64,
   normalizeRelativePath,
+  rawSha256,
   type SyncClientMessage
 } from "@vault-rooms/protocol";
 import { createId } from "@vault-rooms/protocol";
@@ -17,10 +18,11 @@ import { assertRoomPermission, hasRoomPermission } from "../services/policyServi
 import { roomSnapshot, visibleRoomFiles } from "../services/roomSnapshot.js";
 import { formatFileLimit } from "../services/userFacingMessages.js";
 import { fileContentByteLength } from "../services/fileContentSize.js";
+import { deliverBinaryRevision } from "./binaryDelivery.js";
 import { ConnectionRegistry, sendJson, type SyncConnection, type SyncSocket } from "./connectionRegistry.js";
 import type { CrdtDocManager } from "./crdtDocManager.js";
 import type { PresenceService } from "./presenceService.js";
-import type { ContentWriteService } from "../storage/contentWriteService.js";
+import { decodeTransportContent, type ContentWriteService } from "../storage/contentWriteService.js";
 
 export type SyncTimerHost = {
   setInterval(callback: () => void, delayMs: number): unknown;
@@ -76,7 +78,8 @@ export function handleSyncSocket(
     socket,
     principal: null,
     subscriptions: new Set(),
-    capabilities: { crdt: false, presence: false, extendedBinarySync: false }
+    capabilities: { crdt: false, presence: false, extendedBinarySync: false, rawBinarySyncV1: false },
+    rawBinaryMaxPayloadBytes: 0
   };
   registry.add(connection);
 
@@ -160,6 +163,24 @@ export function startInQueueTurn<T>(
   }).then(() => started);
 }
 
+/** The relay always advertises its own raw binary support; each connection negotiates it separately. */
+function helloOkCapabilities(maxFileBytes: number) {
+  return {
+    crdtOperationReceipts: true,
+    portablePaths: true,
+    guardedJournalDeletes: true,
+    guardedMarkdownDeletes: true,
+    rawBinarySyncV1: true,
+    maxFileBytes
+  };
+}
+
+/** A client-supplied limit is untrusted: anything that is not a non-negative integer counts as 0, and the relay maximum caps the rest. */
+function clampRawBinaryLimit(value: unknown, maxFileBytes: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return 0;
+  return Math.min(value, maxFileBytes);
+}
+
 async function handleMessage(
   repo: RelayRepository,
   registry: ConnectionRegistry,
@@ -219,7 +240,7 @@ async function handleMessage(
           requestId: message.requestId,
           userId: current.userId,
           deviceId: current.deviceId,
-          capabilities: { crdtOperationReceipts: true, portablePaths: true, guardedJournalDeletes: true, guardedMarkdownDeletes: true }
+          capabilities: helloOkCapabilities(options.maxFileBytes)
         });
         return;
       }
@@ -232,8 +253,12 @@ async function handleMessage(
         crdt: Boolean(message.capabilities?.crdt),
         presence: Boolean(message.capabilities?.crdt && message.capabilities?.presence),
         extendedBinarySync: Boolean(message.capabilities?.extendedBinarySync),
-        portablePaths: Boolean(message.capabilities?.portablePaths)
+        portablePaths: Boolean(message.capabilities?.portablePaths),
+        rawBinarySyncV1: message.capabilities?.rawBinarySyncV1 === true
       };
+      connection.rawBinaryMaxPayloadBytes = connection.capabilities.rawBinarySyncV1
+        ? clampRawBinaryLimit(message.rawBinaryMaxPayloadBytes, options.maxFileBytes)
+        : 0;
       options.onAuthenticated();
       repo.audit({
         teamId: null,
@@ -249,7 +274,7 @@ async function handleMessage(
         requestId: message.requestId,
         userId: principal.userId,
         deviceId: principal.deviceId,
-        capabilities: { crdtOperationReceipts: true, portablePaths: true, guardedJournalDeletes: true, guardedMarkdownDeletes: true }
+        capabilities: helloOkCapabilities(options.maxFileBytes)
       });
     } catch {
       // A malformed/missing token, or any other unexpected failure - treat it the same as an
@@ -424,29 +449,47 @@ async function handleMessage(
         sha256: result.sha256
       });
       const fileChangeAclRules = repo.listAclRulesForRoom(room.id);
-      registry.broadcastToRoom(
-        room.id,
-        {
-          type: "remote_file_change",
+      const updatedBy = { userId: connection.principal.userId, displayName: connection.principal.userDisplayName };
+      const canReceive = (principal: DevicePrincipal) =>
+        hasRoomPermission({ repo, principal, room, permission: "file:read", relativePath, aclRules: fileChangeAclRules });
+      // Mixed-version compatibility (2026-08-03 sync-widening) - see isLegacyEligiblePath's doc
+      // comment: a connection that hasn't advertised extendedBinarySync never receives fanout
+      // for a path it wouldn't have understood before the widening.
+      const connectionFilter = (recipient: SyncConnection) => recipient.capabilities.extendedBinarySync || isLegacyEligiblePath(relativePath);
+      if (contentEncoding === "base64") {
+        const bytes = decodeTransportContent(message.content, "binary");
+        deliverBinaryRevision(registry, {
           roomId: room.id,
           relativePath: result.relativePath,
           version: result.version,
           sha256: result.sha256,
-          content: message.content,
-          contentEncoding,
-          updatedBy: { userId: connection.principal.userId, displayName: connection.principal.userDisplayName },
-          updatedAt: new Date().toISOString()
-        },
-        {
+          rawSha256: rawSha256(bytes),
+          bytes,
+          submittedBase64: message.content,
+          updatedBy,
+          updatedAt: new Date().toISOString(),
           exclude: connection,
-          canReceive: (principal) =>
-            hasRoomPermission({ repo, principal, room, permission: "file:read", relativePath, aclRules: fileChangeAclRules }),
-          // Mixed-version compatibility (2026-08-03 sync-widening) - see isLegacyEligiblePath's doc
-          // comment: a connection that hasn't advertised extendedBinarySync never receives fanout
-          // for a path it wouldn't have understood before the widening.
-          connectionFilter: (recipient) => recipient.capabilities.extendedBinarySync || isLegacyEligiblePath(relativePath)
-        }
-      );
+          canReceive,
+          connectionFilter
+        });
+      }
+      else {
+        registry.broadcastToRoom(
+          room.id,
+          {
+            type: "remote_file_change",
+            roomId: room.id,
+            relativePath: result.relativePath,
+            version: result.version,
+            sha256: result.sha256,
+            content: message.content,
+            contentEncoding,
+            updatedBy,
+            updatedAt: new Date().toISOString()
+          },
+          { exclude: connection, canReceive, connectionFilter }
+        );
+      }
     } catch (error) {
       sendRejection(connection.socket, message.requestId, error);
     }

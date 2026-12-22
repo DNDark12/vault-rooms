@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   AppError,
@@ -6,14 +7,19 @@ import {
   PRODUCT_NAME,
   PRODUCT_VERSION,
   type IdentityRotationRecord,
+  type ListFilesResponse,
+  type RawFileFrameMetadata,
+  type SyncClientMessage,
+  type SyncServerMessage,
   type SecurityUpgradeInfo,
   verifyInviteAcceptanceProof
 } from "./index.js";
 
 describe("protocol metadata", () => {
-  it("uses the v0.2 product identity", () => {
+  it("reports the product name and the version of this package", () => {
+    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
     expect(PRODUCT_NAME).toBe("vault-rooms");
-    expect(PRODUCT_VERSION).toBe("0.2.8");
+    expect(PRODUCT_VERSION).toBe(version);
   });
 
   it("exposes the TLS security protocol contract", () => {
@@ -58,5 +64,40 @@ describe("protocol metadata", () => {
     expect(verifyInviteAcceptanceProof("tr_dev_secret", proof, binding)).toBe(true);
     expect(verifyInviteAcceptanceProof("tr_dev_secret", proof, { ...binding, inviteToken: "tr_inv_other" })).toBe(false);
     expect(verifyInviteAcceptanceProof("tr_dev_secret", proof, { ...binding, identitySpkiSha256: "sha256:attacker" })).toBe(false);
+  });
+
+  it("types the Phase C negotiation and notice", () => {
+    const hello: SyncClientMessage = {
+      type: "hello",
+      requestId: "req_1",
+      token: "tok",
+      client: { kind: "obsidian-plugin", version: "0.4.0", deviceName: "test" },
+      capabilities: { rawBinarySyncV1: true },
+      rawBinaryMaxPayloadBytes: 1
+    };
+    const helloOk: SyncServerMessage = {
+      type: "hello_ok",
+      requestId: "req_1",
+      userId: "usr_1",
+      deviceId: "dev_1",
+      capabilities: { rawBinarySyncV1: true, maxFileBytes: 5_242_880 }
+    };
+    const metadata: RawFileFrameMetadata = {
+      type: "remote_file_change",
+      roomId: "room_1",
+      relativePath: "a.png",
+      version: 2,
+      sha256: "a".repeat(64),
+      rawSha256: "b".repeat(64),
+      byteLength: 10,
+      updatedBy: { userId: "usr_1", displayName: "User" },
+      updatedAt: "2026-12-21T00:00:00.000Z"
+    };
+    const { type: _type, ...rest } = metadata;
+    const available: SyncServerMessage = { ...rest, type: "remote_file_available" };
+    const listing: ListFilesResponse = { files: [{ relativePath: "a.png", version: 2, sha256: "a".repeat(64), deleted: false }], capabilities: { rawBinarySyncV1: true } };
+    for (const value of [hello, helloOk, available, listing]) {
+      expect(JSON.parse(JSON.stringify(value))).toEqual(value);
+    }
   });
 });

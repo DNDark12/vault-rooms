@@ -111,16 +111,23 @@ export function isValidUtf8(bytes: Uint8Array): boolean {
   }
 }
 
-const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const OUTSIDE_BASE64_ALPHABET = /[^A-Za-z0-9+/]/;
 
-/** True for well-formed standard base64 (correct alphabet and padding). Used to validate a
- *  binary-lane file_change/PUT payload before it's hashed and stored: a malformed or
- *  non-canonically-padded string can decode to different bytes on the sender than the receiver -
- *  or fail to decode at all - silently diverging the sha256 the relay records from the bytes a
- *  receiving client's own base64 decoder actually writes to disk. Empty string is valid (an empty
- *  file); does not attempt to validate anything about text-lane content, which is never base64. */
+/** True for standard base64 in shape: a length that is a multiple of four, only the standard alphabet
+ *  (no URL-safe characters or whitespace) and at most two `=` as padding at the end. Used to validate a
+ *  binary-lane file_change/PUT payload before it's hashed and stored, because decoders skip or cut off
+ *  at what they do not understand, and different decoders may not agree on the resulting bytes. The
+ *  unused bits of the last character are not checked: noncanonical text such as `QR==` is accepted,
+ *  and its recorded hash is that of the text as sent. Empty string is valid (an empty file).
+ *
+ *  A search for the first other character, not a pattern over the whole string: a repeated group runs
+ *  out of stack on a few megabytes. */
 export function isValidBase64(content: string): boolean {
-  return BASE64_PATTERN.test(content);
+  if (content.length % 4 !== 0) return false;
+  const padding = content.search(OUTSIDE_BASE64_ALPHABET);
+  if (padding === -1) return true;
+  const tail = content.slice(padding, padding + 3);
+  return tail === "=" || tail === "==";
 }
 
 /**

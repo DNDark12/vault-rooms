@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AppError } from "@vault-rooms/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { runMigrations } from "../src/db/migrations.js";
 import { RelayRepository } from "../src/db/repositories/relayRepository.js";
@@ -623,5 +624,185 @@ describe("decodeTransportContent / encodeRawBytesAsTransportContent", () => {
 
     expect(encodeRawBytesAsTransportContent(Buffer.from("hello", "utf8"), "markdown")).toBe("hello");
     expect(encodeRawBytesAsTransportContent(rawBytes, "binary")).toBe(rawBytes.toString("base64"));
+  });
+});
+
+describe("createContentWriteService - raw byte path", () => {
+  const bytesOfLength = (length: number): Buffer => Buffer.from(Array.from({ length }, (_, index) => (index * 31 + 5) % 256));
+
+  async function twoRoomService() {
+    const { db, repo, room } = await createTestRepo();
+    const other = repo.createRoom({ name: "Other", type: "folder", sourcePath: "/vault/other", mountName: "other", ownerUserId: "usr_owner", capabilities: [] });
+    const blobStore = createInMemoryBlobStore();
+    return { db, repo, room, other, blobStore, service: createContentWriteService(repo, blobStore) };
+  }
+
+  const versionMetadata = (repo: RelayRepository, roomId: string) => {
+    const file = repo.getFile(roomId, "image.bin")!;
+    const version = repo.latestFileVersion(file.id)!;
+    return { sha256: file.sha256, size_bytes: file.size_bytes, raw_size_bytes: file.raw_size_bytes, blob_key: version.blob_key };
+  };
+
+  it.each([0, 1, 2, 3, 5_242_880])("stores the same version metadata for raw bytes and base64 (%i bytes)", async (length) => {
+    const { repo, room, other, service } = await twoRoomService();
+    const bytes = bytesOfLength(length);
+
+    const viaBase64 = await service.writeFile({ roomId: room.id, relativePath: "image.bin", baseVersion: 0, content: bytes.toString("base64"), actorUserId: "usr_owner" });
+    const viaBytes = await service.writeFileBytes({ roomId: other.id, relativePath: "image.bin", baseVersion: 0, bytes, actorUserId: "usr_owner" });
+
+    expect(versionMetadata(repo, other.id)).toEqual(versionMetadata(repo, room.id));
+    expect(viaBytes.sha256).toBe(viaBase64.sha256);
+    expect(viaBytes.rawSha256).toBe(sha256Hex(bytes));
+    expect(viaBytes).not.toHaveProperty("content");
+  });
+
+  it("rejects non-binary paths", async () => {
+    const { room, service } = await twoRoomService();
+    await expect(service.writeFileBytes({ roomId: room.id, relativePath: "note.md", baseVersion: 0, bytes: Buffer.from("x"), actorUserId: "usr_owner" })).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+  });
+
+  it("reads the exact revision", async () => {
+    const { repo, room, service } = await twoRoomService();
+    const bytes = bytesOfLength(100);
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 0, bytes, actorUserId: "usr_owner" });
+
+    const read = await service.readFileBytes({ roomId: room.id, relativePath: "image.bin", ifVersion: 1 });
+    expect(Buffer.from(read.bytes).equals(bytes)).toBe(true);
+    expect(read.rawSha256).toBe(repo.latestFileVersion(read.file.id)!.blob_key);
+
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 1, bytes: bytesOfLength(7), actorUserId: "usr_owner" });
+    const current = repo.getFile(room.id, "image.bin")!;
+    const error = await service.readFileBytes({ roomId: room.id, relativePath: "image.bin", ifVersion: 1 }).catch((caught) => caught);
+    expect(error).toBeInstanceOf(AppError);
+    expect(error).toMatchObject({ code: "VERSION_CONFLICT", statusCode: 409, details: { serverVersion: 2, serverSha256: current.sha256 } });
+  });
+
+  it("reports a conflict when the blob was collected under the read", async () => {
+    const { repo, room } = await twoRoomService();
+    const backing = createInMemoryBlobStore();
+    let beforeGet: (() => void) | undefined;
+    const blobStore: BlobStore = {
+      ...backing,
+      async get(key) {
+        beforeGet?.();
+        beforeGet = undefined;
+        return undefined;
+      }
+    };
+    const service = createContentWriteService(repo, blobStore);
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 0, bytes: bytesOfLength(10), actorUserId: "usr_owner" });
+    beforeGet = () => {
+      repo.writeFile({ roomId: room.id, relativePath: "image.bin", baseVersion: 1, content: "AQID", actorUserId: "usr_owner" });
+    };
+
+    await expect(service.readFileBytes({ roomId: room.id, relativePath: "image.bin" })).rejects.toMatchObject({
+      code: "VERSION_CONFLICT",
+      details: { serverVersion: 2 }
+    });
+  });
+
+  it("keeps the existing error when the blob of the current row is missing", async () => {
+    const { repo, room, blobStore, service } = await twoRoomService();
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 0, bytes: bytesOfLength(10), actorUserId: "usr_owner" });
+    await blobStore.delete(repo.latestFileVersion(repo.getFile(room.id, "image.bin")!.id)!.blob_key!);
+
+    await expect(service.readFileBytes({ roomId: room.id, relativePath: "image.bin" })).rejects.toThrow("Missing referenced blob");
+  });
+
+  it("keeps conflicts metadata-only on the byte path", async () => {
+    const { room, service } = await twoRoomService();
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 0, bytes: bytesOfLength(10), actorUserId: "usr_owner" });
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 1, bytes: bytesOfLength(11), actorUserId: "usr_owner" });
+    const stale = (revealServerContent: boolean) =>
+      service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 1, bytes: bytesOfLength(12), actorUserId: "usr_other", revealServerContent }).then(() => { throw new Error("expected a conflict"); }, (caught: AppError) => caught);
+
+    const revealed = await stale(true);
+    expect(revealed.code).toBe("VERSION_CONFLICT");
+    expect(revealed.details).toEqual({ serverVersion: 2, serverSha256: expect.any(String) });
+    expect(revealed.details).not.toHaveProperty("serverContent");
+
+    const hidden = await stale(false);
+    expect(hidden.code).toBe("VERSION_CONFLICT");
+    expect(hidden.details).toBeUndefined();
+  });
+
+  const racingStore = (backing: BlobStore, beforeGet: () => void): BlobStore => ({
+    ...backing,
+    async get() {
+      beforeGet();
+      return undefined;
+    }
+  });
+
+  it("reports a deleted file when the blob goes missing because the file was deleted", async () => {
+    const { repo, room } = await twoRoomService();
+    const service = createContentWriteService(repo, racingStore(createInMemoryBlobStore(), () => {
+      repo.deleteFile({ roomId: room.id, relativePath: "image.bin", baseVersion: 1, actorUserId: "usr_owner" });
+    }));
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 0, bytes: bytesOfLength(10), actorUserId: "usr_owner" });
+
+    await expect(service.readFileBytes({ roomId: room.id, relativePath: "image.bin" })).rejects.toMatchObject({ code: "FILE_DELETED" });
+  });
+
+  it("reports a conflict when the blob goes missing because the file was renamed", async () => {
+    const { repo, room } = await twoRoomService();
+    const service = createContentWriteService(repo, racingStore(createInMemoryBlobStore(), () => {
+      repo.renameFile({ roomId: room.id, oldRelativePath: "image.bin", relativePath: "moved.bin", actorUserId: "usr_owner" });
+    }));
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 0, bytes: bytesOfLength(10), actorUserId: "usr_owner" });
+
+    await expect(service.readFileBytes({ roomId: room.id, relativePath: "image.bin" })).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+  });
+
+  it("leaves no new blob behind when a byte write is rejected for a version conflict", async () => {
+    const { room, blobStore, service } = await twoRoomService();
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 0, bytes: bytesOfLength(10), actorUserId: "usr_owner" });
+    const before = await blobStore.list();
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 1, bytes: bytesOfLength(11), actorUserId: "usr_owner" });
+    const afterV2 = await blobStore.list();
+    await expect(service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 1, bytes: bytesOfLength(30), actorUserId: "usr_other" })).rejects.toMatchObject({ code: "VERSION_CONFLICT" });
+
+    expect(before).toHaveLength(1);
+    expect(await blobStore.list()).toEqual(afterV2);
+  });
+
+  it("leaves no blob behind when a byte write fails validation", async () => {
+    const { room, blobStore, service } = await twoRoomService();
+    await expect(service.writeFileBytes({ roomId: room.id, relativePath: "note.md", baseVersion: 0, bytes: bytesOfLength(10), actorUserId: "usr_owner" })).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(await blobStore.list()).toEqual([]);
+  });
+
+  it("collects the superseded blob exactly as the base64 path does", async () => {
+    const { room, other, blobStore, service } = await twoRoomService();
+    const v1 = bytesOfLength(10);
+    const v2 = bytesOfLength(11);
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 0, bytes: v1, actorUserId: "usr_owner" });
+    await service.writeFileBytes({ roomId: room.id, relativePath: "image.bin", baseVersion: 1, bytes: v2, actorUserId: "usr_owner" });
+    expect(await blobStore.list()).toEqual([sha256Hex(v2)]);
+
+    const base64Store = createInMemoryBlobStore();
+    const { repo: repo2, room: room2 } = await createTestRepo();
+    const base64Service = createContentWriteService(repo2, base64Store);
+    await base64Service.writeFile({ roomId: room2.id, relativePath: "image.bin", baseVersion: 0, content: v1.toString("base64"), actorUserId: "usr_owner" });
+    await base64Service.writeFile({ roomId: room2.id, relativePath: "image.bin", baseVersion: 1, content: v2.toString("base64"), actorUserId: "usr_owner" });
+    expect(await base64Store.list()).toEqual(await blobStore.list());
+    void other;
+  });
+
+  it("rejects a repository write that has neither content nor binary metadata", async () => {
+    const { repo, room } = await twoRoomService();
+    expect(() => repo.writeFile({ roomId: room.id, relativePath: "image.bin", baseVersion: 0, actorUserId: "usr_owner" } as never)).toThrow(expect.objectContaining({ code: "VALIDATION_ERROR" }));
+    expect(repo.getFile(room.id, "image.bin")).toBeNull();
+  });
+
+  it("decodes a legacy inline row once", async () => {
+    const { db, repo, room, service } = await twoRoomService();
+    const bytes = bytesOfLength(50);
+    repo.writeFile({ roomId: room.id, relativePath: "image.bin", baseVersion: 0, content: bytes.toString("base64"), actorUserId: "usr_owner" });
+    expect(db.prepare("select count(*) as count from content_blobs").get()).toEqual({ count: 1 });
+
+    const read = await service.readFileBytes({ roomId: room.id, relativePath: "image.bin" });
+    expect(Buffer.from(read.bytes).equals(bytes)).toBe(true);
+    expect(read.rawSha256).toBe(sha256Hex(bytes));
   });
 });

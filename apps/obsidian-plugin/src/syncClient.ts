@@ -1,9 +1,14 @@
 import {
-  assertPortablePath, EXECUTABLE_FILE_EXTENSIONS, isBlockedFileType, isCrdtEligiblePath, isEligibleBinaryPath,
-  normalizeBlockedFileExtensions, portablePathKey, type FileIdentity
+  assertPortablePath, canonicalBase64Sha256, EXECUTABLE_FILE_EXTENSIONS, isBlockedFileType, isCrdtEligiblePath, isEligibleBinaryPath,
+  normalizeBlockedFileExtensions, portablePathKey, type FileIdentity, type ListFilesResponse
 } from "@vault-rooms/protocol";
+import type { RawRevisionRead } from "./apiClient.js";
+import type { RawBinaryCapability } from "./rawBinaryCapability.js";
 
 export type VaultChangeEvent = { type: "create" | "modify" | "delete"; path: string } | { type: "rename"; path: string; oldPath: string };
+
+/** A file's content in the form the vault stores it: a string for text, the original bytes for binary. */
+export type FileContent = { text: string } | { bytes: Uint8Array };
 
 export interface VaultAdapter {
   read(path: string): Promise<string>;
@@ -19,7 +24,7 @@ export interface VaultAdapter {
   rename(oldPath: string, newPath: string): Promise<void>;
   /** Move the current file to a local conflict copy, then create the survivor exclusively.
    * Recovery must never overwrite content read before an asynchronous preservation/download. */
-  recoverFile?(path: string, conflictCopyPath: string, replacement?: { content: string; contentEncoding: "utf8" | "base64" }): Promise<void>;
+  recoverFile?(path: string, conflictCopyPath: string, replacement?: FileContent): Promise<void>;
   /** Explicit local repair bypasses portable alias lookup only for the selected exact file. */
   renameExact?(oldPath: string, newPath: string): Promise<void>;
   /** Scoped synchronous tree discovery, including empty aliased folders. */
@@ -36,10 +41,18 @@ export interface VaultAdapter {
 export type RemoteFileContent = {
   relativePath: string;
   version: number;
+  /** The relay's recorded hash. For binary it covers the base64 text, never the raw bytes. */
   sha256: string;
-  content: string;
-  contentEncoding?: "utf8" | "base64";
   fileIdentity?: FileIdentity;
+} & ({ content: string; contentEncoding?: "utf8" | "base64" } | { bytes: Uint8Array });
+
+/** Raw transfer of binary files over HTTP. Use it only while `capability.httpEnabled()` says the relay supports it. */
+export type RawBinaryFileApi = {
+  capability: RawBinaryCapability;
+  readFileRawRevision(roomId: string, relativePath: string, ifVersion: number): Promise<RawRevisionRead>;
+  writeFileRawBytes(roomId: string, relativePath: string, baseVersion: number, bytes: Uint8Array): Promise<{ ok: true; relativePath: string; version: number; sha256: string }>;
+  /** Also records in `capability` what the relay says it supports. */
+  listFiles(roomId: string): Promise<ListFilesResponse>;
 };
 
 export type RelayFileApi = {
@@ -49,6 +62,7 @@ export type RelayFileApi = {
   ): Promise<RemoteFileContent>;
   writeFile(roomId: string, relativePath: string, baseVersion: number, content: string): Promise<{ ok: true; relativePath: string; version: number; sha256: string }>;
   deleteFile(roomId: string, relativePath: string, baseVersion: number, guard?: { identity?: FileIdentity }): Promise<{ ok: true; relativePath: string; version: number }>;
+  rawBinary?: RawBinaryFileApi;
 };
 
 export type MountedFileState = {
@@ -390,36 +404,38 @@ export class VaultSyncEngine {
   }
 
   /**
-   * Reads a synced file's content as the string form used for hashing/transport: raw text for
-   * Markdown/text/canvas/etc, or base64 for images/PDFs. `vault.read()` decodes bytes as UTF-8, so
-   * it silently corrupts binary files - `isEligibleBinaryPath` (keyed off the room-relative path,
-   * which shares the conflict copy's extension) picks the byte-accurate path instead.
+   * Reads a synced file as text (Markdown/text/canvas/etc) or as bytes (images/PDFs/etc).
+   * `vault.read()` decodes bytes as UTF-8, so it silently corrupts binary files -
+   * `isEligibleBinaryPath` (keyed off the room-relative path, which shares the conflict copy's
+   * extension) picks the byte-accurate path instead.
    */
-  private async readContent(path: string, relativePath: string, options: { forPush?: boolean } = {}): Promise<string> {
+  private async readContent(path: string, relativePath: string, options: { forPush?: boolean } = {}): Promise<FileContent> {
     if (isEligibleBinaryPath(relativePath)) {
-      return arrayBufferToBase64(await this.vault.readBinary(path));
+      return { bytes: new Uint8Array(await this.vault.readBinary(path)) };
     }
     // Pushed text has to be UTF-8: other bytes would arrive on every device as replacement characters.
     if (options.forPush && this.vault.readStrictUtf8) {
-      return this.vault.readStrictUtf8(path);
+      return { text: await this.vault.readStrictUtf8(path) };
     }
-    return this.vault.read(path);
+    return { text: await this.vault.read(path) };
   }
 
-  /**
-   * `contentEncoding`, when supplied, is the relay's authoritative classification (2026-08-03) and
-   * is trusted over this device's own local `isEligibleBinaryPath` guess - the whole point is that a
-   * receiver shouldn't have to re-derive it from the path extension at all. Omitted only when
-   * talking to a relay that predates the field, in which case the local guess is the only option
-   * (and, for a build new enough to have this code, agrees with a same-version relay anyway).
-   */
-  private async writeContent(path: string, relativePath: string, content: string, contentEncoding?: "utf8" | "base64"): Promise<void> {
-    const isBinary = contentEncoding ? contentEncoding === "base64" : isEligibleBinaryPath(relativePath);
-    if (isBinary) {
-      await this.vault.writeBinary(path, base64ToArrayBuffer(content));
+  /** Reads a synced file with the hash stored in `localSha256`; binary hashes its canonical base64 text. */
+  private async localFingerprint(
+    path: string,
+    relativePath: string
+  ): Promise<{ kind: "text"; text: string; sha256: string } | { kind: "binary"; bytes: Uint8Array; sha256: string }> {
+    const content = await this.readContent(path, relativePath);
+    const sha256 = await contentFingerprint(content);
+    return "bytes" in content ? { kind: "binary", bytes: content.bytes, sha256 } : { kind: "text", text: content.text, sha256 };
+  }
+
+  private async writeContent(path: string, content: FileContent): Promise<void> {
+    if ("bytes" in content) {
+      await this.vault.writeBinary(path, bytesToArrayBuffer(content.bytes));
       return;
     }
-    await this.vault.write(path, content);
+    await this.vault.write(path, content.text);
   }
 
   /** Protect data kept while a server key was quarantined before pulling its surviving identity. */
@@ -433,14 +449,31 @@ export class VaultSyncEngine {
     const relativePath = entry?.[0] ?? remote.relativePath;
     const path = mountedPath(room, relativePath);
     if (await this.vault.exists(path)) {
-      const content = await this.readContent(path, relativePath);
-      await this.preserveRecoveredText(room, relativePath, content, remote.sha256, deviceName);
+      const local = await this.localFingerprint(path, relativePath);
+      if (local.sha256 !== remote.sha256 && !(await this.hasRecoveredCopy(room, relativePath, local.sha256))) {
+        await this.writeRecoveredCopy(room, relativePath, local, deviceName);
+      }
     }
     // Do not clear pending intent here: the disk may change again before the survivor arrives.
   }
 
   async preserveRecoveredText(room: MountedRoomState, relativePath: string, content: string, expectedSha256: string | null, deviceName: string): Promise<void> {
     if (await VaultSyncEngine.sha256(content) === expectedSha256) return;
+    await this.writeRecoveredCopy(room, relativePath, { text: content }, deviceName);
+  }
+
+  /** True when an earlier attempt already kept this content next to the file. */
+  private async hasRecoveredCopy(room: MountedRoomState, relativePath: string, sha256: string): Promise<boolean> {
+    const key = portablePathKey(mountedPath(room, relativePath));
+    for (const path of await this.vault.list(room.mountPath)) {
+      const original = canonicalPathForConflictCopy(path);
+      if (original === null || portablePathKey(original) !== key) continue;
+      if ((await this.localFingerprint(path, relativePath)).sha256 === sha256) return true;
+    }
+    return false;
+  }
+
+  private async writeRecoveredCopy(room: MountedRoomState, relativePath: string, content: FileContent, deviceName: string): Promise<void> {
     const path = mountedPath(room, relativePath);
     let copyPath: string;
     try {
@@ -451,7 +484,7 @@ export class VaultSyncEngine {
       // text at the unambiguous room root so exact-folder repair can proceed safely.
       copyPath = await createConflictCopyPath(this.vault, mountedPath(room, relativePath.split("/").join(" - ")), deviceName, this.now());
     }
-    await this.writeContent(copyPath, relativePath, content);
+    await this.writeContent(copyPath, content);
   }
 
   async applyRemoteChange(
@@ -475,12 +508,12 @@ export class VaultSyncEngine {
     if (existingState && (remote.version < existingState.serverVersion || (!allowSameVersion && remote.version === existingState.serverVersion))) {
       return;
     }
-    await this.applyRemoteContent(room, existingState, path, remote.relativePath, deviceName, recoveringCollision, remote);
+    await this.applyRemoteContent(room, existingState, path, remote.relativePath, deviceName, recoveringCollision, incomingContent(remote));
     room.files[trackedPath] = {
       serverVersion: remote.version,
       ...(remote.fileIdentity && { fileIdentity: remote.fileIdentity }),
       serverSha256: remote.sha256,
-      localSha256: await VaultSyncEngine.sha256(remote.content),
+      localSha256: await receivedFingerprint(remote),
       dirty: false
     };
   }
@@ -518,9 +551,9 @@ export class VaultSyncEngine {
     relativePath: string,
     deviceName: string,
     recoveringCollision: boolean,
-    replacement?: { content: string; contentEncoding?: "utf8" | "base64" }
+    replacement?: FileContent
   ): Promise<void> {
-    if (recoveringCollision) return this.replaceRecoveredFile(path, relativePath, deviceName, replacement);
+    if (recoveringCollision) return this.replaceRecoveredFile(path, deviceName, replacement);
 
     // A file with no live server baseline here never came from the relay, so the relay's version cannot
     // replace or delete it: a writer's script created while its type was blocked has no dirty flag, and its
@@ -529,28 +562,24 @@ export class VaultSyncEngine {
     // Read-only divergence never forks a conflict copy, even with a stale dirty flag.
     if (room.canPushLocalEdits && (state?.dirty || localOnly)) {
       const local = await this.vault.exists(path) ? await this.readContent(path, relativePath) : undefined;
-      if (localOnly && local !== undefined && local === replacement?.content) return;
+      if (localOnly && local && replacement && sameContent(local, replacement)) return;
       // Move the current file and create exclusively, even if it was absent at the initial check.
-      if (localOnly && this.vault.recoverFile) return this.replaceRecoveredFile(path, relativePath, deviceName, replacement);
-      if (local !== undefined) {
-        await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), relativePath, local);
+      if (localOnly && this.vault.recoverFile) return this.replaceRecoveredFile(path, deviceName, replacement);
+      if (local) {
+        await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), local);
       }
     }
     if (replacement) {
-      await this.writeContent(path, relativePath, replacement.content, replacement.contentEncoding);
+      await this.writeContent(path, replacement);
     } else if (await this.vault.exists(path)) {
       await this.vault.delete(path);
     }
   }
 
-  private async replaceRecoveredFile(path: string, relativePath: string, deviceName: string,
-    replacement?: { content: string; contentEncoding?: "utf8" | "base64" }): Promise<void> {
+  private async replaceRecoveredFile(path: string, deviceName: string, replacement?: FileContent): Promise<void> {
     if (!this.vault.recoverFile) throw new Error("This vault adapter cannot safely recover a paused file.");
     const copyPath = await createConflictCopyPath(this.vault, path, deviceName, this.now());
-    await this.vault.recoverFile(path, copyPath, replacement && {
-      content: replacement.content,
-      contentEncoding: replacement.contentEncoding ?? (isEligibleBinaryPath(relativePath) ? "base64" : "utf8")
-    });
+    await this.vault.recoverFile(path, copyPath, replacement);
   }
 
   async listLocalPathCollisions(room: MountedRoomState): Promise<Array<{ key: string; paths: string[] }>> {
@@ -715,11 +744,11 @@ export class VaultSyncEngine {
     if (!(await this.vault.exists(path))) {
       return;
     }
-    const content = await this.readContent(path, relativePath, { forPush: true });
+    const local = await this.readContent(path, relativePath, { forPush: true });
     const entry = getMountedFileEntry(room, relativePath);
     const trackedPath = entry?.[0] ?? relativePath;
     const current = entry?.[1];
-    const localSha = await VaultSyncEngine.sha256(content);
+    const localSha = await contentFingerprint(local);
     if (current?.serverSha256 === localSha) {
       room.files[trackedPath] = { ...current, localSha256: localSha, dirty: false, localDeleted: false };
       return;
@@ -732,8 +761,14 @@ export class VaultSyncEngine {
     // (non-zero) version and the server would unconditionally reject it with FILE_DELETED.
     const baseVersion = current?.serverSha256 != null ? current.serverVersion : 0;
     if (baseVersion === 0) assertPortablePath(relativePath);
+    // An embedded 0.3.0 relay refuses a raw PUT without a body, and an empty file gains nothing from raw.
+    const rawBinary = "bytes" in local && local.bytes.byteLength > 0 ? this.api.rawBinary : undefined;
+    const generation = rawBinary?.capability.generation() ?? 0;
+    const raw = rawBinary?.capability.httpEnabled(generation) ? rawBinary : undefined;
     try {
-      const result = await this.api.writeFile(room.roomId, trackedPath, baseVersion, content);
+      const result = "bytes" in local && raw
+        ? await raw.writeFileRawBytes(room.roomId, trackedPath, baseVersion, local.bytes)
+        : await this.api.writeFile(room.roomId, trackedPath, baseVersion, "bytes" in local ? bytesToBase64(local.bytes) : local.text);
       room.files[trackedPath] = {
         serverVersion: result.version,
         serverSha256: result.sha256,
@@ -742,18 +777,44 @@ export class VaultSyncEngine {
       };
     } catch (error) {
       if (isVersionConflict(error)) {
-        await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), relativePath, content);
-        await this.writeContent(path, relativePath, error.serverContent);
-        room.files[trackedPath] = {
-          serverVersion: error.serverVersion,
-          serverSha256: error.serverSha256,
-          localSha256: await VaultSyncEngine.sha256(error.serverContent),
-          dirty: false
-        };
+        const { serverVersion: version, serverSha256: sha256, serverContent: content } = error;
+        await this.keepBothAfterPushConflict(path, trackedPath, room, local, { relativePath, version, sha256, content }, deviceName);
         return;
       }
-      throw error;
+      // A raw conflict names the server copy without carrying it. Without that metadata the writer may not
+      // read the file, so the push fails as a base64 conflict without `serverContent` does.
+      if (!raw || !isRawVersionConflict(error)) throw error;
+      const { canPushLocalEdits } = room;
+      const server = await readConflictingRevision(raw, room.roomId, trackedPath, generation, error);
+      if (!server) return;
+      // Reading took another request. Unless everything the push started from still holds, leave the file and
+      // its dirty flag alone; the coordinator's normal triggers push it again.
+      if (!(await this.vault.exists(path)) || (await this.localFingerprint(path, relativePath)).sha256 !== localSha) return;
+      if (
+        room.unmounted || room.canPushLocalEdits !== canPushLocalEdits || mountedPath(room, relativePath) !== path ||
+        isMountedPathBlocked(room, relativePath) || isRoomBlockedFileType(room, relativePath) ||
+        getMountedFileEntry(room, relativePath)?.[1] !== current || raw.capability.generation() !== generation
+      ) return;
+      await this.keepBothAfterPushConflict(path, trackedPath, room, local, server, deviceName);
     }
+  }
+
+  private async keepBothAfterPushConflict(
+    path: string,
+    trackedPath: string,
+    room: MountedRoomState,
+    local: FileContent,
+    server: RemoteFileContent,
+    deviceName: string
+  ): Promise<void> {
+    await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), local);
+    await this.writeContent(path, incomingContent(server));
+    room.files[trackedPath] = {
+      serverVersion: server.version,
+      serverSha256: server.sha256,
+      localSha256: await receivedFingerprint(server),
+      dirty: false
+    };
   }
 
   /**
@@ -842,8 +903,7 @@ export class VaultSyncEngine {
       return;
     }
     const path = mountedPath(room, relativePath);
-    const conflictContent = await this.readContent(conflictPath, relativePath);
-    await this.writeContent(path, relativePath, conflictContent);
+    await this.writeContent(path, await this.readContent(conflictPath, relativePath));
     if (await this.vault.exists(conflictPath)) {
       await this.vault.delete(conflictPath);
     }
@@ -877,8 +937,7 @@ export class VaultSyncEngine {
       if (!(await this.vault.exists(path))) {
         continue;
       }
-      const content = await this.readContent(path, relativePath);
-      const localSha = await VaultSyncEngine.sha256(content);
+      const { sha256: localSha } = await this.localFingerprint(path, relativePath);
       if (localSha !== tracked.localSha256) {
         room.files[relativePath] = { ...tracked, localSha256: localSha, dirty: true };
       }
@@ -886,13 +945,49 @@ export class VaultSyncEngine {
   }
 }
 
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  return Buffer.from(buffer).toString("base64");
+/**
+ * Turns a received body into vault content, decoding legacy base64 once so nothing later handles the
+ * encoded text. `contentEncoding`, when supplied, is the relay's authoritative classification
+ * (2026-08-03) and is trusted over this device's own `isEligibleBinaryPath` guess. The guess applies
+ * only to a relay that predates the field.
+ */
+function incomingContent(
+  remote: { relativePath: string } & ({ content: string; contentEncoding?: "utf8" | "base64" } | { bytes: Uint8Array })
+): FileContent {
+  if ("bytes" in remote) return { bytes: remote.bytes };
+  const isBinary = remote.contentEncoding ? remote.contentEncoding === "base64" : isEligibleBinaryPath(remote.relativePath);
+  return isBinary ? { bytes: Buffer.from(remote.content, "base64") } : { text: remote.content };
 }
 
-export function base64ToArrayBuffer(base64: string): ArrayBuffer {
-  const buffer = Buffer.from(base64, "base64");
-  return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+/** `localSha256` for a body just written. A legacy body keeps the hash of the text it arrived as, even if that base64 is not canonical. */
+async function receivedFingerprint(remote: RemoteFileContent): Promise<string> {
+  return "bytes" in remote ? canonicalBase64Sha256(remote.bytes) : VaultSyncEngine.sha256(remote.content);
+}
+
+/** The persisted local hash: SHA-256 of the text, or of the canonical base64 text for binary. */
+async function contentFingerprint(content: FileContent): Promise<string> {
+  return "bytes" in content ? canonicalBase64Sha256(content.bytes) : VaultSyncEngine.sha256(content.text);
+}
+
+function sameContent(a: FileContent, b: FileContent): boolean {
+  if ("bytes" in a && "bytes" in b) return Buffer.compare(a.bytes, b.bytes) === 0;
+  if ("text" in a && "text" in b) return a.text === b.text;
+  // The relay and this device classify the type differently; an empty file is still the same file.
+  return isEmptyContent(a) && isEmptyContent(b);
+}
+
+function isEmptyContent(content: FileContent): boolean {
+  return "bytes" in content ? content.bytes.byteLength === 0 : content.text === "";
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+}
+
+/** The exact bytes of a view: its buffer may be larger, such as a Node pool or a received frame. */
+export function bytesToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (bytes.buffer instanceof ArrayBuffer && bytes.byteLength === bytes.buffer.byteLength) return bytes.buffer;
+  return new Uint8Array(bytes).buffer;
 }
 
 export function mountedPath(room: MountedRoomState, relativePath: string): string {
@@ -924,4 +1019,84 @@ function isVersionConflict(error: unknown): error is {
     (error as { code?: string }).code === "VERSION_CONFLICT" &&
     typeof (error as { serverContent?: unknown }).serverContent === "string"
   );
+}
+
+function isRawVersionConflict(error: unknown): error is Error & { code: "VERSION_CONFLICT"; serverVersion: number; serverSha256: string } {
+  const conflict = error as { code?: unknown; serverVersion?: unknown; serverSha256?: unknown } | null;
+  return conflict?.code === "VERSION_CONFLICT" && typeof conflict.serverVersion === "number" && typeof conflict.serverSha256 === "string";
+}
+
+type ListedRevision = { relativePath: string; version: number; sha256: string | null };
+
+/**
+ * Pulls a file named by a list, snapshot or notice. Binary travels as raw bytes while the capability read
+ * together with that listing (`generation`) is current, and as base64 JSON otherwise.
+ * `"retry_later"` means the revision moved on, `"check_failed"` that the answer was not the listed revision
+ * (already logged). For both, write nothing and leave tracking as it is.
+ * Takes the API explicitly so a mount keeps pulling from the server it listed.
+ */
+export async function pullRemoteFile(
+  api: Pick<RelayFileApi, "readFile" | "rawBinary">,
+  room: Pick<MountedRoomState, "roomId">,
+  entry: ListedRevision,
+  generation: number
+): Promise<RemoteFileContent | "retry_later" | "check_failed"> {
+  if (api.rawBinary?.capability.httpEnabled(generation) && isEligibleBinaryPath(entry.relativePath)) {
+    const pulled = await readRawRevision(api.rawBinary, room.roomId, entry, generation);
+    if (pulled !== "not_phase_c") return pulled;
+  }
+  return api.readFile(room.roomId, entry.relativePath);
+}
+
+/** Reads exactly the named revision, dropping a body the relay did not vouch for. */
+async function readRawRevision(
+  raw: RawBinaryFileApi,
+  roomId: string,
+  { relativePath, version, sha256 }: ListedRevision,
+  generation: number
+): Promise<RemoteFileContent | "retry_later" | "check_failed" | "not_phase_c"> {
+  const read = await raw.readFileRawRevision(roomId, relativePath, version);
+  if (read.kind === "ok" && (sha256 === null || read.sha256 === sha256)) {
+    return { relativePath, version: read.version, sha256: read.sha256, bytes: read.bytes };
+  }
+  if (read.kind === "not_phase_c") {
+    // The relay was replaced by one that ignores `ifVersion`. Forget raw support and ask again, unless a
+    // newer connection has already negotiated its own.
+    if (raw.capability.generation() === generation) {
+      raw.capability.invalidate();
+      await raw.listFiles(roomId);
+    }
+    return "not_phase_c";
+  }
+  if (read.kind === "conflict") return "retry_later";
+  console.warn(`Vault Rooms: the server's answer for "${relativePath}" did not match the requested version; it will be tried again.`);
+  return "check_failed";
+}
+
+/**
+ * The server copy a raw push lost to. Undefined when something else brings the file up again by itself: a newer
+ * revision, rename or delete by its own message, a replaced relay by the reconnect that retries pending pushes.
+ * An answer that fails its check has no such follow-up, so it throws. The error has no code, which keeps the
+ * file dirty for the coordinator's next normal retry.
+ */
+async function readConflictingRevision(
+  raw: RawBinaryFileApi,
+  roomId: string,
+  relativePath: string,
+  generation: number,
+  conflict: Error & { serverVersion: number; serverSha256: string }
+): Promise<RemoteFileContent | undefined> {
+  try {
+    const read = await readRawRevision(raw, roomId, { relativePath, version: conflict.serverVersion, sha256: conflict.serverSha256 }, generation);
+    if (read === "check_failed") {
+      throw Object.assign(new Error("The download did not match the server's file. It will be tried again."), { cause: conflict });
+    }
+    return typeof read === "string" ? undefined : read;
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    // Read access went away in between: the same outcome as a conflict that never had it.
+    if (code === "PERMISSION_DENIED") throw conflict;
+    if (code === "NOT_FOUND" || code === "FILE_DELETED") return undefined;
+    throw error;
+  }
 }

@@ -13,13 +13,18 @@ import {
   isRoomBlockedFileType,
   updatePathCollisionKeys,
   localPortablePathError,
+  pullRemoteFile,
   canonicalPathForConflictCopy,
   isConflictCopyPath,
   resolveRoomMountPath,
+  type MountedRoomState,
   type VaultAdapter,
   VaultSyncEngine
 } from "../syncClient.js";
 import { listFiles } from "../vaultTraversal.js";
+import { isTransportFailure } from "../errorMessages.js";
+import { InvalidPinMaterialError, PinMismatchError } from "../pinnedTransport.js";
+import { PANEL_COPY } from "../views/panelCopy.js";
 import type { PluginContext } from "./PluginContext.js";
 
 export type RoomMountControllerDeps = Pick<
@@ -43,10 +48,15 @@ export type RoomMountControllerDeps = Pick<
   disposeCrdtRoom?(roomId: string): Promise<void>;
 };
 
+/** `watched` is false when the room had no watcher at some point of this mount; a failure then unmounts the room. */
+type MountAttempt = { watched: boolean };
+
 /** Owns local mount/unmount state, conflict discovery, and mount-time reconciliation. */
 export class RoomMountController {
   private readonly invalidNamesNotified = new Set<string>();
   private readonly blockedFilesNotified = new Set<string>();
+  /** The latest unfinished mount per room. An older attempt, or one the user unmounted, is no longer in here. */
+  private readonly mountAttempts = new Map<string, MountAttempt>();
 
   constructor(private readonly deps: RoomMountControllerDeps) {}
 
@@ -87,11 +97,34 @@ export class RoomMountController {
       roomId: room.id,
       serverId: server.id,
       mountPath,
-      files: {}
+      files: {},
+      unmounted: true
     });
     state.mountPath = mountPath;
     state.serverId = server.id;
-    state.unmounted = false;
+    // An unfinished attempt may already have marked the room mounted, but it stops here without a watcher.
+    const attempt: MountAttempt = { watched: !state.unmounted && (this.mountAttempts.get(room.id)?.watched ?? true) };
+    this.mountAttempts.set(room.id, attempt);
+    try {
+      await this.syncMountingRoom(room, server, state, attempt);
+    } catch (error) {
+      // Files edited from here on would go unnoticed, so the room waits for another mount.
+      if ((!attempt.watched || !this.isActiveServer(server.id)) && this.mountAttempts.get(room.id) === attempt) {
+        await this.returnToUnmounted(state);
+      }
+      throw error;
+    } finally {
+      if (this.mountAttempts.get(room.id) === attempt) this.mountAttempts.delete(room.id);
+    }
+  }
+
+  private async syncMountingRoom(
+    room: RoomSummary,
+    server: ReturnType<RoomMountControllerDeps["requireActiveServer"]>,
+    state: MountedRoomState,
+    attempt: MountAttempt
+  ): Promise<void> {
+    const { mountPath } = state;
     // Persist current write access before reconciling local files.
     const canPushLocalEdits = room.permissions.includes("sync:push");
     state.canPushLocalEdits = canPushLocalEdits;
@@ -111,41 +144,77 @@ export class RoomMountController {
     // every already-tracked file first so such edits are treated as dirty-equivalent and get a
     // conflict copy instead of being clobbered.
     const api = this.deps.apiFor(server);
+    // Raw support is only trusted together with the list that announced it, so read the generation first.
+    const generation = api.rawBinary?.capability.generation() ?? 0;
     const files = await api.listFiles(room.id);
+    if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
     await syncEngine.listLocalPathCollisions?.(state);
     const previousPaths = collisionRecoveryPaths(state);
     const previousCollisions = new Set(previousPaths.map(portablePathKey));
     updatePathCollisionKeys(state, files.files);
     await this.deps.handleCrdtRoomSnapshot?.(room.id, files.files, previousPaths);
     await syncEngine.reconcileLocalEdits(state);
+    if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
+    if (state.unmounted) {
+      // Only now may live changes and snapshots write here: earlier, an edit made while the room was
+      // unmounted still looked like a synced file. Whatever the socket skipped until this point comes back
+      // with the snapshot that answers a fresh subscription below.
+      this.deps.unsubscribeRoom(room.id);
+      state.unmounted = false;
+      // Also when it was mounted at the start and lost its watcher since, for example with its access.
+      attempt.watched = false;
+    }
     const knownRelativePaths = new Set(files.files.map((file) => portablePathKey(file.relativePath)));
     // Leave unsynced Markdown on disk for the next CRDT handshake, as the socket snapshot does.
     const pendingText = new Set(state.pendingCrdtTextPaths?.map(portablePathKey));
     const liveKeys = new Set(files.files.filter((file) => !file.deleted).map((file) => portablePathKey(file.relativePath)));
     for (const file of files.files) {
-      if (file.deleted && liveKeys.has(portablePathKey(file.relativePath))) continue;
-      const recovering = previousCollisions.has(portablePathKey(file.relativePath));
-      if (isMountedPathBlocked(state, file.relativePath, recovering)) continue;
-      if (isJournalPathProtected(state, file.relativePath)) continue;
-      if (!recovering && pendingText.has(portablePathKey(file.relativePath))) continue;
-      if (recovering) await syncEngine.preserveRecoveredLocalFile(state, file, server.deviceName);
-      const tracked = getMountedFileEntry(state, file.relativePath)?.[1];
-      if (file.deleted) {
-        if (tracked) {
-          await syncEngine.applyRemoteDelete(state, { relativePath: file.relativePath, version: file.version }, server.deviceName, recovering, recovering);
+      if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
+      let requesting = false;
+      try {
+        if (file.deleted && liveKeys.has(portablePathKey(file.relativePath))) continue;
+        const recovering = previousCollisions.has(portablePathKey(file.relativePath));
+        if (isMountedPathBlocked(state, file.relativePath, recovering)) continue;
+        if (isJournalPathProtected(state, file.relativePath)) continue;
+        if (!recovering && pendingText.has(portablePathKey(file.relativePath))) continue;
+        if (recovering) await syncEngine.preserveRecoveredLocalFile(state, file, server.deviceName);
+        const tracked = getMountedFileEntry(state, file.relativePath)?.[1];
+        if (file.deleted) {
+          if (tracked) {
+            await syncEngine.applyRemoteDelete(state, { relativePath: file.relativePath, version: file.version }, server.deviceName, recovering, recovering);
+          }
+          if (recovering) completePathRecovery(state, file.relativePath);
+          continue;
         }
+        if (!previousCollisions.has(portablePathKey(file.relativePath)) && tracked && !tracked.dirty && tracked.serverVersion === file.version) {
+          rememberSyncedFileIdentity(tracked, file);
+          continue;
+        }
+        requesting = true;
+        const content = await pullRemoteFile(api, state, file, generation);
+        requesting = false;
+        if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
+        // Disk, tracking and any recovery pause stay as they are; the room snapshot tries this file again.
+        if (content === "retry_later") continue;
+        if (content === "check_failed") {
+          failedInitialFileCount += 1;
+          console.warn(`Vault Rooms: "${file.relativePath}" was not downloaded while mounting ${room.name}; it will be tried again.`);
+          continue;
+        }
+        await syncEngine.applyRemoteChange(state, content, server.deviceName, recovering, recovering);
         if (recovering) completePathRecovery(state, file.relativePath);
-        continue;
+      } catch (error) {
+        if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
+        if (requesting && stopsMount(error, server)) throw error;
+        // The relay answers the same way for a missing file and a missing room; only the latter fails here.
+        if (requesting && (error as { code?: unknown } | null)?.code === "NOT_FOUND") await api.listFiles(room.id);
+        // This file alone failed. Its tracking still says what was last synced, so the room snapshot tries it again.
+        failedInitialFileCount += 1;
+        console.error(`Vault Rooms: failed to sync "${file.relativePath}" while mounting ${room.name}`, error);
       }
-      if (!previousCollisions.has(portablePathKey(file.relativePath)) && tracked && !tracked.dirty && tracked.serverVersion === file.version) {
-        rememberSyncedFileIdentity(tracked, file);
-        continue;
-      }
-      const content = await api.readFile(room.id, file.relativePath);
-      await syncEngine.applyRemoteChange(state, content, server.deviceName, recovering, recovering);
-      if (recovering) completePathRecovery(state, file.relativePath);
     }
 
+    if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
     await syncEngine.recoverAbsentSnapshotPaths?.(state, files.files, server.deviceName);
 
     // The server's listing only covers what's already been synced. On the room owner's own
@@ -183,6 +252,7 @@ export class RoomMountController {
         pushablePaths.push(relativePath);
       }
       for (const [index, relativePath] of pushablePaths.entries()) {
+        if (!this.canContinueMount(room.id, server.id, attempt)) break;
         try {
           if (room.crdtEnabled && isCrdtEligiblePath(relativePath)) {
             await this.deps.ensureCrdtSession(room.id, relativePath, true);
@@ -204,6 +274,9 @@ export class RoomMountController {
       }
     }
 
+    if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
+    // Finished: an attempt that starts while the settings are saved must not take this one's result back.
+    this.mountAttempts.delete(room.id);
     this.deps.watchMountedRoom(room.id);
     this.deps.subscribeRoom(room.id);
     await this.deps.saveSettings();
@@ -222,6 +295,37 @@ export class RoomMountController {
     }
   }
 
+  private isActiveServer(serverId: string): boolean {
+    try {
+      return this.deps.requireActiveServer().id === serverId;
+    } catch {
+      return false;
+    }
+  }
+
+  private canContinueMount(roomId: string, serverId: string, attempt: MountAttempt): boolean {
+    return this.isActiveServer(serverId) && this.mountAttempts.get(roomId) === attempt;
+  }
+
+  /**
+   * Ends a mount that may not go on. Without a watcher or subscription, later edits would go unnoticed and
+   * the next snapshot would overwrite them, so the room goes back to unmounted: mounting it again looks for
+   * local edits first. A room that was unmounted, forgotten or mounted again meanwhile is left as that made it.
+   */
+  private async abandonMount(room: RoomSummary, state: MountedRoomState, attempt: MountAttempt): Promise<void> {
+    if (this.mountAttempts.get(room.id) !== attempt) return;
+    await this.returnToUnmounted(state);
+    new Notice(`Stopped mounting ${room.name} because the active server changed. Switch back and choose "${PANEL_COPY.room.add}" to finish.`);
+  }
+
+  /** Also stops a watcher that a reconnect may have started since the mount marked the room mounted. */
+  private async returnToUnmounted(state: MountedRoomState): Promise<void> {
+    state.unmounted = true;
+    this.deps.stopWatchingRoom(state.roomId);
+    await this.deps.saveSettings();
+    this.deps.renderOpenRoomsViews();
+  }
+
   /**
    * Non-destructively unmounts a room: stops the local watcher and live-sync subscription for it,
    * but leaves local files and tracking (settings.mountedRooms[roomId]) in place - see
@@ -233,6 +337,7 @@ export class RoomMountController {
   async unmountRoom(roomId: string): Promise<void> {
     const room = this.deps.visibleRooms.find((candidate) => candidate.id === roomId);
     const roomState = this.deps.settings.mountedRooms[roomId];
+    this.mountAttempts.delete(roomId);
     if (roomState) {
       roomState.unmounted = true;
     }
@@ -260,9 +365,13 @@ export class RoomMountController {
   }
 
   dropRoomTracking(roomId: string): void {
+    this.mountAttempts.delete(roomId);
     this.deps.stopWatchingRoom(roomId);
     this.deps.unsubscribeRoom(roomId);
     this.deps.unbindCrdtRoom(roomId);
+    // A transfer still in flight holds this object and checks the flag before it writes.
+    const state = this.deps.settings.mountedRooms[roomId];
+    if (state) state.unmounted = true;
     delete this.deps.settings.mountedRooms[roomId];
     delete this.deps.settings.roomMountPaths[roomId];
     void this.deps.disposeCrdtRoom?.(roomId);
@@ -347,4 +456,18 @@ export class RoomMountController {
       sourcePath: room.sourcePath
     });
   }
+}
+
+/** Node's TLS codes, such as `CERT_SIGNATURE_FAILURE` for a changed server key. isTransportFailure knows the self-signed ones. */
+const TLS_FAILURE_CODE = /^(CERT_|UNABLE_TO_|ERR_TLS_|ERR_SSL_)/;
+
+/** True when a failed download means that every other one would fail too: connection, server identity or access. */
+function stopsMount(error: unknown, server: ReturnType<RoomMountControllerDeps["requireActiveServer"]>): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return (
+    server.securityState === "pin_mismatch" || server.status === "revoked" ||
+    error instanceof PinMismatchError || error instanceof InvalidPinMaterialError ||
+    code === "UNAUTHORIZED" || code === "PERMISSION_DENIED" || code === "TLS_REQUIRED" ||
+    (typeof code === "string" && TLS_FAILURE_CODE.test(code)) || isTransportFailure(error)
+  );
 }

@@ -8,6 +8,7 @@ data/
 !/docs/superpowers/specs/
 /docs/superpowers/specs/*
 !/docs/superpowers/specs/2026-12-17-owner-recovery-and-blocked-files.md
+!/docs/superpowers/specs/2026-12-21-phase-c-raw-binary-sync.md
 coverage/
 dist/
 apps/*/dist/

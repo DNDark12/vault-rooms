@@ -297,14 +297,16 @@ describe("shared REST and WebSocket transport enforcement", () => {
         tokenSecurity: "plain"
       },
       subscriptions: new Set(),
-      capabilities: { crdt: false, presence: false, extendedBinarySync: false }
+      capabilities: { crdt: false, presence: false, extendedBinarySync: false, rawBinarySyncV1: false },
+      rawBinaryMaxPayloadBytes: 0
     });
     registry.add({
       id: "unauthenticated",
       socket: socket(unauthenticatedMessages),
       principal: null,
       subscriptions: new Set(),
-      capabilities: { crdt: false, presence: false, extendedBinarySync: false }
+      capabilities: { crdt: false, presence: false, extendedBinarySync: false, rawBinarySyncV1: false },
+      rawBinaryMaxPayloadBytes: 0
     });
 
     registry.broadcastAuthenticated({

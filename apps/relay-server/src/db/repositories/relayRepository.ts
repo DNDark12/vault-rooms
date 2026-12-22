@@ -33,8 +33,11 @@ import {
   RelayFileRepository,
   type CrdtCreateInput,
   type CrdtRenameInput,
+  type BinaryFileWriteResult,
+  type BinaryWriteMetadata,
   type FileDeleteResult,
   type FileRenameResult,
+  type FileWriteInput,
   type FileWriteResult,
   type IdempotentCrdtCreateResult,
   type IdempotentCrdtRenameResult,
@@ -42,7 +45,7 @@ import {
 } from "./fileRepository.js";
 import { RelayCrdtRepository, type CrdtSnapshot } from "./crdtRepository.js";
 
-export type { FileDeleteResult, FileWriteResult } from "./fileRepository.js";
+export type { BinaryFileWriteResult, FileDeleteResult, FileWriteResult } from "./fileRepository.js";
 export type { CrdtSnapshot } from "./crdtRepository.js";
 
 /** How stale an unchanged `observed_client_host` record may get before it's rewritten. Long, because the
@@ -1243,16 +1246,11 @@ export class RelayRepository {
     return this.files.readFileContent(roomId, relativePath);
   }
 
-  writeFile(input: {
-    roomId: string;
-    relativePath: string;
-    baseVersion: number;
-    content: string;
-    actorUserId: string;
-    blobKey?: string;
-    wholeFileLane?: boolean;
-  }): FileWriteResult {
-    return this.files.writeFile(input);
+  writeFile(input: FileWriteInput & { content: string; binary?: undefined }): FileWriteResult;
+  writeFile(input: FileWriteInput & { content?: undefined; binary: BinaryWriteMetadata; blobKey: string }): BinaryFileWriteResult;
+  writeFile(input: FileWriteInput & { content?: string; binary?: BinaryWriteMetadata }): FileWriteResult | BinaryFileWriteResult {
+    // The overloads above keep `content` and `binary` mutually exclusive for callers.
+    return this.files.writeFile(input as FileWriteInput & { content: string });
   }
 
   deleteFile(input: Parameters<RelayFileRepository["deleteFile"]>[0]): FileDeleteResult {

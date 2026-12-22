@@ -1,6 +1,8 @@
 export const PRODUCT_NAME = "vault-rooms";
-export const PRODUCT_VERSION = "0.2.8";
+export const PRODUCT_VERSION = "0.3.0";
 
+export * from "./binaryFrame.js";
+export * from "./binaryHash.js";
 export * from "./errors.js";
 export * from "./ids.js";
 export * from "./paths.js";

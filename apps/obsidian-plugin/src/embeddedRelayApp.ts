@@ -668,11 +668,12 @@ async function readRequestBody(request: IncomingMessage, limitBytes: number, too
     chunks.push(buffer);
   }
 
+  const isOctetStream = request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() === "application/octet-stream";
   if (chunks.length === 0) {
-    return {};
+    return isOctetStream ? new Uint8Array(0) : {};
   }
   const bytes = Buffer.concat(chunks);
-  if (request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() === "application/octet-stream") {
+  if (isOctetStream) {
     return new Uint8Array(bytes);
   }
   try {

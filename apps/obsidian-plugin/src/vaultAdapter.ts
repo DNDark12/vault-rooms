@@ -1,8 +1,8 @@
 import { normalizePath } from "obsidian";
 import { isValidUtf8, portablePathKey } from "@vault-rooms/protocol";
-import { base64ToArrayBuffer } from "./syncClient.js";
+import { bytesToArrayBuffer } from "./syncClient.js";
 import type { Plugin, TAbstractFile, TFile } from "obsidian";
-import type { VaultAdapter, VaultChangeEvent } from "./syncClient.js";
+import type { FileContent, VaultAdapter, VaultChangeEvent } from "./syncClient.js";
 import { isFile, isFolder, listFiles } from "./vaultTraversal.js";
 
 export class ObsidianVaultAdapter implements VaultAdapter {
@@ -79,7 +79,7 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     await this.app.fileManager.renameFile(existing, destinationPath);
   }
 
-  async recoverFile(path: string, conflictCopyPath: string, replacement?: { content: string; contentEncoding: "utf8" | "base64" }): Promise<void> {
+  async recoverFile(path: string, conflictCopyPath: string, replacement?: FileContent): Promise<void> {
     const normalized = normalizePath(path);
     const existing = this.resolvePath(normalized);
     if (existing) {
@@ -91,10 +91,10 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     if (replacement) {
       const destination = await this.ensureFolder(normalized);
       // create() refuses an occupied path. Never modify a file recreated after the move.
-      if (replacement.contentEncoding === "base64") {
-        await this.app.vault.createBinary(destination, base64ToArrayBuffer(replacement.content));
+      if ("bytes" in replacement) {
+        await this.app.vault.createBinary(destination, bytesToArrayBuffer(replacement.bytes));
       } else {
-        await this.app.vault.create(destination, replacement.content);
+        await this.app.vault.create(destination, replacement.text);
       }
     } else if (this.resolvePath(normalized)) {
       throw new Error(`A local file was recreated during recovery: ${path}`);

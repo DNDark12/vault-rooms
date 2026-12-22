@@ -1249,6 +1249,7 @@ export default class VaultRoomsPlugin extends Plugin {
     const isActive = this.getActiveServer()?.id === server.id;
     if (isActive) await this.retireCrdtSessions();
     this.settings.servers = this.settings.servers.filter((candidate) => candidate.id !== server.id);
+    this.serverConnectionManager.forgetRawBinaryCapability(server.id);
     if (this.settings.embeddedServerConnectionId === server.id) {
       this.settings.embeddedServerConnectionId = undefined;
     }
@@ -2461,6 +2462,7 @@ export default class VaultRoomsPlugin extends Plugin {
         return state && !state.unmounted ? state : undefined;
       },
       getApi: () => this.apiFor(server),
+      rawBinaryCapability: this.serverConnectionManager.rawBinaryCapabilityFor(server),
       syncEngine: this.syncEngine,
       isCrdtPathProtected: (roomId, relativePath) =>
         this.crdtOperationJournal.isPathProtected(roomId, relativePath) || this.isCrdtTextPending(roomId, relativePath),
