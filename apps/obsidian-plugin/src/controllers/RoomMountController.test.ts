@@ -75,6 +75,43 @@ class FakeVaultAdapter implements VaultAdapter {
 }
 
 describe("RoomMountController", () => {
+  it.each([false, true])("preserves an edit made during the mount download (live editing %s)", async (crdtEnabled) => {
+    const vault = new FakeVaultAdapter();
+    const relativePath = crdtEnabled ? "draft.md" : "draft.txt";
+    const path = `Room/${relativePath}`;
+    vault.files.set(path, "last synchronized");
+    const oldHash = await VaultSyncEngine.sha256("last synchronized");
+    const remoteHash = await VaultSyncEngine.sha256("shared edit");
+    const state: MountedRoomState = {
+      roomId: "r", serverId: "s", mountPath: "Room", unmounted: true,
+      files: { [relativePath]: { serverVersion: 1, serverSha256: oldHash, localSha256: oldHash, dirty: false } }
+    };
+    const room: RoomSummary = {
+      id: "r", name: "Room", type: "folder", sourcePath: "Room", mountName: "Room",
+      ownerUserId: "owner", conflictPolicy: "keep_both", permissions: ["sync:push"],
+      capabilities: [], crdtEnabled, storedBytes: 0
+    };
+    const api = {
+      listFiles: async () => ({ files: [{ relativePath, version: 2, sha256: remoteHash, deleted: false }] }),
+      readFile: vi.fn(async () => {
+        await vault.write(path, "saved while the download was in flight");
+        return { relativePath, version: 2, sha256: remoteHash, content: "shared edit" };
+      })
+    };
+    const controller = new RoomMountController({
+      app: { vault: { configDir: ".obsidian" } } as App,
+      settings: { mountedRooms: { r: state }, roomMountPaths: {}, mountRoot: "" } as unknown as RoomMountControllerDeps["settings"],
+      visibleRooms: [room], vaultAdapter: vault, getSyncEngine: () => new VaultSyncEngine(vault, api as unknown as RelayFileApi),
+      ensureCrdtSession: vi.fn(), apiFor: () => api as never,
+      requireActiveServer: () => ({ id: "s", userId: "owner", deviceName: "device" }) as never,
+      saveSettings: vi.fn(), renderOpenRoomsViews: vi.fn(), stopWatchingRoom: vi.fn(), watchMountedRoom: vi.fn(),
+      subscribeRoom: vi.fn(), unsubscribeRoom: vi.fn(), unbindCrdtRoom: vi.fn()
+    });
+    await controller.mountRoom(room);
+    expect(vault.files.get(path)).toBe("shared edit");
+    expect([...vault.files]).toContainEqual([expect.stringContaining("(conflict "), "saved while the download was in flight"]);
+  });
+
   it("shows the blocked file count once per room in a session", async () => {
     notices.length = 0;
     const vault = new FakeVaultAdapter();
@@ -134,7 +171,7 @@ describe("RoomMountController", () => {
       }
     };
     const syncEngine: Pick<VaultSyncEngine, "reconcileLocalEdits" | "pushLocalChange"> = {
-      async reconcileLocalEdits(): Promise<void> {},
+      async reconcileLocalEdits(): Promise<boolean> { return false; },
       async pushLocalChange(_room: MountedRoomState, relativePath: string): Promise<void> {
         pushes.push(relativePath);
       }
@@ -394,7 +431,7 @@ describe("RoomMountController", () => {
       }
     };
     const syncEngine: Pick<VaultSyncEngine, "reconcileLocalEdits" | "pushLocalChange"> = {
-      async reconcileLocalEdits(): Promise<void> {},
+      async reconcileLocalEdits(): Promise<boolean> { return false; },
       async pushLocalChange(_room: MountedRoomState, relativePath: string): Promise<void> {
         pushes.push(relativePath);
       }
@@ -602,6 +639,33 @@ describe("RoomMountController", () => {
 
     expect(events).toEqual(["stop-watcher", "unsubscribe", "unbind", "dispose-start", "dispose-end", "save"]);
   });
+
+  it("keeps the verified Markdown baseline before unmount discards the CRDT cache", async () => {
+    const vault = new FakeVaultAdapter();
+    const text = "last materialized by CRDT";
+    await vault.write("Room/Note.md", text);
+    const state: MountedRoomState = { roomId: "r", serverId: "s", mountPath: "Room", canPushLocalEdits: true, crdtEnabled: true, files: {
+      "Note.md": { serverVersion: 1, serverSha256: "old", localSha256: "old", dirty: false, fileIdentity: { fileId: "note", epoch: 0 } }
+    } };
+    let cacheExists = true;
+    const engine = new VaultSyncEngine(vault, {} as RelayFileApi, undefined, undefined, {
+      matchesBaseline: async (_room, _path, _epoch, disk) => cacheExists && disk === text
+    });
+    const controller = new RoomMountController({
+      settings: { mountedRooms: { r: state } }, visibleRooms: [], vaultAdapter: vault, getSyncEngine: () => engine,
+      stopWatchingRoom: vi.fn(), unsubscribeRoom: vi.fn(), unbindCrdtRoom: vi.fn(), saveSettings: vi.fn(), renderOpenRoomsViews: vi.fn(),
+      disposeCrdtRoom: async () => { cacheExists = false; }
+    } as unknown as RoomMountControllerDeps);
+
+    await controller.unmountRoom("r");
+    expect(state.files["Note.md"]?.localSha256).toBe(await VaultSyncEngine.sha256(text));
+    expect(state.pendingCrdtTextPaths).toBeUndefined();
+    expect(await engine.reconcileLocalEdits(state)).toBe(false);
+
+    await vault.write("Room/Note.md", "edited while unmounted");
+    expect(await engine.reconcileLocalEdits(state)).toBe(true);
+    expect(state.pendingCrdtTextPaths).toEqual(["Note.md"]);
+  });
 });
 
 
@@ -668,13 +732,14 @@ describe("mount recovery edits during download", () => {
   it("keeps held bundle Markdown on disk for CRDT reconciliation across a remount", async () => {
     const vault = new FakeVaultAdapter();
     const path = "Tool.app/Readme.md";
+    const fileIdentity = { fileId: "readme", epoch: 0 };
     vault.files.set(`Room/${path}`, "held text");
     const state: MountedRoomState = { roomId: "r", mountPath: "Room", pendingCrdtTextPaths: [path], files: {
-      [path]: { serverVersion: 1, serverSha256: "old", localSha256: "old", dirty: false }
+      [path]: { serverVersion: 1, serverSha256: "old", localSha256: "old", dirty: false, fileIdentity }
     } };
     const room: RoomSummary = { id: "r", name: "Room", type: "folder", sourcePath: "Room", mountName: "Room",
       ownerUserId: "owner", conflictPolicy: "keep_both", permissions: ["sync:push"], capabilities: [], crdtEnabled: true, storedBytes: 0 };
-    const file = { relativePath: path, version: 2, sha256: "new", deleted: false };
+    const file = { relativePath: path, version: 2, sha256: "new", deleted: false, fileIdentity };
     const api = { readFile: async () => ({ ...file, content: "server text" }), listFiles: async () => ({ files: [file] }) };
     const controller = new RoomMountController({
       app: { vault: { configDir: ".obsidian" } } as App,
@@ -1155,8 +1220,9 @@ describe("mounting binary files", () => {
       if (during === "the check for local edits") {
         const reconcile = engine.reconcileLocalEdits.bind(engine);
         vi.spyOn(engine, "reconcileLocalEdits").mockImplementationOnce(async (state) => {
-          await reconcile(state);
+          const changed = await reconcile(state);
           loseAccess();
+          return changed;
         });
       }
       await expect(controller.mountRoom(room)).rejects.toMatchObject({ code: "PERMISSION_DENIED" });

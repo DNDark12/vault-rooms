@@ -973,7 +973,7 @@ describe("binary content carried as bytes", () => {
       expect(room.files).toEqual({
         "photo.png": { serverVersion: 2, serverSha256: "server-2", localSha256: PNG_LOCAL_SHA256, dirty: false }
       });
-      expect(recoverFile).not.toHaveBeenCalled();
+      expect(recoverFile).toHaveBeenCalledOnce();
     });
 
     it.each(["local-only file", "paused collision"])("replaces a %s through recoverFile with bytes", async (kind) => {

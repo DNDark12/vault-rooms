@@ -207,8 +207,8 @@ export class RoomPushCoordinator {
     const entry = getMountedFileEntry(room, relativePath);
     const trackedPath = entry?.[0] ?? relativePath;
     const current = entry?.[1];
-    if (!current || current.serverSha256 === null) {
-      // Never pushed (or already a tombstone) - nothing to tell the server, just drop tracking.
+    if (!current || (current.serverSha256 === null && !this.pushChains.has(portablePathKey(relativePath)))) {
+      // Without a pending upload or a live server version, there is nothing to delete remotely.
       // Also cancel any debounce timer already armed for this path (e.g. from the create/edit that
       // preceded this delete), so it can't fire later against a path that no longer has anything
       // to push.
@@ -268,7 +268,8 @@ export class RoomPushCoordinator {
     if (this.disposed || !this.deps.isStillMounted() || isMountedPathBlocked(this.deps.room, relativePath)) {
       return;
     }
-    const previous = this.pushChains.get(portablePathKey(relativePath)) ?? Promise.resolve();
+    const key = portablePathKey(relativePath);
+    const previous = this.pushChains.get(key) ?? Promise.resolve();
     const next = previous
       .catch(() => undefined)
       .then(() => {
@@ -306,7 +307,10 @@ export class RoomPushCoordinator {
           this.deps.onPersist();
         }
         this.deps.onError(relativePath, error);
+      })
+      .finally(() => {
+        if (this.pushChains.get(key) === next) this.pushChains.delete(key);
       });
-    this.pushChains.set(portablePathKey(relativePath), next);
+    this.pushChains.set(key, next);
   }
 }

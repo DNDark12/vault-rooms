@@ -6,6 +6,8 @@ import type { FileContent, VaultAdapter, VaultChangeEvent } from "./syncClient.j
 import { isFile, isFolder, listFiles } from "./vaultTraversal.js";
 
 export class ObsidianVaultAdapter implements VaultAdapter {
+  private readonly recoveryRenames = new WeakMap<TFile, { from: string; to: string }>();
+
   constructor(private readonly plugin: Plugin) {}
 
   private get app() {
@@ -36,6 +38,22 @@ export class ObsidianVaultAdapter implements VaultAdapter {
 
   async readBinary(path: string): Promise<ArrayBuffer> {
     return this.app.vault.readBinary(this.getFile(normalizePath(path)));
+  }
+
+  async writeTextIfUnchanged(path: string, expected: string, replacement: string): Promise<boolean> {
+    const file = this.resolvePath(normalizePath(path));
+    if (!file || !isFile(file)) return false;
+    let applied = false;
+    await this.app.vault.process(file, current => {
+      applied = current === expected;
+      return applied ? replacement : current;
+    });
+    return applied;
+  }
+
+  async trashRecoveredFile(path: string): Promise<void> {
+    const file = this.resolvePath(normalizePath(path));
+    if (file && isFile(file)) await this.app.vault.trash(file, true);
   }
 
   async readStrictUtf8(path: string): Promise<string> {
@@ -82,22 +100,43 @@ export class ObsidianVaultAdapter implements VaultAdapter {
   async recoverFile(path: string, conflictCopyPath: string, replacement?: FileContent): Promise<void> {
     const normalized = normalizePath(path);
     const existing = this.resolvePath(normalized);
+    const originalPath = existing?.path;
     if (existing) {
       if (!isFile(existing)) throw new Error(`Not a file: ${path}`);
       // Move the live TFile, including edits arriving after the initial copy, without rewriting
       // backlinks. Editors saving that TFile now save into the preserved local copy.
-      await this.app.vault.rename(existing, await this.ensureFolder(normalizePath(conflictCopyPath)));
+      await this.renameForRecovery(existing, await this.ensureFolder(normalizePath(conflictCopyPath)));
     }
     if (replacement) {
-      const destination = await this.ensureFolder(normalized);
-      // create() refuses an occupied path. Never modify a file recreated after the move.
-      if ("bytes" in replacement) {
-        await this.app.vault.createBinary(destination, bytesToArrayBuffer(replacement.bytes));
-      } else {
-        await this.app.vault.create(destination, replacement.text);
+      try {
+        const destination = await this.ensureFolder(normalized);
+        // create() refuses an occupied path. Never modify a file recreated after the move.
+        if ("bytes" in replacement) {
+          await this.app.vault.createBinary(destination, bytesToArrayBuffer(replacement.bytes));
+        } else {
+          await this.app.vault.create(destination, replacement.text);
+        }
+      } catch (error) {
+        // Without a replacement the move looks like a local delete, which would then be sent to the relay.
+        if (existing && originalPath && !this.resolvePath(normalized)) {
+          await this.renameForRecovery(existing, originalPath).catch((moveError: unknown) => {
+            console.error(`Vault Rooms: could not move "${conflictCopyPath}" back to "${originalPath}"`, moveError);
+          });
+        }
+        throw error;
       }
     } else if (this.resolvePath(normalized)) {
       throw new Error(`A local file was recreated during recovery: ${path}`);
+    }
+  }
+
+  private async renameForRecovery(file: TFile, to: string): Promise<void> {
+    const move = { from: file.path, to };
+    this.recoveryRenames.set(file, move);
+    try {
+      await this.app.vault.rename(file, to);
+    } finally {
+      if (this.recoveryRenames.get(file) === move) this.recoveryRenames.delete(file);
     }
   }
 
@@ -171,7 +210,11 @@ export class ObsidianVaultAdapter implements VaultAdapter {
       // confirmed against Obsidian's own core "file explorer" rename handling, not directly
       // tested here since it requires the real Obsidian runtime; see classifyRenameEvent for how
       // this is turned into delete-old/create-new relative to a mounted room.
-      vault.on("rename", (file, oldPath) => cb({ type: "rename", path: file.path, oldPath }))
+      vault.on("rename", (file, oldPath) => {
+        const move = isFile(file) ? this.recoveryRenames.get(file) : undefined;
+        if (move?.from === oldPath && move.to === file.path) return;
+        cb({ type: "rename", path: file.path, oldPath });
+      })
     ];
     // registerEvent() is still the safety net for plugin unload; offref() below additionally lets
     // a specific registration (e.g. one room's watcher) be torn down early, on unmount, instead

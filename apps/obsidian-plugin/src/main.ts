@@ -1,6 +1,6 @@
 import { MarkdownView, Notice, Plugin, type Editor, type ObsidianProtocolData } from "obsidian";
 import type { EditorView } from "@codemirror/view";
-import { EXECUTABLE_FILE_EXTENSIONS, isCrdtEligiblePath, portablePathKey } from "@vault-rooms/protocol";
+import { EXECUTABLE_FILE_EXTENSIONS, isCrdtEligiblePath, portablePathKey, type RoomFileListEntry } from "@vault-rooms/protocol";
 import {
   RelayApiClient,
   type AclRuleSummary,
@@ -41,7 +41,7 @@ import { InviteMemberModal } from "./modals/InviteMemberModal.js";
 import { JoinTeamModal } from "./modals/JoinTeamModal.js";
 import { RoomSettingsModal } from "./modals/RoomSettingsModal.js";
 import { SetupTeamModal } from "./modals/SetupTeamModal.js";
-import { collisionRecoveryPaths, getMountedFileEntry, isMountedPathBlocked, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation, type RelayDeleteSupport } from "./syncClient.js";
+import { collisionRecoveryPaths, getMountedFileEntry, isMountedPathBlocked, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, shouldDeferPendingCrdtText, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation, type RelayDeleteSupport } from "./syncClient.js";
 import { RoomPushCoordinator } from "./pushCoordinator.js";
 import { pausedPathModel, type PausedPathGroup } from "./views/pausedPathModel.js";
 import { RoomSyncSocket, type SyncConnectionState } from "./syncWsClient.js";
@@ -1382,8 +1382,10 @@ export default class VaultRoomsPlugin extends Plugin {
     // unbinds a note whose room just flipped CRDT off. No-ops cleanly when nothing is open or no
     // session manager exists yet (syncOpenViews handles both).
     this.handleActiveEditorChanged();
-    for (const roomId of Object.keys(this.settings.mountedRooms)) {
-      void this.reconcilePendingCrdtText(roomId);
+    for (const room of Object.values(this.settings.mountedRooms)) {
+      if (!this.roomIsLiveUnder(server.id, room) || !room.pendingCrdtTextPaths?.length) continue;
+      if (room.crdtEnabled) this.syncSocket?.refreshRoom(room.roomId);
+      else void this.reconcilePendingCrdtText(room.roomId);
     }
   }
 
@@ -1656,7 +1658,7 @@ export default class VaultRoomsPlugin extends Plugin {
   /** Resolves an eligible vault path to a mounted CRDT room. */
   private resolveCrdtTarget(vaultPath: string): { roomId: string; relativePath: string } | undefined {
     for (const [roomId, roomState] of Object.entries(this.settings.mountedRooms)) {
-      if (roomState.unmounted) continue;
+      if (roomState.unmounted || (roomState.serverId && roomState.serverId !== this.getActiveServer()?.id)) continue;
       // Resolve CRDT-enablement via the persisted fallback, exactly like the watcher path
       // (watchMountedRoom) does - NOT a raw `visibleRooms.find(...)?.crdtEnabled`. visibleRooms is
       // empty until the session's first refreshRooms() resolves (e.g. right after Obsidian restarts,
@@ -1673,7 +1675,7 @@ export default class VaultRoomsPlugin extends Plugin {
       // isCrdtManagedLocalChange (see relativePathIfWatchable in fileWatcher.ts), but opening one
       // directly in an editor bypasses that filter, so it's repeated here explicitly.
       if (!relativePath || isMountedPathBlocked(roomState, relativePath) || isRoomBlockedFileType(roomState, relativePath) ||
-        isConflictCopyPath(relativePath) || !isCrdtEligiblePath(relativePath)) continue;
+        isConflictCopyPath(relativePath) || !isCrdtEligiblePath(relativePath) || this.isCrdtTextPending(roomId, relativePath)) continue;
       return { roomId, relativePath };
     }
     return undefined;
@@ -1842,10 +1844,13 @@ export default class VaultRoomsPlugin extends Plugin {
   /** Replays cold-start edits only after a snapshot/materialized event has supplied the path's
    *  current epoch. The socket callback that invokes this stays fire-and-forget because the CRDT
    *  handshake needs later frames from that same socket. */
-  private async reconcilePendingCrdtText(roomId: string): Promise<void> {
+  private async reconcilePendingCrdtText(roomId: string, snapshot?: RoomFileListEntry[]): Promise<void> {
     const room = this.settings.mountedRooms[roomId];
     if (!room || room.unmounted || room.canPushLocalEdits !== true) return;
+    const liveFiles = new Map(snapshot?.filter(file => !file.deleted).map(file => [portablePathKey(file.relativePath), file]));
     for (const relativePath of [...(room.pendingCrdtTextPaths ?? [])]) {
+      if (this.settings.mountedRooms[roomId] !== room || room.unmounted ||
+          (room.serverId && room.serverId !== this.getActiveServer()?.id)) return;
       if (isMountedPathBlocked(room, relativePath) || isRoomBlockedFileType(room, relativePath)) continue;
       const visible = this.visibleRooms.find((candidate) => candidate.id === roomId);
       if (!resolveRoomCrdtEnabled(visible, room)) {
@@ -1855,11 +1860,14 @@ export default class VaultRoomsPlugin extends Plugin {
         await this.clearPendingCrdtText(roomId, relativePath);
         continue;
       }
+      const file = liveFiles.get(portablePathKey(relativePath));
+      if (!file || !shouldDeferPendingCrdtText(room, file)) continue;
       const manager = this.crdtSessionManager;
       if (!manager) return;
       try {
         const session = await manager.ensureSession(roomId, relativePath, { brandNewNote: false });
         await session.initialSync;
+        if (this.crdtSessionManager !== manager || this.settings.mountedRooms[roomId] !== room || room.unmounted) return;
         await this.clearPendingCrdtText(roomId, relativePath);
         this.handleActiveEditorChanged();
       } catch (error) {
@@ -2370,7 +2378,16 @@ export default class VaultRoomsPlugin extends Plugin {
         this.vaultAdapter,
         server ? this.apiFor(server) : new RelayApiClient("http://127.0.0.1:8787"),
         undefined,
-        this.relayDeleteSupport()
+        this.relayDeleteSupport(),
+        {
+          matchesBaseline: (roomId, path, epoch, text) => this.crdtSessionManager?.matchesDiskBaseline(roomId, path, epoch, text) ?? Promise.resolve(false),
+          retireReplacedDocument: async (roomId, path, replacementEpoch) => {
+            const manager = this.crdtSessionManager;
+            if (!manager) return;
+            await manager.forgetLocalDelete(roomId, path);
+            if (replacementEpoch !== undefined) manager.registerKnownEpoch(roomId, path, replacementEpoch);
+          }
+        }
       );
     }
     if (!server) {
@@ -2431,11 +2448,25 @@ export default class VaultRoomsPlugin extends Plugin {
           new Notice(`Vault Rooms: "${requestedRelativePath}" already exists in this room - your note was saved as "${relativePath}".`);
         }
       });
-      // Bind panes restored before the session manager was ready.
-      this.handleActiveEditorChanged();
       for (const roomId of Object.keys(this.settings.mountedRooms)) {
         this.watchMountedRoom(roomId);
       }
+      // The inactive server's rooms had no watcher. Scan after installing the watchers so an edit
+      // during this scan will still be queued, and before the first snapshot can overwrite it.
+      let localTrackingChanged = false;
+      for (const room of Object.values(this.settings.mountedRooms)) {
+        if (!this.roomIsLiveUnder(server.id, room)) continue;
+        const changed = await this.syncEngine.reconcileLocalEdits(room).catch(error => {
+          console.error(`Vault Rooms: could not scan local changes in "${room.mountPath}"`, error);
+          return false;
+        });
+        localTrackingChanged ||= changed;
+        if (generation !== this.syncConnectGeneration || server.id !== this.getActiveServer()?.id) return;
+      }
+      if (localTrackingChanged) await this.saveSettings();
+      if (generation !== this.syncConnectGeneration || server.id !== this.getActiveServer()?.id) return;
+      // Bind restored panes only once their on-disk edits have been classified.
+      this.handleActiveEditorChanged();
     }
     // Opening a WebSocket here would only retry the handshake forever against a closed local port
     // (console spam, panel stuck on "reconnecting"). Keeping this guard inside connectSyncSocket()
@@ -2464,13 +2495,12 @@ export default class VaultRoomsPlugin extends Plugin {
       getApi: () => this.apiFor(server),
       rawBinaryCapability: this.serverConnectionManager.rawBinaryCapabilityFor(server),
       syncEngine: this.syncEngine,
-      isCrdtPathProtected: (roomId, relativePath) =>
-        this.crdtOperationJournal.isPathProtected(roomId, relativePath) || this.isCrdtTextPending(roomId, relativePath),
+      isCrdtPathProtected: (roomId, relativePath) => this.crdtOperationJournal.isPathProtected(roomId, relativePath),
       onProtectedRemoteDelete: (roomId, relativePath) => this.crdtOperationJournal.noteRemoteDelete(roomId, relativePath),
-      onRoomSnapshotApplied: (roomId, receiptsSupported) => {
+      onRoomSnapshotApplied: (roomId, receiptsSupported, files) => {
         this.crdtOperationJournal.markSnapshotReady(roomId, receiptsSupported);
         this.roomCoordinators.get(roomId)?.retryPending();
-        void this.reconcilePendingCrdtText(roomId);
+        void this.reconcilePendingCrdtText(roomId, files);
         this.handleActiveEditorChanged();
       },
       onStateChange: (state) => {

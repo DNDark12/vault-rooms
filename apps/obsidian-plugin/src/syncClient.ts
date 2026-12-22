@@ -13,6 +13,7 @@ export type FileContent = { text: string } | { bytes: Uint8Array };
 export interface VaultAdapter {
   read(path: string): Promise<string>;
   write(path: string, content: string): Promise<void>;
+  writeTextIfUnchanged?(path: string, expected: string, replacement: string): Promise<boolean>;
   /** Byte-accurate read for images/PDFs - `read()` decodes as UTF-8 text and corrupts these. */
   readBinary(path: string): Promise<ArrayBuffer>;
   /** Text read that rejects a file which is not UTF-8 instead of decoding it with replacement
@@ -25,6 +26,7 @@ export interface VaultAdapter {
   /** Move the current file to a local conflict copy, then create the survivor exclusively.
    * Recovery must never overwrite content read before an asynchronous preservation/download. */
   recoverFile?(path: string, conflictCopyPath: string, replacement?: FileContent): Promise<void>;
+  trashRecoveredFile?(path: string): Promise<void>;
   /** Explicit local repair bypasses portable alias lookup only for the selected exact file. */
   renameExact?(oldPath: string, newPath: string): Promise<void>;
   /** Scoped synchronous tree discovery, including empty aliased folders. */
@@ -138,6 +140,25 @@ export function isJournalPathProtected(room: Pick<MountedRoomState, "pendingCrdt
     (operation.kind === "rename" && portablePathKey(operation.oldRelativePath) === key) ||
     (operation.heldDelete !== undefined && portablePathKey(operation.heldDelete.relativePath) === key)
   ) ?? false;
+}
+
+export function isPendingCrdtText(room: MountedRoomState, relativePath: string): boolean {
+  const key = portablePathKey(relativePath);
+  return room.pendingCrdtTextPaths?.some(path => portablePathKey(path) === key) ?? false;
+}
+
+/** A queued edit cannot be applied to a replacement document or a tombstone. */
+export function shouldDeferPendingCrdtText(
+  room: MountedRoomState,
+  file: Pick<ListFilesResponse["files"][number], "relativePath" | "version" | "sha256" | "deleted" | "fileIdentity">
+): boolean {
+  if (file.deleted || !isPendingCrdtText(room, file.relativePath)) return false;
+  if (!room.crdtEnabled) return true;
+  const tracked = getMountedFileEntry(room, file.relativePath)?.[1];
+  if (!tracked?.fileIdentity || !file.fileIdentity) {
+    return tracked?.serverVersion === file.version && tracked.serverSha256 === file.sha256;
+  }
+  return tracked.fileIdentity.fileId === file.fileIdentity.fileId && tracked.fileIdentity.epoch === file.fileIdentity.epoch;
 }
 
 export type LocalPathRepairOptions = {
@@ -389,13 +410,19 @@ export type RelayDeleteSupport = {
   guardedDeletes(): boolean;
 };
 
+type CrdtDiskTracking = {
+  matchesBaseline(roomId: string, relativePath: string, epoch: number, text: string): Promise<boolean>;
+  retireReplacedDocument?(roomId: string, relativePath: string, replacementEpoch?: number): Promise<void>;
+};
+
 export class VaultSyncEngine {
   constructor(
     private readonly vault: VaultAdapter,
     private readonly api: RelayFileApi,
     private readonly now: () => Date = () => new Date(),
     // Without it, Markdown deletes are always guarded: a relay that predates them refuses rather than deletes.
-    private readonly relay: RelayDeleteSupport = { guardedDeletes: () => true }
+    private readonly relay: RelayDeleteSupport = { guardedDeletes: () => true },
+    private readonly crdtDisk?: CrdtDiskTracking
   ) {}
 
   static async sha256(content: string): Promise<string> {
@@ -508,6 +535,12 @@ export class VaultSyncEngine {
     if (existingState && (remote.version < existingState.serverVersion || (!allowSameVersion && remote.version === existingState.serverVersion))) {
       return;
     }
+    if (!recoveringCollision && room.crdtEnabled && isPendingCrdtText(room, trackedPath) &&
+        !shouldDeferPendingCrdtText(room, { relativePath: trackedPath, version: remote.version, sha256: remote.sha256, fileIdentity: remote.fileIdentity, deleted: false })) {
+      // A replacement may reuse the old epoch number. Drop the old session and cache before the
+      // vault's create event has a chance to open the replacement using that old state.
+      await this.crdtDisk?.retireReplacedDocument?.(room.roomId, trackedPath, remote.fileIdentity?.epoch);
+    }
     await this.applyRemoteContent(room, existingState, path, remote.relativePath, deviceName, recoveringCollision, incomingContent(remote));
     room.files[trackedPath] = {
       serverVersion: remote.version,
@@ -516,6 +549,7 @@ export class VaultSyncEngine {
       localSha256: await receivedFingerprint(remote),
       dirty: false
     };
+    this.clearAppliedCrdtText(room, trackedPath);
   }
 
   async applyRemoteDelete(
@@ -535,6 +569,7 @@ export class VaultSyncEngine {
     if (existingState && (remote.version < existingState.serverVersion || (!allowSameVersion && remote.version === existingState.serverVersion))) {
       return;
     }
+    const pendingText = isPendingCrdtText(room, trackedPath);
     await this.applyRemoteContent(room, existingState, path, remote.relativePath, deviceName, recoveringCollision);
     room.files[trackedPath] = {
       serverVersion: remote.version,
@@ -542,6 +577,20 @@ export class VaultSyncEngine {
       localSha256: null,
       dirty: false
     };
+    this.clearAppliedCrdtText(room, trackedPath);
+    if (pendingText && room.crdtEnabled) await this.crdtDisk?.retireReplacedDocument?.(room.roomId, trackedPath);
+  }
+
+  private clearAppliedCrdtText(room: MountedRoomState, path: string): void {
+    if (!isPendingCrdtText(room, path)) return;
+    const key = portablePathKey(path);
+    room.pendingCrdtTextPaths = room.pendingCrdtTextPaths?.filter(candidate => portablePathKey(candidate) !== key);
+  }
+
+  private async matchesCrdtDiskBaseline(room: MountedRoomState, path: string, state: MountedFileState, text: string, hash: string): Promise<boolean> {
+    if (hash === state.localSha256) return true;
+    if (!state.fileIdentity || !this.crdtDisk) return false;
+    return this.crdtDisk.matchesBaseline(room.roomId, path, state.fileIdentity.epoch, text);
   }
 
   private async applyRemoteContent(
@@ -559,14 +608,39 @@ export class VaultSyncEngine {
     // replace or delete it: a writer's script created while its type was blocked has no dirty flag, and its
     // type may leave the room's list before our next mount discovers it.
     const localOnly = state?.serverSha256 == null;
-    // Read-only divergence never forks a conflict copy, even with a stale dirty flag.
-    if (room.canPushLocalEdits && (state?.dirty || localOnly)) {
+    const liveMarkdown = room.crdtEnabled && isCrdtEligiblePath(relativePath);
+    if (room.canPushLocalEdits) {
       const local = await this.vault.exists(path) ? await this.readContent(path, relativePath) : undefined;
-      if (localOnly && local && replacement && sameContent(local, replacement)) return;
-      // Move the current file and create exclusively, even if it was absent at the initial check.
-      if (localOnly && this.vault.recoverFile) return this.replaceRecoveredFile(path, deviceName, replacement);
-      if (local) {
+      if (local && replacement && sameContent(local, replacement)) return;
+      let changed = localOnly || state?.dirty || isPendingCrdtText(room, relativePath);
+      if (!changed && local && state) {
+        const hash = await contentFingerprint(local);
+        changed = liveMarkdown && "text" in local
+          ? !await this.matchesCrdtDiskBaseline(room, getMountedFileEntry(room, relativePath)?.[0] ?? relativePath, state, local.text, hash)
+          : Boolean(state.localSha256 && hash !== state.localSha256);
+      }
+      if (changed && this.vault.recoverFile) {
+        return this.replaceRecoveredFile(path, deviceName, replacement);
+      }
+      if (local && changed) {
         await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), local);
+      } else if (local && replacement && "text" in local && "text" in replacement && this.vault.writeTextIfUnchanged) {
+        if (await this.vault.writeTextIfUnchanged(path, local.text, replacement.text)) return;
+        return this.replaceRecoveredFile(path, deviceName, replacement);
+      } else if (local && (replacement ? "bytes" in local : liveMarkdown) && this.vault.recoverFile && this.vault.trashRecoveredFile) {
+        // Binary writes and deletions have no conditional vault API. Compare the actual file after
+        // moving it so a save immediately before the move still becomes a visible conflict copy.
+        const copy = await createConflictCopyPath(this.vault, path, deviceName, this.now());
+        await this.vault.recoverFile(path, copy, replacement);
+        try {
+          if (await this.vault.exists(copy) && sameContent(local, await this.readContent(copy, relativePath))) {
+            await this.vault.trashRecoveredFile(copy);
+          }
+        } catch (error) {
+          // The replacement is already on disk. Keep the preserved file if cleanup fails.
+          console.warn(`Vault Rooms: could not remove the temporary copy of "${relativePath}"`, error);
+        }
+        return;
       }
     }
     if (replacement) {
@@ -749,8 +823,11 @@ export class VaultSyncEngine {
     const trackedPath = entry?.[0] ?? relativePath;
     const current = entry?.[1];
     const localSha = await contentFingerprint(local);
+    if (room.files[trackedPath]?.localDeleted) return;
     if (current?.serverSha256 === localSha) {
-      room.files[trackedPath] = { ...current, localSha256: localSha, dirty: false, localDeleted: false };
+      if (room.files[trackedPath] === current) {
+        room.files[trackedPath] = { ...current, localSha256: localSha, dirty: false, localDeleted: false };
+      }
       return;
     }
 
@@ -769,14 +846,19 @@ export class VaultSyncEngine {
       const result = "bytes" in local && raw
         ? await raw.writeFileRawBytes(room.roomId, trackedPath, baseVersion, local.bytes)
         : await this.api.writeFile(room.roomId, trackedPath, baseVersion, "bytes" in local ? bytesToBase64(local.bytes) : local.text);
+      const latest = room.files[trackedPath];
+      if (room.unmounted || (!latest && current) || (latest && latest.serverVersion >= result.version)) return;
+      const pending = latest !== current ? latest : undefined;
       room.files[trackedPath] = {
+        ...pending,
         serverVersion: result.version,
         serverSha256: result.sha256,
         localSha256: localSha,
-        dirty: false
+        dirty: pending?.dirty ?? false
       };
     } catch (error) {
       if (isVersionConflict(error)) {
+        if (room.unmounted || room.files[trackedPath] !== current) return;
         const { serverVersion: version, serverSha256: sha256, serverContent: content } = error;
         await this.keepBothAfterPushConflict(path, trackedPath, room, local, { relativePath, version, sha256, content }, deviceName);
         return;
@@ -807,8 +889,13 @@ export class VaultSyncEngine {
     server: RemoteFileContent,
     deviceName: string
   ): Promise<void> {
-    await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), local);
-    await this.writeContent(path, incomingContent(server));
+    const replacement = incomingContent(server);
+    if (this.vault.recoverFile) {
+      await this.replaceRecoveredFile(path, deviceName, replacement);
+    } else {
+      await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), local);
+      await this.writeContent(path, replacement);
+    }
     room.files[trackedPath] = {
       serverVersion: server.version,
       serverSha256: server.sha256,
@@ -918,30 +1005,49 @@ export class VaultSyncEngine {
    * version unchanged, skip the file, and never notice the local edit exists, let alone protect it
    * with a conflict copy. Call this before that loop on every (re)mount so such edits are treated
    * as dirty-equivalent, matching normal dirty-file handling in applyRemoteChange/applyRemoteDelete.
+   * For live Markdown, consult the saved document because ordinary version tracking can be stale.
    * Already-dirty files and files with no local copy to compare are left untouched.
    */
-  async reconcileLocalEdits(room: MountedRoomState): Promise<void> {
+  async reconcileLocalEdits(room: MountedRoomState): Promise<boolean> {
     // Read-only rooms always defer to server content.
     if (!(room.canPushLocalEdits ?? false)) {
-      return;
+      return false;
     }
+    let changed = false;
+    const pendingText = new Set(room.pendingCrdtTextPaths?.map(portablePathKey));
     for (const [relativePath, tracked] of Object.entries(room.files)) {
-      if (isMountedPathBlocked(room, relativePath) || tracked.dirty || tracked.serverSha256 === null) {
-        continue;
-      }
-      // CRDT writes bypass CAS hashes and are not local divergence.
-      if (room.crdtEnabled && isCrdtEligiblePath(relativePath)) {
+      if (isMountedPathBlocked(room, relativePath) || isRoomBlockedFileType(room, relativePath) || tracked.dirty ||
+          tracked.localDeleted || tracked.renamedToRelativePath || tracked.serverSha256 === null || isJournalPathProtected(room, relativePath)) {
         continue;
       }
       const path = mountedPath(room, relativePath);
       if (!(await this.vault.exists(path))) {
         continue;
       }
+      const liveMarkdown = room.crdtEnabled && isCrdtEligiblePath(relativePath);
+      if (liveMarkdown) {
+        const key = portablePathKey(relativePath);
+        if (pendingText.has(key)) continue;
+        const text = await this.vault.read(path);
+        const hash = await VaultSyncEngine.sha256(text);
+        const matches = await this.matchesCrdtDiskBaseline(room, relativePath, tracked, text, hash);
+        if (room.files[relativePath] !== tracked) continue;
+        if (matches && tracked.localSha256 !== hash) {
+          tracked.localSha256 = hash;
+          changed = true;
+        } else if (!matches && !isPendingCrdtText(room, relativePath)) {
+          (room.pendingCrdtTextPaths ??= []).push(relativePath);
+          changed = true;
+        }
+        continue;
+      }
       const { sha256: localSha } = await this.localFingerprint(path, relativePath);
-      if (localSha !== tracked.localSha256) {
+      if (room.files[relativePath] === tracked && localSha !== tracked.localSha256) {
         room.files[relativePath] = { ...tracked, localSha256: localSha, dirty: true };
+        changed = true;
       }
     }
+    return changed;
   }
 }
 

@@ -31,7 +31,7 @@ import { CrdtEditorController } from "../src/crdtEditorBinding.js";
 import { CrdtOperationJournal } from "../src/crdtOperationJournal.js";
 import { CrdtSessionManager } from "../src/crdtSession.js";
 import { migrateVaultRoomsSettings, type ServerConnection } from "../src/settings.js";
-import { VaultSyncEngine, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
+import { VaultSyncEngine, getMountedFileEntry, shouldDeferPendingCrdtText, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
 import { RoomSyncSocket } from "../src/syncWsClient.js";
 
 // RoomSyncSocket's reconnect backoff uses window.setTimeout; jsdom provides window, but the relay side
@@ -185,6 +185,7 @@ type Device = {
   recordOfflineCreate: (relativePath: string, text: string) => Promise<void>;
   recordOfflineRename: (oldRelativePath: string, relativePath: string) => Promise<void>;
   recordOfflineModify: (relativePath: string) => void;
+  scanLocalEdits: () => Promise<boolean>;
   connect: () => void;
   restart: () => Promise<Device>;
   markFirstOperationAttempted: () => void;
@@ -230,7 +231,6 @@ function buildDevice(input: {
     securityMode: "plain"
   };
   const api = new RelayApiClient(input.baseUrl, input.deviceToken);
-  const syncEngine = new VaultSyncEngine(vault, api);
   const room: MountedRoomState = input.persistedRoom ?? {
     roomId: input.roomId,
     serverId: server.id,
@@ -268,8 +268,19 @@ function buildDevice(input: {
       await vault.rename(`${MOUNT}/${oldRelativePath}`, `${MOUNT}/${newRelativePath}`);
     },
     isPathProtectedByJournal: (roomId, relativePath) => journal?.isPathProtected(roomId, relativePath) ?? false,
+    onDocumentCreated: (_roomId, relativePath, baseline) => {
+      const entry = getMountedFileEntry(room, relativePath);
+      if (entry?.[1].serverSha256 || entry?.[1].localDeleted) return;
+      room.files[entry?.[0] ?? relativePath] = {
+        serverVersion: baseline.version, serverSha256: baseline.sha256, localSha256: null, dirty: false,
+        fileIdentity: { fileId: baseline.fileId, epoch: baseline.epoch }
+      };
+    },
     onSessionOpened: () => onSessionOpened(),
     onSessionRetiring: (roomId, relativePath) => onSessionRetiring(roomId, relativePath)
+  });
+  const syncEngine = new VaultSyncEngine(vault, api, undefined, undefined, {
+    matchesBaseline: (roomId, path, epoch, text) => crdt.matchesDiskBaseline(roomId, path, epoch, text)
   });
   const buildJournal = (): CrdtOperationJournal => new CrdtOperationJournal({
     getRoom: (roomId) => roomId === room.roomId ? room : undefined,
@@ -330,12 +341,13 @@ function buildDevice(input: {
     onStateChange: (state) => {
       if (state !== "connected") journal.markDisconnected();
     },
-    isCrdtPathProtected: (roomId, relativePath) =>
-      journal.isPathProtected(roomId, relativePath) || (room.pendingCrdtTextPaths?.includes(relativePath) ?? false),
-    onRoomSnapshotApplied: (roomId, receiptsSupported) => {
+    isCrdtPathProtected: (roomId, relativePath) => journal.isPathProtected(roomId, relativePath),
+    onRoomSnapshotApplied: (roomId, receiptsSupported, files) => {
       journal.markSnapshotReady(roomId, receiptsSupported);
       if (editorOpen) void controller.syncOpenViews([{ vaultPath, view }]);
       for (const relativePath of [...(room.pendingCrdtTextPaths ?? [])]) {
+        const file = files.find(candidate => !candidate.deleted && portablePathKey(candidate.relativePath) === portablePathKey(relativePath));
+        if (!file || !shouldDeferPendingCrdtText(room, file)) continue;
         void crdt.ensureSession(roomId, relativePath, { brandNewNote: false }).then(async (session) => {
           await session.initialSync;
           room.pendingCrdtTextPaths = room.pendingCrdtTextPaths?.filter((path) => path !== relativePath);
@@ -477,6 +489,7 @@ function buildDevice(input: {
       const paths = (room.pendingCrdtTextPaths ??= []);
       if (!paths.includes(relativePath)) paths.push(relativePath);
     },
+    scanLocalEdits: () => syncEngine.reconcileLocalEdits(room),
     connect: () => {
       socket.connect();
       socket.subscribe(room.roomId);
@@ -564,6 +577,33 @@ async function setupCrdtRoomWithTwoDevices() {
 }
 
 describe("CRDT two-client: paused transport with concurrent same-line edits", () => {
+  it("merges an unwatched disk edit after a restart with a teammate's live edit", { timeout: 30_000 }, async () => {
+    const { a, b: oldB } = await setupCrdtRoomWithTwoDevices();
+    a.vault.files.set(vaultPath, "");
+    await a.crdt.ensureSession(a.room.roomId, NOTE, { brandNewNote: true });
+    await a.openEditor();
+    a.type("shared baseline\n");
+    await waitFor(async () => (await a.serverText()) === "shared baseline\n", "relay to materialize the baseline");
+    await oldB.openEditor();
+    await waitFor(() => oldB.editorBound() && oldB.editorText() === "shared baseline\n", "B to receive the baseline");
+    oldB.saveEditor();
+    await oldB.scanLocalEdits();
+    expect(oldB.room.pendingCrdtTextPaths).toBeUndefined();
+
+    const b = await oldB.restart();
+    b.vault.files.set(vaultPath, "B offline\nshared baseline\n");
+    a.type("A online\n");
+    const merged = "B offline\nshared baseline\nA online\n";
+    await waitFor(async () => (await a.serverText()).includes("A online"), "relay to materialize A's edit");
+
+    await b.scanLocalEdits();
+    expect(b.room.pendingCrdtTextPaths).toEqual([NOTE]);
+    b.connect();
+    await waitFor(async () => (await a.serverText()) === merged, "relay to keep both edits");
+    await waitFor(() => b.vault.files.get(vaultPath) === merged, "B to materialize the merged edit");
+    expect(a.editorText()).toBe(merged);
+    expect(b.room.pendingCrdtTextPaths).toEqual([]);
+  });
   it("keeps a one-sided edit made after cold restart and before the first connection", { timeout: 30_000 }, async () => {
     const fixture = await setupCrdtRoomWithTwoDevices();
     let { a, b } = fixture;

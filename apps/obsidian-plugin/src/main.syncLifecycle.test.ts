@@ -7,6 +7,7 @@ import VaultRoomsPlugin from "./main.js";
 import type { EmbeddedServerStatus } from "./serverManager.js";
 import type { ServerConnection, VaultRoomsSettings } from "./settings.js";
 import { RawBinaryCapability } from "./rawBinaryCapability.js";
+import { VaultSyncEngine, type MountedRoomState } from "./syncClient.js";
 
 const socketMocks = vi.hoisted(() => ({
   instances: [] as Array<{
@@ -209,6 +210,26 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     await connecting;
     expect(internals.crdtSessionManager).not.toBe(manager);
     expect(socketMocks.instances).toHaveLength(1);
+  });
+
+  it.each([false, true])("detects edits on the inactive server before subscribing (live editing %s)", async (crdtEnabled) => {
+    const { plugin, internals, active } = retiringConnection(vi.fn().mockResolvedValue(undefined));
+    const oldHash = await VaultSyncEngine.sha256("last synchronized");
+    const relativePath = crdtEnabled ? "draft.md" : "draft.txt";
+    const entry = { serverVersion: 1, serverSha256: oldHash, localSha256: oldHash, dirty: false };
+    const returning: MountedRoomState = { roomId: "r", serverId: active.id, mountPath: "Shared", crdtEnabled, canPushLocalEdits: true, files: { [relativePath]: { ...entry } } };
+    const other = { roomId: "other", serverId: "other-server", mountPath: "Other", crdtEnabled, canPushLocalEdits: true, files: { [relativePath]: { ...entry } } };
+    plugin.settings.mountedRooms = { r: returning, other };
+    const read = vi.fn(async () => "saved while another server was active");
+    internals.vaultAdapter = { list: vi.fn().mockResolvedValue([`Shared/${relativePath}`]) };
+    Object.assign(internals.vaultAdapter, { read, exists: vi.fn().mockResolvedValue(true), onChange: vi.fn(() => () => undefined) });
+    Object.assign(internals, { app: { vault: { configDir: ".obsidian" } } });
+    await internals.connectSyncSocket();
+    expect(returning.files[relativePath]?.dirty).toBe(!crdtEnabled);
+    if (crdtEnabled) expect(returning.pendingCrdtTextPaths).toEqual([relativePath]);
+    expect(other.files[relativePath]).toEqual(entry);
+    expect(read).toHaveBeenCalledExactlyOnceWith(`Shared/${relativePath}`);
+    expect(socketMocks.instances[0]?.subscribe).toHaveBeenCalledExactlyOnceWith("r");
   });
 
   it("discovers local disk collisions before a reconnect can bind editors or subscribe", async () => {

@@ -103,7 +103,7 @@ type WatchMountedRoomInternals = {
   };
   roomWatchers: Map<string, () => void>;
   roomCoordinators: Map<string, { retryPending(): void }>;
-  reconcilePendingCrdtText(roomId: string): Promise<void>;
+  reconcilePendingCrdtText(roomId: string, snapshot?: Array<{ relativePath: string; version: number; sha256: string; deleted: boolean }>): Promise<void>;
   saveSettings: () => Promise<void>;
   getActiveServer: () => ServerConnection;
   watchMountedRoom: (roomId: string) => void;
@@ -403,7 +403,9 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
     await plugin.refreshRooms({ notify: false });
     expect(refreshRoom).toHaveBeenCalledWith("room_1");
     expect(internals.crdtSessionManager.resumeRoom).toHaveBeenCalledWith("room_1");
-    await vi.waitFor(() => expect(roomState.pendingCrdtTextPaths).toEqual([]));
+    expect(roomState.pendingCrdtTextPaths).toEqual([path]);
+    await internals.reconcilePendingCrdtText("room_1", [{ relativePath: path, version: 1, sha256: "s1", deleted: false }]);
+    expect(roomState.pendingCrdtTextPaths).toEqual([]);
     expect(ensureSession).toHaveBeenCalledWith("room_1", path, { brandNewNote: false });
     expect(roomState.files[path]?.dirty).toBe(false);
     internals.roomCoordinators.get("room_1")!.retryPending();

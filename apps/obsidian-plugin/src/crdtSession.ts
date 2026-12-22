@@ -223,6 +223,21 @@ export class CrdtSessionManager implements CrdtWsBridge {
     this.cancel = deps.cancel ?? ((id) => window.clearTimeout(id));
   }
 
+  /** Compare the exact tracked epoch without opening a session or sending traffic. */
+  async matchesDiskBaseline(roomId: string, relativePath: string, epoch: number, text: string): Promise<boolean> {
+    const session = this.sessions.get(sessionKey(roomId, relativePath));
+    if (session?.epoch === epoch) return session.diskText === text || session.ytext.toJSON() === text;
+    const persisted = await this.withCacheAccess(roomId, () => this.deps.docStore.load(roomId, relativePath, epoch));
+    if (!persisted) return false;
+    const doc = new Y.Doc();
+    try {
+      Y.applyUpdate(doc, persisted, HYDRATE_ORIGIN);
+      return doc.getText(CRDT_TEXT_KEY).toJSON() === text;
+    } finally {
+      doc.destroy();
+    }
+  }
+
   /** Feeds per-file known epochs from a `room_snapshot` (contract 1.11) - the only source of epoch
    *  info for a document this device hasn't created itself in this session. */
   async handleRoomSnapshot(roomId: string, files: Array<{ relativePath: string; crdtEpoch?: number; pathCollision?: boolean; sha256?: string | null; deleted?: boolean }>, previousCollisionPaths: string[] = []): Promise<void> {

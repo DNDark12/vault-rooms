@@ -2,6 +2,7 @@ import {
   decodeRawFileFrame,
   PRODUCT_VERSION,
   portablePathKey,
+  type RoomFileListEntry,
   type RawFileFrameMetadata,
   type SyncClientMessage,
   type SyncServerMessage
@@ -19,7 +20,7 @@ import {
 import { certDerBase64UrlToPem } from "vault-rooms-relay/embedded-core";
 import type { ServerConnection } from "./settings.js";
 import type { MountedRoomState, RemoteFileContent } from "./syncClient.js";
-import { collisionRecoveryPaths, completePathRecovery, getMountedFileEntry, rememberSyncedFileIdentity, isMountedPathBlocked, isRoomBlockedFileType, pullRemoteFile, updatePathCollisionKeys, VaultSyncEngine } from "./syncClient.js";
+import { collisionRecoveryPaths, completePathRecovery, getMountedFileEntry, rememberSyncedFileIdentity, isMountedPathBlocked, isPendingCrdtText, isRoomBlockedFileType, pullRemoteFile, shouldDeferPendingCrdtText, updatePathCollisionKeys, VaultSyncEngine } from "./syncClient.js";
 
 export type SyncConnectionState = "connected" | "connecting" | "offline";
 
@@ -53,13 +54,13 @@ export type RoomSyncSocketDeps = {
   onSecurityUpgradeAvailable?: () => void;
   onPinnedTransportFailure?: (error: Error) => Promise<"retry" | "normal" | "stop">;
   onHelloOk?: () => void;
-  /** Pending offline CRDT structural/content paths are not owned by snapshot CAS reconciliation. */
+  /** Pending offline CRDT structural paths are not owned by snapshot CAS reconciliation. */
   isCrdtPathProtected?: (roomId: string, relativePath: string) => boolean;
   /** A remote delete skipped because the path is protected. Must not block. */
   onProtectedRemoteDelete?: (roomId: string, relativePath: string) => void;
   /** Fired after epoch registration and CAS reconciliation. Must stay synchronous/non-blocking:
    *  replay waits for later ACK frames, which this socket can only process after this handler returns. */
-  onRoomSnapshotApplied?: (roomId: string, crdtOperationReceiptsSupported: boolean) => void;
+  onRoomSnapshotApplied?: (roomId: string, crdtOperationReceiptsSupported: boolean, files: RoomFileListEntry[]) => void;
   /** Applies a pushed room-mode change immediately. */
   onRoomModeChanged?: (roomId: string, crdtEnabled: boolean) => void;
   /** Applies a pushed "Block programs and scripts" change, in order with remote file changes. */
@@ -510,7 +511,7 @@ export class RoomSyncSocket {
           await this.deps.crdt?.handleRoomSnapshot(message.roomId, message.files, previousPaths);
           finished = await this.reconcileSnapshot(room, message.files, previousCollisions, isCurrent);
         });
-        if (finished) this.deps.onRoomSnapshotApplied?.(message.roomId, this.crdtOperationReceiptsSupported);
+        if (finished) this.deps.onRoomSnapshotApplied?.(message.roomId, this.crdtOperationReceiptsSupported, message.files);
         return;
       }
       case "remote_file_change": {
@@ -610,8 +611,7 @@ export class RoomSyncSocket {
           (isMountedPathBlocked(mountedRoom, message.relativePath) || ("oldRelativePath" in message && isMountedPathBlocked(mountedRoom, message.oldRelativePath)))) return;
         if (
           message.type === "remote_crdt_rename" &&
-          (this.deps.isCrdtPathProtected?.(message.roomId, message.oldRelativePath) ||
-            this.deps.isCrdtPathProtected?.(message.roomId, message.relativePath))
+          (this.isPathOffLimits(mountedRoom, message.oldRelativePath) || this.isPathOffLimits(mountedRoom, message.relativePath))
         ) {
           return;
         }
@@ -692,7 +692,8 @@ export class RoomSyncSocket {
 
   /** True when snapshots and live changes must leave this path alone. */
   private isPathOffLimits(room: MountedRoomState, relativePath: string, recovering = false): boolean {
-    return isMountedPathBlocked(room, relativePath, recovering) || Boolean(this.deps.isCrdtPathProtected?.(room.roomId, relativePath));
+    return isMountedPathBlocked(room, relativePath, recovering) || isPendingCrdtText(room, relativePath) ||
+      Boolean(this.deps.isCrdtPathProtected?.(room.roomId, relativePath));
   }
 
   /** Applies one received revision by the rules of a live change, whichever encoding carried it. Runs on the remote apply chain. */
@@ -818,7 +819,7 @@ export class RoomSyncSocket {
           await this.deps.syncEngine.preserveRecoveredLocalFile(room, file, this.server.deviceName);
           if (!isCurrent()) break;
         }
-        if (this.deps.isCrdtPathProtected?.(roomId, file.relativePath)) {
+        if (this.deps.isCrdtPathProtected?.(roomId, file.relativePath) || (!recovering && shouldDeferPendingCrdtText(room, file))) {
           continue;
         }
         const local = getMountedFileEntry(room, file.relativePath)?.[1];
@@ -841,10 +842,11 @@ export class RoomSyncSocket {
         // A live CRDT session owns this path. Its reconnect handshake merges the authoritative
         // Y.Doc state in both directions; applying the coarser materialized snapshot to disk first
         // can make Obsidian reload the bound editor and erase edits made while disconnected.
-        if (file.crdtEpoch !== undefined && this.deps.crdt?.isSessionOpen(roomId, file.relativePath)) {
+        if (!isPendingCrdtText(room, file.relativePath) && file.crdtEpoch !== undefined && this.deps.crdt?.isSessionOpen(roomId, file.relativePath)) {
           continue;
         }
-        if (previousCollisions.has(portablePathKey(file.relativePath)) || !local || local.serverVersion !== file.version || local.serverSha256 !== file.sha256) {
+        if (isPendingCrdtText(room, file.relativePath) || previousCollisions.has(portablePathKey(file.relativePath)) || !local ||
+            local.serverVersion !== file.version || local.serverSha256 !== file.sha256) {
           const content = await pullRemoteFile(api, room, file, generation);
           if (!isCurrent()) break;
           if (content === "retry_later" || content === "check_failed") {
@@ -863,8 +865,9 @@ export class RoomSyncSocket {
           // push and conflict path; a recovering name keeps the current file as a copy while applying.
           const current = getMountedFileEntry(room, file.relativePath)?.[1];
           if (!recovering && (current?.dirty || current?.localDeleted)) continue;
-          if (this.isPathOffLimits(room, file.relativePath, recovering)) continue;
-          if (file.crdtEpoch !== undefined && this.deps.crdt?.isSessionOpen(roomId, file.relativePath)) continue;
+          if (isMountedPathBlocked(room, file.relativePath, recovering) || this.deps.isCrdtPathProtected?.(roomId, file.relativePath) ||
+              (!recovering && shouldDeferPendingCrdtText(room, file))) continue;
+          if (!isPendingCrdtText(room, file.relativePath) && file.crdtEpoch !== undefined && this.deps.crdt?.isSessionOpen(roomId, file.relativePath)) continue;
           this.supersedeStagedPull(roomId, file.relativePath, content.version);
           await this.deps.syncEngine.applyRemoteChange(room, content, "sync", true, recovering);
           changed = true;

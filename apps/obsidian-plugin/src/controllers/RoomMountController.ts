@@ -11,6 +11,7 @@ import {
   isJournalPathProtected,
   isMountedPathBlocked,
   isRoomBlockedFileType,
+  shouldDeferPendingCrdtText,
   updatePathCollisionKeys,
   localPortablePathError,
   pullRemoteFile,
@@ -153,8 +154,12 @@ export class RoomMountController {
     const previousCollisions = new Set(previousPaths.map(portablePathKey));
     updatePathCollisionKeys(state, files.files);
     await this.deps.handleCrdtRoomSnapshot?.(room.id, files.files, previousPaths);
-    await syncEngine.reconcileLocalEdits(state);
+    const localTrackingChanged = await syncEngine.reconcileLocalEdits(state);
     if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
+    if (localTrackingChanged && state.pendingCrdtTextPaths?.length) {
+      await this.deps.saveSettings();
+      if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
+    }
     if (state.unmounted) {
       // Only now may live changes and snapshots write here: earlier, an edit made while the room was
       // unmounted still looked like a synced file. Whatever the socket skipped until this point comes back
@@ -176,7 +181,7 @@ export class RoomMountController {
         const recovering = previousCollisions.has(portablePathKey(file.relativePath));
         if (isMountedPathBlocked(state, file.relativePath, recovering)) continue;
         if (isJournalPathProtected(state, file.relativePath)) continue;
-        if (!recovering && pendingText.has(portablePathKey(file.relativePath))) continue;
+        if (!recovering && shouldDeferPendingCrdtText(state, file)) continue;
         if (recovering) await syncEngine.preserveRecoveredLocalFile(state, file, server.deviceName);
         const tracked = getMountedFileEntry(state, file.relativePath)?.[1];
         if (file.deleted) {
@@ -186,7 +191,8 @@ export class RoomMountController {
           if (recovering) completePathRecovery(state, file.relativePath);
           continue;
         }
-        if (!previousCollisions.has(portablePathKey(file.relativePath)) && tracked && !tracked.dirty && tracked.serverVersion === file.version) {
+        if (!previousCollisions.has(portablePathKey(file.relativePath)) && !pendingText.has(portablePathKey(file.relativePath)) &&
+            tracked && !tracked.dirty && tracked.serverVersion === file.version) {
           rememberSyncedFileIdentity(tracked, file);
           continue;
         }
@@ -201,7 +207,7 @@ export class RoomMountController {
           console.warn(`Vault Rooms: "${file.relativePath}" was not downloaded while mounting ${room.name}; it will be tried again.`);
           continue;
         }
-        await syncEngine.applyRemoteChange(state, content, server.deviceName, recovering, recovering);
+        await syncEngine.applyRemoteChange(state, content, server.deviceName, recovering || pendingText.has(portablePathKey(file.relativePath)), recovering);
         if (recovering) completePathRecovery(state, file.relativePath);
       } catch (error) {
         if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
@@ -344,6 +350,14 @@ export class RoomMountController {
     this.deps.stopWatchingRoom(roomId);
     this.deps.unsubscribeRoom(roomId);
     this.deps.unbindCrdtRoom(roomId);
+    if (roomState?.crdtEnabled && roomState.canPushLocalEdits) {
+      // Record the last verified disk hash while the CRDT cache can still identify its text.
+      const changed = await this.deps.getSyncEngine().reconcileLocalEdits(roomState).catch(error => {
+        console.error(`Vault Rooms: could not record the pre-unmount baseline for "${roomState.mountPath}"`, error);
+        return false;
+      });
+      if (changed) await this.deps.saveSettings();
+    }
     // Contract 1.12: leaving/unmounting a room deletes its persisted CRDT documents - a later
     // remount starts CRDT state fresh via crdt_create/the handshake rather than risk reloading a
     // persisted doc that's gone stale relative to whatever happened on the server in the meantime.

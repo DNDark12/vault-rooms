@@ -89,6 +89,54 @@ function createRoom(): MountedRoomState {
 }
 
 describe("RoomPushCoordinator", () => {
+  it.each(["modify", "delete"] as const)("keeps a %s pending when the first upload is acknowledged", async (event) => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const room = createRoom();
+    const path = `${room.mountPath}/draft.txt`;
+    const originalWrite = api.writeFile.bind(api);
+    let finishFirst!: () => void;
+    const write = vi.spyOn(api, "writeFile").mockImplementationOnce(async (...args) => {
+      await new Promise<void>(resolve => { finishFirst = resolve; });
+      return originalWrite(...args);
+    });
+    const timers: Array<() => void> = [];
+    const schedule = (fn: () => void) => {
+      timers.push(fn);
+      return timers.length;
+    };
+    const coordinator = new RoomPushCoordinator({
+      room, syncEngine: new VaultSyncEngine(vault, api), deviceName: "Laptop", onPersist: vi.fn(),
+      onError: vi.fn(), debounceMs: 50, isStillMounted: () => true, schedule, cancel: vi.fn()
+    });
+    try {
+      await vault.write(path, "first edit");
+      coordinator.handleLocalChange("create", "draft.txt");
+      timers.shift()?.();
+      await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+
+      if (event === "modify") await vault.write(path, "newer edit");
+      else await vault.delete(path);
+      coordinator.handleLocalChange(event, "draft.txt");
+      finishFirst();
+      await vi.waitFor(() => expect(room.files["draft.txt"]?.serverVersion).toBe(1));
+      if (event === "modify") {
+        expect(room.files["draft.txt"]?.dirty).toBe(true);
+      } else {
+        expect(room.files["draft.txt"]?.localDeleted).toBe(true);
+      }
+      timers.shift()?.();
+      if (event === "modify") {
+        await vi.waitFor(() => expect(api.writes.at(-1)).toMatchObject({ baseVersion: 1, content: "newer edit" }));
+      } else {
+        await vi.waitFor(() => expect(api.deletes).toEqual([{ roomId: room.roomId, relativePath: "draft.txt", baseVersion: 1 }]));
+      }
+    } finally {
+      finishFirst?.();
+      coordinator.dispose();
+    }
+  });
+
   it("reports each blocked path and reason once without mutating or pushing ambiguous tracking", () => {
     const vault = new FakeVaultAdapter();
     const api = new FakeApi();

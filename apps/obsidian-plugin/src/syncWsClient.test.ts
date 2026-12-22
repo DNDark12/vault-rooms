@@ -1060,7 +1060,7 @@ describe("RoomSyncSocket.reconcileSnapshot", () => {
     expect(readFile).not.toHaveBeenCalled();
     expect(vault.files.get("Vault Rooms/demo/Projects Demo/Offline.md")).toBe("local offline note");
     expect(order).toEqual(["epochs", "ready:true"]);
-    expect(onRoomSnapshotApplied).toHaveBeenCalledWith("room_1", true);
+    expect(onRoomSnapshotApplied).toHaveBeenCalledWith("room_1", true, [expect.objectContaining({ relativePath: "Offline.md" })]);
   });
 
   it("does not resurrect a remote change over a path with a pending local delete (offline delete, teammate edit, reconnect)", async () => {
