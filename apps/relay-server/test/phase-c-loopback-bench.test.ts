@@ -106,19 +106,23 @@ describe.skipIf(full)("phase C loopback benchmark", () => {
     afterEach(() => { rmSync(directory, { recursive: true, force: true }); });
 
     it("refuses an unusable path before running anything", async () => {
-      const readOnly = mkdtempSync(join(directory, "read-only-"));
-      chmodSync(readOnly, 0o500);
       const existing = join(directory, "earlier.csv");
       writeFileSync(existing, "earlier rows\n");
       for (const [out, reason] of [
         [join(directory, "missing", "results.csv"), "does not exist"],
         [directory, "is a directory"],
-        [join(readOnly, "results.csv"), "Cannot write"],
         [existing, "already exists"]
       ] as const) {
         await expect(runFullMatrix({ runs: 1, out }), out).rejects.toThrow(reason);
       }
       expect(readFileSync(existing, "utf8")).toBe("earlier rows\n");
+    }, 5_000);
+
+    // Windows does not enforce POSIX directory mode bits.
+    it.skipIf(process.platform === "win32")("refuses a non-writable directory before running anything", async () => {
+      const readOnly = mkdtempSync(join(directory, "read-only-"));
+      chmodSync(readOnly, 0o500);
+      await expect(runFullMatrix({ runs: 1, out: join(readOnly, "results.csv") })).rejects.toThrow("Cannot write");
     }, 5_000);
 
     it("holds the header at once and every row as soon as it is added", async () => {
