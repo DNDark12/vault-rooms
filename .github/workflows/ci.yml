@@ -2,7 +2,7 @@ name: Check Vault Rooms
 
 on:
   push:
-    branches: [develop, main]
+    branches: [develop, main, feat/phase-c-raw-binary]
   pull_request:
     branches: [develop, main]
   workflow_dispatch:
@@ -16,9 +16,23 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.check }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            check: check
+          - os: macos-latest
+            check: check (macOS)
+          - os: windows-latest
+            check: check (Windows)
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
           version: 11.7.0
@@ -29,6 +43,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Check release metadata
+        shell: bash
         run: |
           node --input-type=module <<'NODE'
           import { readFileSync } from "node:fs";
@@ -40,10 +55,10 @@ jobs:
             assert.equal(read(path).version, manifest.version, path);
           assert.equal(read("versions.json")[manifest.version], manifest.minAppVersion);
           NODE
-      - name: Typecheck and test
-        run: |
-          pnpm run typecheck
-          pnpm run test
+      - name: Typecheck
+        run: pnpm run typecheck
+      - name: Run test suite
+        run: pnpm run test
       - name: Build and scan plugin
         run: pnpm run build:plugin
       - name: Check committed release assets

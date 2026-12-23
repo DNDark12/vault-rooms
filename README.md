@@ -356,7 +356,8 @@ Build with `pnpm build:plugin`, then copy root `manifest.json`, `main.js` and `s
 2. Run `pnpm typecheck`, `pnpm test`, `pnpm build:plugin` and `pnpm audit --prod`. The build includes the bundle
    scan. Commit the regenerated root assets and verify that a rebuild leaves them unchanged.
 3. Push `develop` and check its CI, then integrate into `main` and check that CI too. Branch CI validates
-   metadata, typechecks, tests and builds; a branch push does not publish a release.
+   metadata, typechecks, runs the full test suite and verifies the rebuilt assets on Ubuntu, macOS and
+   Windows. Release publishing is handled by the tag workflow.
 4. Complete Windows/macOS filesystem checks and two-device Obsidian smoke for sync/CRDT changes. Two vaults on
    one Mac are a useful local smoke, but do not prove the two-machine LAN or Windows behavior.
 5. Only after the release gates pass, push an annotated tag matching the manifest version exactly, without a

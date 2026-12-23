@@ -135,7 +135,7 @@ describe("server identity persistence", () => {
     await recovered.close();
   });
 
-  it("saves and loads atomically with private material restricted to mode 0600", async () => {
+  it("saves and loads atomically, enforcing mode 0600 on POSIX", async () => {
     const directory = await createTemporaryDirectory();
     const store = createFsIdentityStore(directory);
     expect(await store.load()).toBeNull();
@@ -146,12 +146,14 @@ describe("server identity persistence", () => {
     expect(await store.load()).toEqual(persisted);
 
     const identityPath = join(directory, "identity.json");
-    await chmod(identityPath, 0o666);
+    if (process.platform !== "win32") await chmod(identityPath, 0o666);
     await store.save(persisted);
-    expect((await stat(identityPath)).mode & 0o777).toBe(0o600);
+    expect(await store.load()).toEqual(persisted);
+    if (process.platform !== "win32") expect((await stat(identityPath)).mode & 0o777).toBe(0o600);
   });
 
-  it("does not follow a pre-created temporary-file symlink while saving private material", async () => {
+  // Creating a file symlink on Windows requires a privilege the test runner may lack.
+  it.skipIf(process.platform === "win32")("does not follow a pre-created temporary-file symlink while saving private material", async () => {
     const directory = await createTemporaryDirectory();
     const outsidePath = join(directory, "outside.txt");
     await writeFile(outsidePath, "sentinel", "utf8");
