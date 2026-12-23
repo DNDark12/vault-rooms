@@ -175,17 +175,20 @@ export class CrdtDocStore {
   }
 
   /** Cleanup on leaving/unmounting a room (contract 1.12): drops every persisted document for the
-   *  room in one shot (keyed by directory, not by re-deriving every relativePath's hash). */
-  async deleteRoom(roomId: string): Promise<void> {
+   *  room in one shot (keyed by directory, not by re-deriving every relativePath's hash), except those of
+   *  `keepPaths`, which still hold text the relay has not received. */
+  async deleteRoom(roomId: string, keepPaths: string[] = []): Promise<void> {
     const dir = this.roomDir(roomId);
     if (!(await this.adapter.exists(dir))) {
       return;
     }
+    const kept = await Promise.all(keepPaths.map(async (path) => `${(await this.keyFor(roomId, path, 0)).prefix}.epoch-`));
+    const isKept = (file: string) => kept.some((prefix) => file.slice(file.lastIndexOf("/") + 1).startsWith(prefix));
     const listing = await this.adapter.list(dir).catch(() => ({ files: [] as string[], folders: [] as string[] }));
     for (const file of listing.files) {
-      await this.adapter.remove(file).catch(() => undefined);
+      if (!isKept(file)) await this.adapter.remove(file).catch(() => undefined);
     }
-    await this.adapter.rmdir(dir, true).catch(() => undefined);
+    if (!listing.files.some(isKept)) await this.adapter.rmdir(dir, true).catch(() => undefined);
   }
 
   private async prunePriorEpochs(dir: string, prefix: string, currentEpoch: number): Promise<void> {

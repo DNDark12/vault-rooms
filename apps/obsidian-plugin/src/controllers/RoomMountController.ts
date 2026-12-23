@@ -181,6 +181,8 @@ export class RoomMountController {
         const recovering = previousCollisions.has(portablePathKey(file.relativePath));
         if (isMountedPathBlocked(state, file.relativePath, recovering)) continue;
         if (isJournalPathProtected(state, file.relativePath)) continue;
+        if (!recovering) await syncEngine.queueSavedDocument?.(state, file);
+        if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
         if (!recovering && shouldDeferPendingCrdtText(state, file)) continue;
         if (recovering) await syncEngine.preserveRecoveredLocalFile(state, file, server.deviceName);
         const tracked = getMountedFileEntry(state, file.relativePath)?.[1];
@@ -356,7 +358,9 @@ export class RoomMountController {
         console.error(`Vault Rooms: could not record the pre-unmount baseline for "${roomState.mountPath}"`, error);
         return false;
       });
-      if (changed) await this.deps.saveSettings();
+      // Text typed without a connection exists only in the note's document, which is kept for the next mount.
+      const queued = await this.deps.getSyncEngine().queueUnsentText(roomState);
+      if (changed || queued) await this.deps.saveSettings();
     }
     // Contract 1.12: leaving/unmounting a room deletes its persisted CRDT documents - a later
     // remount starts CRDT state fresh via crdt_create/the handshake rather than risk reloading a

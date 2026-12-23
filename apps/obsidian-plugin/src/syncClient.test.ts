@@ -2,7 +2,7 @@ import { canonicalBase64Sha256 } from "@vault-rooms/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { isTerminalSyncError, RoomPushCoordinator } from "./pushCoordinator.js";
 import { FakeBinaryRelay } from "../test/fakeBinaryRelay.js";
-import { canonicalPathForConflictCopy, createConflictCopyPath, isRoomBlockedFileType, isRoomListedFileType, mountPathForRoom, pullRemoteFile, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type RemoteFileContent, type VaultAdapter } from "./syncClient.js";
+import { canonicalPathForConflictCopy, createConflictCopyPath, documentFollowsFile, isRoomBlockedFileType, isRoomListedFileType, markDocumentSaved, mountPathForRoom, pullRemoteFile, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type RemoteFileContent, type VaultAdapter } from "./syncClient.js";
 
 class FakeVaultAdapter implements VaultAdapter {
   files = new Map<string, string>();
@@ -180,6 +180,49 @@ describe("plugin sync core", () => {
     await expect(createConflictCopyPath(vault, "Vault Rooms/demo/Board.md", "B", new Date("2026-07-06T12:00:00Z"))).resolves.toBe(
       "Vault Rooms/demo/Board (conflict B 2026-07-06T120000) 2.md"
     );
+  });
+
+  it.each([
+    ["Huy/QA", "Huy-QA"], ["../../x", "..-..-x"], ["A:B\\C\n", "A-B-C-"], [" / ", "-"], ["", "device"], ["n".repeat(300), "n".repeat(40)]
+  ])("keeps the name %j inside one file name of the note's own folder", async (name, label) => {
+    const path = await createConflictCopyPath(new FakeVaultAdapter(), "Room/Board.md", name, new Date("2026-07-06T12:00:00Z"));
+    expect(path).toBe(`Room/Board (conflict ${label} 2026-07-06T120000).md`);
+    expect(canonicalPathForConflictCopy(path)).toBe("Room/Board.md");
+  });
+
+  it("queues a note put back to its last scanned text after the live document moved on", async () => {
+    const vault = new FakeVaultAdapter();
+    const engine = new VaultSyncEngine(vault, new FakeApi(), undefined, undefined, { matchesBaseline: async (_roomId, _path, _epoch, text) => text === "one\ntwo\n" });
+    const hash = await VaultSyncEngine.sha256("one\n");
+    const room: MountedRoomState = {
+      roomId: "r", mountPath: "Room", canPushLocalEdits: true, crdtEnabled: true,
+      files: { "note.md": { serverVersion: 1, serverSha256: hash, localSha256: hash, dirty: false, fileIdentity: { fileId: "f", epoch: 0 } } }
+    };
+    await vault.write("Room/note.md", "one\n");
+    await engine.reconcileLocalEdits(room);
+    expect(room.pendingCrdtTextPaths).toBeUndefined();
+    markDocumentSaved(room.files["note.md"]);
+    await engine.reconcileLocalEdits(room);
+    expect(room.pendingCrdtTextPaths).toEqual(["note.md"]);
+  });
+
+  it("stops treating the saved document as the file's base once a whole-file write lands", async () => {
+    const vault = new FakeVaultAdapter();
+    const engine = new VaultSyncEngine(vault, new FakeApi());
+    const hash = await VaultSyncEngine.sha256("one\n");
+    const room: MountedRoomState = {
+      roomId: "r", mountPath: "Room", canPushLocalEdits: true, files: { "note.md": { serverVersion: 1, serverSha256: hash, localSha256: hash, dirty: false } }
+    };
+    await vault.write("Room/note.md", "one\n");
+    expect(documentFollowsFile(room.files["note.md"])).toBe(false);
+    expect(markDocumentSaved(room.files["note.md"])).toBe(true);
+    expect(markDocumentSaved(room.files["note.md"])).toBe(false);
+    expect(documentFollowsFile(room.files["note.md"])).toBe(true);
+    // Versions without this field copy it along when they update the hash.
+    expect(documentFollowsFile({ ...room.files["note.md"]!, localSha256: await VaultSyncEngine.sha256("two\n") })).toBe(false);
+
+    await engine.applyRemoteChange(room, { relativePath: "note.md", version: 2, sha256: await VaultSyncEngine.sha256("two\n"), content: "two\n" }, "B");
+    expect(documentFollowsFile(room.files["note.md"])).toBe(false);
   });
 
   it("applies remote changes cleanly and creates conflict copies for dirty local files", async () => {

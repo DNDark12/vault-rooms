@@ -103,7 +103,7 @@ type WatchMountedRoomInternals = {
   };
   roomWatchers: Map<string, () => void>;
   roomCoordinators: Map<string, { retryPending(): void }>;
-  reconcilePendingCrdtText(roomId: string, snapshot?: Array<{ relativePath: string; version: number; sha256: string; deleted: boolean }>): Promise<void>;
+  reconcilePendingCrdtText(roomId: string, files?: Array<{ relativePath: string; version: number; sha256: string | null; deleted: boolean }>, complete?: boolean): Promise<void>;
   saveSettings: () => Promise<void>;
   getActiveServer: () => ServerConnection;
   watchMountedRoom: (roomId: string) => void;
@@ -338,6 +338,35 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
     // The legacy CAS-lane coordinator must never have marked this path dirty - that's exactly the
     // state that later causes VaultSyncEngine.applyRemoteChange to fabricate a conflict copy.
     expect(roomState.files["Board.md"]).toBeUndefined();
+  });
+
+  it("creates a queued note only when a full snapshot shows the relay never had it", async () => {
+    const { internals, roomState, vaultAdapter, ensureSession } = setUp({ persistedCrdtEnabled: true, visibleRoomCrdtEnabled: true });
+    roomState.pendingCrdtTextPaths = ["Repaired.md"];
+    roomState.files["Repaired.md"] = { serverVersion: 0, serverSha256: null, localSha256: null, dirty: true };
+    vi.spyOn(vaultAdapter, "exists").mockResolvedValue(true);
+    const other = { relativePath: "Other.md", version: 1, sha256: "s", deleted: false };
+
+    await internals.reconcilePendingCrdtText("room_1", [other]);
+    await internals.reconcilePendingCrdtText("room_1", [{ ...other, relativePath: "Repaired.md", sha256: null, deleted: true }], true);
+    expect(ensureSession).not.toHaveBeenCalled();
+
+    await internals.reconcilePendingCrdtText("room_1", [other], true);
+    expect(ensureSession).toHaveBeenCalledWith("room_1", "Repaired.md", { brandNewNote: false });
+    expect(roomState.pendingCrdtTextPaths).toEqual([]);
+  });
+
+  it("keeps an edit queued when its document is retired before it synced", async () => {
+    const { internals, roomState, vaultAdapter, ensureSession } = setUp({ persistedCrdtEnabled: true, visibleRoomCrdtEnabled: true });
+    let settle!: (synced: boolean) => void;
+    ensureSession.mockResolvedValue({ initialSync: new Promise<boolean>((resolve) => { settle = resolve; }) });
+    internals.watchMountedRoom("room_1");
+    vaultAdapter.emit({ type: "modify", path: `${roomState.mountPath}/Board.md` });
+    await vi.waitFor(() => expect(roomState.pendingCrdtTextPaths).toEqual(["Board.md"]));
+
+    settle(false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(roomState.pendingCrdtTextPaths).toEqual(["Board.md"]);
   });
 
   it("durably queues a cold-start Markdown edit when the relay is unavailable before the first session opens", async () => {

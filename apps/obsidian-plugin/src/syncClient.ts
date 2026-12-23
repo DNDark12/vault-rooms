@@ -73,6 +73,9 @@ export type MountedFileState = {
   fileIdentity?: FileIdentity;
   serverSha256: string | null;
   localSha256: string | null;
+  /** The `localSha256` in place when the live document took over this file. While the two match, the saved
+   *  document is newer than the hash, which only a scan updates. A whole-file write changes the hash. */
+  documentSinceSha256?: string;
   dirty: boolean;
   /** True while a local delete of this path is pushed/retried but hasn't yet been confirmed by
    *  the server - the discriminator that lets the retry driver (see pushCoordinator.ts) tell "this
@@ -132,6 +135,18 @@ export function rememberSyncedFileIdentity(
   return true;
 }
 
+/** Call when a live note's synced document was saved. Returns true when the tracking changed. */
+export function markDocumentSaved(state: MountedFileState | undefined): boolean {
+  if (!state?.localSha256 || state.documentSinceSha256 === state.localSha256) return false;
+  state.documentSinceSha256 = state.localSha256;
+  return true;
+}
+
+/** True when the file was last written through its saved document, so that document is the base of a disk edit. */
+export function documentFollowsFile(state: MountedFileState | undefined): boolean {
+  return Boolean(state?.localSha256) && state!.documentSinceSha256 === state!.localSha256;
+}
+
 /** Both snapshots and remounts must leave structural operations to the durable journal. */
 export function isJournalPathProtected(room: Pick<MountedRoomState, "pendingCrdtOperations">, relativePath: string): boolean {
   const key = portablePathKey(relativePath);
@@ -154,12 +169,24 @@ export function shouldDeferPendingCrdtText(
 ): boolean {
   if (file.deleted || !isPendingCrdtText(room, file.relativePath)) return false;
   if (!room.crdtEnabled) return true;
+  // A relay that sends no identities cannot say that the note was replaced; the handshake compares the documents.
+  if (!file.fileIdentity) return true;
   const tracked = getMountedFileEntry(room, file.relativePath)?.[1];
-  if (!tracked?.fileIdentity || !file.fileIdentity) {
-    return tracked?.serverVersion === file.version && tracked.serverSha256 === file.sha256;
-  }
-  return tracked.fileIdentity.fileId === file.fileIdentity.fileId && tracked.fileIdentity.epoch === file.fileIdentity.epoch;
+  // Tracking saved before identities existed cannot say so either.
+  if (!tracked?.fileIdentity) return Boolean(tracked?.serverSha256);
+  return sameFileIdentity(tracked.fileIdentity, file.fileIdentity);
 }
+
+/** True when the relay has given a tracked note's name to another note. */
+export function isReplacedNote(tracked: MountedFileState | undefined, file: { fileIdentity?: FileIdentity }): boolean {
+  return Boolean(tracked?.fileIdentity && file.fileIdentity) && !sameFileIdentity(tracked!.fileIdentity!, file.fileIdentity!);
+}
+
+function sameFileIdentity(a: FileIdentity, b: FileIdentity): boolean {
+  return a.fileId === b.fileId && a.epoch === b.epoch;
+}
+
+type LiveNoteRevision = Pick<ListFilesResponse["files"][number], "relativePath" | "version" | "sha256" | "deleted" | "fileIdentity" | "crdtEpoch">;
 
 export type LocalPathRepairOptions = {
   preserveCrdt(paths: string[]): Promise<void>;
@@ -225,6 +252,9 @@ export type MountedRoomState = {
    *  started while the relay was stopped). Snapshot/materialized-file handling protects these
    *  paths until the next CRDT handshake has merged the on-disk text. */
   pendingCrdtTextPaths?: string[];
+  /** Live notes whose saved document holds text the relay may not have received. They join
+   *  `pendingCrdtTextPaths` when the room is unmounted or its documents are opened again. */
+  unsentCrdtTextPaths?: string[];
   /** Quarantined server identities. Never infer a local deletion from these entries. */
   pathCollisionKeys?: string[];
   /** Resolved keys remain paused until local preservation and authoritative pull finish. */
@@ -363,6 +393,14 @@ export function resolveRoomMountPath(input: {
   });
 }
 
+/** Names come from teammates and the relay does not check them; one must not add folders to the path or make it
+ *  invalid on another system. */
+function conflictCopyLabel(name: string): string {
+  // eslint-disable-next-line no-control-regex
+  const safe = name.replace(/[\u0000-\u001f\u007f\u2028\u2029/\\:*?"<>|]+/g, "-").trim();
+  return [...safe].slice(0, 40).join("").trim() || "device";
+}
+
 export async function createConflictCopyPath(vault: VaultAdapter, path: string, deviceName: string, now = new Date()): Promise<string> {
   const slash = path.lastIndexOf("/");
   const directory = slash >= 0 ? path.slice(0, slash + 1) : "";
@@ -371,7 +409,7 @@ export async function createConflictCopyPath(vault: VaultAdapter, path: string, 
   const basename = dot > 0 ? filename.slice(0, dot) : filename;
   const extension = dot > 0 ? filename.slice(dot) : "";
   const timestamp = formatConflictTimestamp(now);
-  const base = `${directory}${basename} (conflict ${deviceName} ${timestamp})`;
+  const base = `${directory}${basename} (conflict ${conflictCopyLabel(deviceName)} ${timestamp})`;
   let candidate = `${base}${extension}`;
   let suffix = 2;
   while (await vault.exists(candidate)) {
@@ -411,7 +449,13 @@ export type RelayDeleteSupport = {
 };
 
 type CrdtDiskTracking = {
+  /** Whether this device keeps a document for the note at this epoch, open or saved. */
+  hasDocument?(roomId: string, relativePath: string, epoch: number): Promise<boolean>;
   matchesBaseline(roomId: string, relativePath: string, epoch: number, text: string): Promise<boolean>;
+  /** Writes text the relay may not have from an open document to its file; returns whether there was any. */
+  flushUnsent?(roomId: string, relativePath: string): Promise<boolean>;
+  /** Counts changes the relay has not confirmed as unsent. */
+  markUnconfirmed?(roomId: string): void;
   retireReplacedDocument?(roomId: string, relativePath: string, replacementEpoch?: number): Promise<void>;
 };
 
@@ -485,7 +529,8 @@ export class VaultSyncEngine {
   }
 
   async preserveRecoveredText(room: MountedRoomState, relativePath: string, content: string, expectedSha256: string | null, deviceName: string): Promise<void> {
-    if (await VaultSyncEngine.sha256(content) === expectedSha256) return;
+    const sha256 = await VaultSyncEngine.sha256(content);
+    if (sha256 === expectedSha256 || await this.hasRecoveredCopy(room, relativePath, sha256)) return;
     await this.writeRecoveredCopy(room, relativePath, { text: content }, deviceName);
   }
 
@@ -535,11 +580,18 @@ export class VaultSyncEngine {
     if (existingState && (remote.version < existingState.serverVersion || (!allowSameVersion && remote.version === existingState.serverVersion))) {
       return;
     }
-    if (!recoveringCollision && room.crdtEnabled && isPendingCrdtText(room, trackedPath) &&
-        !shouldDeferPendingCrdtText(room, { relativePath: trackedPath, version: remote.version, sha256: remote.sha256, fileIdentity: remote.fileIdentity, deleted: false })) {
+    const replaced = isReplacedNote(existingState, remote);
+    if (!recoveringCollision && room.crdtEnabled && isCrdtEligiblePath(trackedPath) && (replaced || (isPendingCrdtText(room, trackedPath) &&
+        !shouldDeferPendingCrdtText(room, { relativePath: trackedPath, version: remote.version, sha256: remote.sha256, fileIdentity: remote.fileIdentity, deleted: false })))) {
+      if (existingState && !isPendingCrdtText(room, trackedPath)) await this.classifyBeforeRetiring(room, trackedPath, existingState);
       // A replacement may reuse the old epoch number. Drop the old session and cache before the
       // vault's create event has a chance to open the replacement using that old state.
       await this.crdtDisk?.retireReplacedDocument?.(room.roomId, trackedPath, remote.fileIdentity?.epoch);
+    } else if (!recoveringCollision && room.crdtEnabled && !room.canPushLocalEdits && existingState?.fileIdentity && isCrdtEligiblePath(trackedPath) &&
+        !isPendingCrdtText(room, trackedPath) && await this.crdtDisk?.hasDocument?.(room.roomId, trackedPath, existingState.fileIdentity.epoch)) {
+      // A read-only room writes the file past its saved document. Kept, that document would later see the
+      // relay's own text as a local edit and send it again.
+      await this.crdtDisk?.retireReplacedDocument?.(room.roomId, trackedPath, existingState.fileIdentity.epoch);
     }
     await this.applyRemoteContent(room, existingState, path, remote.relativePath, deviceName, recoveringCollision, incomingContent(remote));
     room.files[trackedPath] = {
@@ -569,6 +621,9 @@ export class VaultSyncEngine {
     if (existingState && (remote.version < existingState.serverVersion || (!allowSameVersion && remote.version === existingState.serverVersion))) {
       return;
     }
+    if (room.crdtEnabled && !isPendingCrdtText(room, trackedPath) && await this.crdtDisk?.flushUnsent?.(room.roomId, trackedPath)) {
+      (room.pendingCrdtTextPaths ??= []).push(trackedPath);
+    }
     const pendingText = isPendingCrdtText(room, trackedPath);
     await this.applyRemoteContent(room, existingState, path, remote.relativePath, deviceName, recoveringCollision);
     room.files[trackedPath] = {
@@ -581,6 +636,87 @@ export class VaultSyncEngine {
     if (pendingText && room.crdtEnabled) await this.crdtDisk?.retireReplacedDocument?.(room.roomId, trackedPath);
   }
 
+  /**
+   * Call before a relay revision of a live note is written to disk. Returns true when this device keeps a
+   * document of the same note: the revision has to arrive through it, because it may hold text the relay never
+   * received, and because a document left behind by its file would later send the relay's own text again. The
+   * path is then queued in `pendingCrdtTextPaths`.
+   */
+  async queueSavedDocument(room: MountedRoomState, file: LiveNoteRevision): Promise<boolean> {
+    if (file.deleted || !room.crdtEnabled || !room.canPushLocalEdits || !isCrdtEligiblePath(file.relativePath) || !this.crdtDisk?.hasDocument ||
+        isMountedPathBlocked(room, file.relativePath) || isRoomBlockedFileType(room, file.relativePath) || isJournalPathProtected(room, file.relativePath)) return false;
+    const [path, state] = getMountedFileEntry(room, file.relativePath) ?? [];
+    const epoch = file.fileIdentity?.epoch ?? file.crdtEpoch;
+    if (!path || !state || state.dirty || state.localDeleted || state.serverSha256 === null || epoch === undefined) return false;
+    if (isReplacedNote(state, file)) return false;
+    const pending = isPendingCrdtText(room, path);
+    if (!pending && state.localSha256 === file.sha256) return false;
+    if (!await this.crdtDisk.hasDocument(room.roomId, path, epoch)) {
+      if (pending) await this.settleSharedText(room, path, state, file);
+      return false;
+    }
+    if (room.files[path] !== state) return false;
+    if (!isPendingCrdtText(room, path)) (room.pendingCrdtTextPaths ??= []).push(path);
+    return true;
+  }
+
+  /** Only the document can tell a synced file from an edited one, so record which it is before the document goes. */
+  private async classifyBeforeRetiring(room: MountedRoomState, path: string, state: MountedFileState): Promise<void> {
+    if (await this.crdtDisk?.flushUnsent?.(room.roomId, path)) {
+      (room.pendingCrdtTextPaths ??= []).push(path);
+      return;
+    }
+    const diskPath = mountedPath(room, path);
+    if (!(await this.vault.exists(diskPath))) return;
+    const text = await this.vault.read(diskPath);
+    const hash = await VaultSyncEngine.sha256(text);
+    if (await this.matchesCrdtDiskBaseline(room, path, state, text, hash)) state.localSha256 = hash;
+  }
+
+  /** A queued note whose file already equals the relay's has nothing left to send. */
+  private async settleSharedText(room: MountedRoomState, path: string, state: MountedFileState, file: LiveNoteRevision): Promise<void> {
+    const diskPath = mountedPath(room, path);
+    if (!(await this.vault.exists(diskPath)) || await VaultSyncEngine.sha256(await this.vault.read(diskPath)) !== file.sha256 || room.files[path] !== state) return;
+    room.files[path] = {
+      serverVersion: file.version, serverSha256: file.sha256, localSha256: file.sha256, dirty: false,
+      ...(file.fileIdentity && { fileIdentity: file.fileIdentity })
+    };
+    this.clearAppliedCrdtText(room, path);
+  }
+
+  /** Set for a note whose tracking names no file identity; see CrdtSessionManagerDeps.unidentifiedNote. */
+  unidentifiedNote(room: MountedRoomState, relativePath: string): boolean {
+    return !getMountedFileEntry(room, relativePath)?.[1]?.fileIdentity;
+  }
+
+  /** Queues the notes whose saved document may hold unsent text. Call once no editor owns them any more. */
+  async queueUnsentText(room: MountedRoomState): Promise<boolean> {
+    this.crdtDisk?.markUnconfirmed?.(room.roomId);
+    if (!room.unsentCrdtTextPaths?.length || !room.canPushLocalEdits) return false;
+    const waiting: string[] = [];
+    for (const relativePath of room.unsentCrdtTextPaths) {
+      const [path, state] = getMountedFileEntry(room, relativePath) ?? [];
+      if (isJournalPathProtected(room, relativePath)) waiting.push(relativePath);
+      else if (path && !state?.localDeleted && !isPendingCrdtText(room, path) && await this.vault.exists(mountedPath(room, path))) {
+        (room.pendingCrdtTextPaths ??= []).push(path);
+      }
+    }
+    room.unsentCrdtTextPaths = waiting;
+    return true;
+  }
+
+  /** Whether a queued note's document can be opened now. `complete` says that `files` lists the whole room, so a
+   *  note missing from it is one the relay has never had. */
+  async canOpenPendingText(room: MountedRoomState, relativePath: string, files: LiveNoteRevision[], complete: boolean): Promise<boolean> {
+    const key = portablePathKey(relativePath);
+    const known = files.filter(file => portablePathKey(file.relativePath) === key);
+    const live = known.find(file => !file.deleted);
+    if (live) return shouldDeferPendingCrdtText(room, live);
+    if (!complete || known.length > 0 || !room.crdtEnabled || isJournalPathProtected(room, relativePath)) return false;
+    const tracked = getMountedFileEntry(room, relativePath)?.[1];
+    return !tracked?.serverSha256 && !tracked?.localDeleted && this.vault.exists(mountedPath(room, relativePath));
+  }
+
   private clearAppliedCrdtText(room: MountedRoomState, path: string): void {
     if (!isPendingCrdtText(room, path)) return;
     const key = portablePathKey(path);
@@ -588,7 +724,7 @@ export class VaultSyncEngine {
   }
 
   private async matchesCrdtDiskBaseline(room: MountedRoomState, path: string, state: MountedFileState, text: string, hash: string): Promise<boolean> {
-    if (hash === state.localSha256) return true;
+    if (hash === state.localSha256 && !(state.fileIdentity && this.crdtDisk && documentFollowsFile(state))) return true;
     if (!state.fileIdentity || !this.crdtDisk) return false;
     return this.crdtDisk.matchesBaseline(room.roomId, path, state.fileIdentity.epoch, text);
   }

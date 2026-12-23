@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import type { DataAdapter } from "obsidian";
 import * as Y from "yjs";
@@ -922,6 +923,32 @@ describe("CrdtSessionManager - bidirectional handshake and outbound recovery", (
     expect(session.ytext.toString()).toBe("server content");
   });
 
+  it("keeps a disk edit that restores a character deleted only in the saved CRDT document", async () => {
+    const store = makeDocStore();
+    const relay = new Y.Doc();
+    const cache = new Y.Doc();
+    const path = "Board.md";
+    const baseline = "shared";
+    relay.getText(CRDT_TEXT_KEY).insert(0, baseline);
+    const relayState = Y.encodeStateAsUpdate(relay);
+    Y.applyUpdate(cache, relayState);
+    cache.getText(CRDT_TEXT_KEY).delete(0, 1);
+    await store.save("room_1", path, 0, Y.encodeStateAsUpdate(cache));
+    const harness = createHarness({ diskBaselineHash: () => createHash("sha256").update(baseline).digest("hex") }, store);
+    harness.disk.set(`room_1/${path}`, "shared and edited");
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: path, crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", path);
+    const step1 = harness.sent.find(message => message.type === "crdt_sync_step1")!;
+    await ack(harness, {
+      type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: path, epoch: 0,
+      update: Buffer.from(relayState).toString("base64")
+    });
+    expect(session.ytext.toJSON()).toBe("shared and edited");
+    await harness.manager.dispose();
+    cache.destroy();
+    relay.destroy();
+  });
+
   it("does not reconcile a stale disk snapshot over a live bound editor after step2", async () => {
     const harness = createHarness();
     harness.disk.set("room_1/Board.md", "");
@@ -1480,6 +1507,188 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
     await expect(renamePromise).rejects.toThrow(/connection to the server was lost/i);
     // The old session is left intact - nothing was renamed, so nothing should have been rekeyed.
     expect(harness.manager.isSessionOpen("room_1", "a.md")).toBe(true);
+  });
+
+  it("writes text that waits for the materialize timer when it retires a document it keeps", async () => {
+    for (const retire of ["dispose", "keep", "drop"]) {
+      const saved: string[] = [];
+      const harness = createHarness({ onDocumentSaved: (_roomId, relativePath) => saved.push(relativePath) });
+      const remote = new Y.Doc();
+      harness.disk.set("room_1/note.md", "");
+      await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+      await harness.manager.ensureSession("room_1", "note.md");
+      const step1 = harness.sent.find(message => message.type === "crdt_sync_step1")!;
+      await ack(harness, {
+        type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "note.md", epoch: 0,
+        update: Buffer.from(Y.encodeStateAsUpdate(remote)).toString("base64")
+      });
+      remote.getText(CRDT_TEXT_KEY).insert(0, "teammate");
+      await ack(harness, {
+        type: "remote_crdt_update", roomId: "room_1", relativePath: "note.md", epoch: 0,
+        update: Buffer.from(Y.encodeStateAsUpdate(remote)).toString("base64")
+      } as SyncServerMessage);
+      expect(harness.disk.get("room_1/note.md")).toBe("");
+      if (retire === "dispose") await harness.manager.dispose();
+      else await harness.manager.disposeRoom("room_1", [], retire === "keep" ? ["note.md"] : []);
+      expect(harness.disk.get("room_1/note.md")).toBe(retire === "drop" ? "" : "teammate");
+      expect(saved).toEqual(retire === "dispose" ? ["note.md"] : []);
+      remote.destroy();
+    }
+  });
+
+  it("merges the disk edit when the saved document still has a delete the relay lacks", async () => {
+    const store = makeDocStore();
+    const relay = new Y.Doc();
+    const cache = new Y.Doc();
+    const path = "Board.md";
+    const baseline = "shared\n";
+    const copies: string[] = [];
+    relay.getText(CRDT_TEXT_KEY).insert(0, baseline);
+    Y.applyUpdate(cache, Y.encodeStateAsUpdate(relay));
+    cache.getText(CRDT_TEXT_KEY).delete(0, 1);
+    relay.getText(CRDT_TEXT_KEY).insert(baseline.length, "A later\n");
+    await store.save("room_1", path, 0, Y.encodeStateAsUpdate(cache));
+    const harness = createHarness({
+      diskBaselineHash: () => createHash("sha256").update(baseline).digest("hex"),
+      preserveRecoveredText: async (_roomId, _relativePath, text) => { copies.push(text); }
+    }, store);
+    harness.disk.set(`room_1/${path}`, "hared\nB unwatched\n");
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: path, crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", path);
+    const step1 = harness.sent.find(message => message.type === "crdt_sync_step1")!;
+    await ack(harness, {
+      type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: path, epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64")
+    });
+    expect(session.ytext.toJSON().split("\n").sort()).toEqual(["", "A later", "B unwatched", "hared"]);
+    expect(copies).toEqual([]);
+    await harness.manager.dispose();
+    cache.destroy();
+    relay.destroy();
+  });
+
+  it("sends nothing for open notes after a reconnect until a snapshot says which note holds each name", async () => {
+    const unsent: Array<[string, boolean]> = [];
+    const harness = createHarness({ onUnsentChanged: (_roomId, relativePath, value) => unsent.push([relativePath, value]) });
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "kept.md", crdtEpoch: 0 }, { relativePath: "taken.md", crdtEpoch: 0 }]);
+    const kept = await harness.manager.ensureSession("room_1", "kept.md");
+    const taken = await harness.manager.ensureSession("room_1", "taken.md");
+    harness.manager.onDisconnected();
+    harness.sent.length = 0;
+
+    harness.manager.onConnected();
+    kept.ytext.insert(0, "kept text");
+    taken.ytext.insert(0, "old note");
+    expect(harness.sent.filter((message) => message.type.startsWith("crdt_"))).toEqual([]);
+    expect(unsent).toEqual([["kept.md", true], ["taken.md", true]]);
+
+    harness.manager.onRoomVerified("room_1", ["taken.md"]);
+    expect(harness.sent.filter((message) => message.type.startsWith("crdt_"))).toEqual([
+      expect.objectContaining({ type: "crdt_sync_step1", relativePath: "kept.md" })
+    ]);
+    await ack(harness, {
+      type: "crdt_sync_step1", roomId: "room_1", relativePath: "kept.md", epoch: 0,
+      stateVector: Buffer.from(Y.encodeStateVector(new Y.Doc())).toString("base64")
+    } as SyncServerMessage);
+    expect(unsent.at(-1)).toEqual(["kept.md", false]);
+
+    // The other name belongs to a different note: its text goes to the file, and nothing opens until it is retired.
+    await expect(harness.manager.ensureSession("room_1", "taken.md")).rejects.toMatchObject({ code: "SESSION_INVALIDATED" });
+    expect(await harness.manager.flushUnsent("room_1", "taken.md")).toBe(true);
+    expect(harness.disk.get("room_1/taken.md")).toBe("old note");
+    await harness.manager.forgetLocalDelete("room_1", "taken.md");
+    expect(harness.manager.isAwaitingVerification("room_1", "taken.md")).toBe(false);
+    expect(unsent.at(-1)).toEqual(["taken.md", false]);
+  });
+
+  it("holds a note opened while disconnected, or before the snapshot, until that snapshot arrives", async () => {
+    const harness = createHarness();
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "first.md", crdtEpoch: 0 }, { relativePath: "second.md", crdtEpoch: 0 }]);
+    harness.manager.onDisconnected();
+    await harness.manager.ensureSession("room_1", "first.md");
+    harness.manager.onConnected();
+    await harness.manager.ensureSession("room_1", "second.md");
+    expect(harness.sent.filter((message) => message.type.startsWith("crdt_"))).toEqual([]);
+
+    harness.manager.onRoomVerified("room_1", []);
+    expect(harness.sent.filter((message) => message.type.startsWith("crdt_")).map((message) => "relativePath" in message && message.relativePath))
+      .toEqual(["first.md", "second.md"]);
+  });
+
+  it("counts sent text as unsent when the room closes, unless the relay has published it", async () => {
+    const unsent: Array<[string, boolean]> = [];
+    const harness = createHarness({ onUnsentChanged: (_roomId, relativePath, value) => unsent.push([relativePath, value]) });
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "heard.md", crdtEpoch: 0 }, { relativePath: "unheard.md", crdtEpoch: 0 }]);
+    const heard = await harness.manager.ensureSession("room_1", "heard.md");
+    const unheard = await harness.manager.ensureSession("room_1", "unheard.md");
+    heard.ytext.insert(0, "text");
+    unheard.ytext.insert(0, "text");
+    const published = createHash("sha256").update("text").digest("hex");
+    await harness.manager.confirmText("room_1", "heard.md", published);
+    unheard.ytext.insert(4, " and more");
+    await harness.manager.confirmText("room_1", "unheard.md", published);
+    expect(unsent).toEqual([]);
+
+    await harness.manager.dispose();
+    expect(unsent).toEqual([["unheard.md", true]]);
+    expect(await heard.initialSync).toBe(false);
+  });
+
+  it("does not send an unidentified document to a relay with no shared history", async () => {
+    const copies: string[] = [];
+    const harness = createHarness({
+      unidentifiedNote: () => true,
+      preserveRecoveredText: async (_roomId, _relativePath, text) => { copies.push(text); }
+    });
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", "note.md");
+    harness.manager.onDisconnected();
+    session.ytext.insert(0, "offline");
+    harness.sent.length = 0;
+    harness.manager.onConnected();
+    harness.manager.onRoomVerified("room_1", []);
+    const [step1] = harness.sent.filter((message) => message.type === "crdt_sync_step1") as Array<{ requestId: string }>;
+    const empty = new Y.Doc();
+    await harness.manager.handleServerMessage({
+      type: "crdt_sync_step2", requestId: step1!.requestId, roomId: "room_1", relativePath: "note.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(empty)).toString("base64")
+    } as SyncServerMessage);
+    harness.sent.length = 0;
+    await harness.manager.handleServerMessage({
+      type: "crdt_sync_step1", roomId: "room_1", relativePath: "note.md", epoch: 0,
+      stateVector: Buffer.from(Y.encodeStateVector(empty)).toString("base64")
+    } as SyncServerMessage);
+    expect(copies).toEqual(["offline"]);
+    expect(harness.sent.some((message) => message.type === "crdt_sync_step2")).toBe(false);
+  });
+
+  it("keeps a new disk save received while preserving the old note before adopting an empty replacement", async () => {
+    const copies: string[] = [];
+    const path = "room_1/note.md";
+    const harness = createHarness({
+      unidentifiedNote: () => true,
+      preserveRecoveredText: async (_roomId, _relativePath, text) => {
+        copies.push(text);
+        if (text === "first disk edit") harness.disk.set(path, "last disk edit");
+      }
+    });
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", "note.md");
+    harness.manager.onDisconnected();
+    session.ytext.insert(0, "offline editor text");
+    harness.disk.set(path, "first disk edit");
+    harness.sent.length = 0;
+    harness.manager.onConnected();
+    harness.manager.onRoomVerified("room_1", []);
+    const step1 = harness.sent.find(message => message.type === "crdt_sync_step1")!;
+    const empty = new Y.Doc();
+    await ack(harness, {
+      type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "note.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(empty)).toString("base64")
+    });
+    empty.destroy();
+    expect(harness.disk.get(path)).toBe("");
+    expect(copies).toEqual(["offline editor text", "first disk edit", "last disk edit"]);
   });
 
   // A rejection can arrive for a path this device has already renamed away from: an edit typed in the

@@ -352,6 +352,17 @@ describe("CrdtDocStore", () => {
     expect(await store.load("room_2", "Notes/Board.md", 0)).toEqual(new Uint8Array([3]));
   });
 
+  it("deleteRoom keeps the documents that still hold unsent text", async () => {
+    const store = new CrdtDocStore(asDataAdapter(new FakeDataAdapter()), "vault-rooms/crdt");
+    await store.save("room_1", "Notes/Board.md", 3, new Uint8Array([1]));
+    await store.save("room_1", "Notes/Other.md", 0, new Uint8Array([2]));
+
+    await store.deleteRoom("room_1", ["Notes/Board.md"]);
+
+    expect(await store.load("room_1", "Notes/Board.md", 3)).toEqual(new Uint8Array([1]));
+    expect(await store.load("room_1", "Notes/Other.md", 0)).toBeNull();
+  });
+
   it("deleteRoom on a room with nothing persisted is a no-op", async () => {
     const store = new CrdtDocStore(asDataAdapter(new FakeDataAdapter()), "vault-rooms/crdt");
     await expect(store.deleteRoom("room_never_used")).resolves.toBeUndefined();

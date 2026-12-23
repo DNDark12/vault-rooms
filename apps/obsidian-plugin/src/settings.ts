@@ -186,21 +186,19 @@ export function migrateVaultRoomsSettings(
       if (rawOperations !== undefined && !Array.isArray(rawOperations)) {
         journalMigrated = true;
       }
-      const rawTextPaths = (room as MountedRoomState & { pendingCrdtTextPaths?: unknown }).pendingCrdtTextPaths;
-      const sanitizedTextPaths = Array.isArray(rawTextPaths)
-        ? Array.from(new Set(rawTextPaths.flatMap((path) => {
-            if (typeof path !== "string") return [];
-            const normalized = sanitizedJournalPath(path);
-            return normalized && isCrdtEligiblePath(normalized) ? [normalized] : [];
-          })))
-        : rawTextPaths === undefined
-          ? undefined
+      const sanitizedTextPathLists: Partial<Pick<MountedRoomState, "pendingCrdtTextPaths" | "unsentCrdtTextPaths">> = {};
+      for (const field of ["pendingCrdtTextPaths", "unsentCrdtTextPaths"] as const) {
+        const rawTextPaths: unknown = room[field];
+        if (rawTextPaths === undefined) continue;
+        const sanitizedTextPaths = Array.isArray(rawTextPaths)
+          ? Array.from(new Set(rawTextPaths.flatMap((path) => {
+              if (typeof path !== "string") return [];
+              const normalized = sanitizedJournalPath(path);
+              return normalized && isCrdtEligiblePath(normalized) ? [normalized] : [];
+            })))
           : [];
-      if (
-        rawTextPaths !== undefined &&
-        (!Array.isArray(rawTextPaths) || sanitizedTextPaths?.length !== rawTextPaths.length)
-      ) {
-        journalMigrated = true;
+        if (!Array.isArray(rawTextPaths) || sanitizedTextPaths.length !== rawTextPaths.length) journalMigrated = true;
+        sanitizedTextPathLists[field] = sanitizedTextPaths;
       }
       const withServer = room.serverId || !inferredMountServerId ? room : { ...room, serverId: inferredMountServerId };
       const withJournal = sanitizedOperations === undefined
@@ -208,9 +206,7 @@ export function migrateVaultRoomsSettings(
         : { ...withServer, pendingCrdtOperations: sanitizedOperations };
       return [
         roomId,
-        sanitizedTextPaths === undefined
-          ? withJournal
-          : { ...withJournal, pendingCrdtTextPaths: sanitizedTextPaths }
+        { ...withJournal, ...sanitizedTextPathLists }
       ];
     })
   );

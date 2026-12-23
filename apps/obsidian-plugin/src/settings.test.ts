@@ -137,12 +137,14 @@ describe("v0.1 plugin settings migration", () => {
           roomId: "room_1",
           mountPath: "Shared",
           files: {},
-          pendingCrdtTextPaths: ["Board.md", "Board.md", "../escape.md", "image.png", 42]
+          pendingCrdtTextPaths: ["Board.md", "Board.md", "../escape.md", "image.png", 42],
+          unsentCrdtTextPaths: ["Draft.md", "Draft.md", "../escape.md", 42]
         }
       }
     } as never);
 
     expect(result.settings.mountedRooms.room_1?.pendingCrdtTextPaths).toEqual(["Board.md"]);
+    expect(result.settings.mountedRooms.room_1?.unsentCrdtTextPaths).toEqual(["Draft.md"]);
     expect(result.migratedLegacy).toBe(true);
   });
 

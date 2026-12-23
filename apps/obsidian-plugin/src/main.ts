@@ -41,7 +41,7 @@ import { InviteMemberModal } from "./modals/InviteMemberModal.js";
 import { JoinTeamModal } from "./modals/JoinTeamModal.js";
 import { RoomSettingsModal } from "./modals/RoomSettingsModal.js";
 import { SetupTeamModal } from "./modals/SetupTeamModal.js";
-import { collisionRecoveryPaths, getMountedFileEntry, isMountedPathBlocked, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, shouldDeferPendingCrdtText, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation, type RelayDeleteSupport } from "./syncClient.js";
+import { collisionRecoveryPaths, documentFollowsFile, getMountedFileEntry, isMountedPathBlocked, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, markDocumentSaved, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation, type RelayDeleteSupport } from "./syncClient.js";
 import { RoomPushCoordinator } from "./pushCoordinator.js";
 import { pausedPathModel, type PausedPathGroup } from "./views/pausedPathModel.js";
 import { RoomSyncSocket, type SyncConnectionState } from "./syncWsClient.js";
@@ -211,7 +211,7 @@ export default class VaultRoomsPlugin extends Plugin {
     unbindCrdtRoom: (roomId) => self.crdtEditorController.unbindRoom(roomId),
     disposeCrdtRoom: async (roomId) => {
       const room = self.settings.mountedRooms[roomId];
-      await self.crdtSessionManager?.disposeRoom(roomId, room ? collisionRecoveryPaths(room) : []);
+      await self.crdtSessionManager?.disposeRoom(roomId, room ? collisionRecoveryPaths(room) : [], room?.crdtEnabled ? [...(room.pendingCrdtTextPaths ?? []), ...(room.unsentCrdtTextPaths ?? [])] : []);
     }
   }))(this);
   private readonly serverConnectionManager: ServerConnectionManager = new ServerConnectionManager(this.ctx);
@@ -1834,6 +1834,14 @@ export default class VaultRoomsPlugin extends Plugin {
     void this.saveSettings();
   }
 
+  private setCrdtTextUnsent(roomId: string, relativePath: string, unsent: boolean): void {
+    const room = this.settings.mountedRooms[roomId];
+    if (!room) return;
+    const others = (room.unsentCrdtTextPaths ?? []).filter((path) => portablePathKey(path) !== portablePathKey(relativePath));
+    room.unsentCrdtTextPaths = unsent ? [...others, relativePath] : others;
+    void this.saveSettings();
+  }
+
   private async clearPendingCrdtText(roomId: string, relativePath: string): Promise<void> {
     const room = this.settings.mountedRooms[roomId];
     if (!room?.pendingCrdtTextPaths?.some((path) => portablePathKey(path) === portablePathKey(relativePath))) return;
@@ -1844,10 +1852,9 @@ export default class VaultRoomsPlugin extends Plugin {
   /** Replays cold-start edits only after a snapshot/materialized event has supplied the path's
    *  current epoch. The socket callback that invokes this stays fire-and-forget because the CRDT
    *  handshake needs later frames from that same socket. */
-  private async reconcilePendingCrdtText(roomId: string, snapshot?: RoomFileListEntry[]): Promise<void> {
+  private async reconcilePendingCrdtText(roomId: string, files: RoomFileListEntry[] = [], complete = false): Promise<void> {
     const room = this.settings.mountedRooms[roomId];
     if (!room || room.unmounted || room.canPushLocalEdits !== true) return;
-    const liveFiles = new Map(snapshot?.filter(file => !file.deleted).map(file => [portablePathKey(file.relativePath), file]));
     for (const relativePath of [...(room.pendingCrdtTextPaths ?? [])]) {
       if (this.settings.mountedRooms[roomId] !== room || room.unmounted ||
           (room.serverId && room.serverId !== this.getActiveServer()?.id)) return;
@@ -1860,13 +1867,13 @@ export default class VaultRoomsPlugin extends Plugin {
         await this.clearPendingCrdtText(roomId, relativePath);
         continue;
       }
-      const file = liveFiles.get(portablePathKey(relativePath));
-      if (!file || !shouldDeferPendingCrdtText(room, file)) continue;
+      if (!await this.syncEngine.canOpenPendingText(room, relativePath, files, complete)) continue;
       const manager = this.crdtSessionManager;
       if (!manager) return;
       try {
         const session = await manager.ensureSession(roomId, relativePath, { brandNewNote: false });
-        await session.initialSync;
+        // Retired before it synced: the relay may not have this text, so the note stays queued.
+        if (await session.initialSync === false) continue;
         if (this.crdtSessionManager !== manager || this.settings.mountedRooms[roomId] !== room || room.unmounted) return;
         await this.clearPendingCrdtText(roomId, relativePath);
         this.handleActiveEditorChanged();
@@ -2260,7 +2267,7 @@ export default class VaultRoomsPlugin extends Plugin {
           void manager
             ?.ensureSession(roomId, relativePath, { brandNewNote: false })
             .then(async (session) => {
-              await session.initialSync;
+              if (await session.initialSync === false) return;
               await this.clearPendingCrdtText(roomId, relativePath);
               // The bind pass deliberately never creates a document (see ensureSessionIfKnown), so a
               // brand-new note's editor cannot bind until this call has established it - and no Obsidian
@@ -2380,6 +2387,9 @@ export default class VaultRoomsPlugin extends Plugin {
         undefined,
         this.relayDeleteSupport(),
         {
+          hasDocument: (roomId, path, epoch) => this.crdtSessionManager?.hasDocument(roomId, path, epoch) ?? Promise.resolve(false),
+          flushUnsent: (roomId, path) => this.crdtSessionManager?.flushUnsent(roomId, path) ?? Promise.resolve(false),
+          markUnconfirmed: (roomId) => this.crdtSessionManager?.markUnconfirmed(roomId),
           matchesBaseline: (roomId, path, epoch, text) => this.crdtSessionManager?.matchesDiskBaseline(roomId, path, epoch, text) ?? Promise.resolve(false),
           retireReplacedDocument: async (roomId, path, replacementEpoch) => {
             const manager = this.crdtSessionManager;
@@ -2418,6 +2428,24 @@ export default class VaultRoomsPlugin extends Plugin {
           const room = this.settings.mountedRooms[roomId];
           if (room) await this.syncEngine.preserveRecoveredText(room, relativePath, text, expectedSha256, server.deviceName);
         },
+        diskBaselineHash: (roomId, relativePath) => {
+          const room = this.settings.mountedRooms[roomId];
+          return room ? getMountedFileEntry(room, relativePath)?.[1]?.localSha256 ?? undefined : undefined;
+        },
+        documentFollowsFile: (roomId, relativePath) => {
+          const room = this.settings.mountedRooms[roomId];
+          return Boolean(room && documentFollowsFile(getMountedFileEntry(room, relativePath)?.[1]));
+        },
+        onDocumentSaved: (roomId, relativePath) => {
+          const room = this.settings.mountedRooms[roomId];
+          if (room && markDocumentSaved(getMountedFileEntry(room, relativePath)?.[1])) void this.saveSettings();
+        },
+        unidentifiedNote: (roomId, relativePath) => {
+          const room = this.settings.mountedRooms[roomId];
+          return Boolean(room && this.syncEngine.unidentifiedNote(room, relativePath));
+        },
+        onForeignNoteAdopted: (roomId, relativePath) => this.clearPendingCrdtText(roomId, relativePath),
+        onUnsentChanged: (roomId, relativePath, unsent) => this.setCrdtTextUnsent(roomId, relativePath, unsent),
         isPathProtectedByJournal: (roomId, relativePath) => this.crdtOperationJournal.isPathProtected(roomId, relativePath),
         isLocalDeletePending: (roomId, relativePath) => {
           const room = this.settings.mountedRooms[roomId];
@@ -2426,6 +2454,11 @@ export default class VaultRoomsPlugin extends Plugin {
         },
         readDiskText: (roomId, relativePath) => this.readCrdtDiskText(roomId, relativePath),
         writeDiskText: (roomId, relativePath, text) => this.writeCrdtDiskText(roomId, relativePath, text),
+        writeDiskTextIfUnchanged: (roomId, path, expected, text) => {
+          const room = this.settings.mountedRooms[roomId];
+          if (!room || room.unmounted || isMountedPathBlocked(room, path) || isRoomBlockedFileType(room, path)) return Promise.resolve(false);
+          return this.vaultAdapter.writeTextIfUnchanged(mountedPath(room, path), expected, text);
+        },
         renameDiskFile: (roomId, oldRelativePath, newRelativePath) => this.renameCrdtDiskFile(roomId, oldRelativePath, newRelativePath),
         onSessionRetiring: (roomId, relativePath) => this.crdtEditorController.unbindTarget(roomId, relativePath),
         onSessionChanged: (roomId, relativePath) => this.roomCoordinators.get(roomId)?.notifyBlockedPath(relativePath),
@@ -2460,7 +2493,7 @@ export default class VaultRoomsPlugin extends Plugin {
           console.error(`Vault Rooms: could not scan local changes in "${room.mountPath}"`, error);
           return false;
         });
-        localTrackingChanged ||= changed;
+        localTrackingChanged = await this.syncEngine.queueUnsentText(room) || changed || localTrackingChanged;
         if (generation !== this.syncConnectGeneration || server.id !== this.getActiveServer()?.id) return;
       }
       if (localTrackingChanged) await this.saveSettings();
@@ -2500,9 +2533,10 @@ export default class VaultRoomsPlugin extends Plugin {
       onRoomSnapshotApplied: (roomId, receiptsSupported, files) => {
         this.crdtOperationJournal.markSnapshotReady(roomId, receiptsSupported);
         this.roomCoordinators.get(roomId)?.retryPending();
-        void this.reconcilePendingCrdtText(roomId, files);
+        void this.reconcilePendingCrdtText(roomId, files, true);
         this.handleActiveEditorChanged();
       },
+      onSavedDocumentQueued: (roomId, file) => void this.reconcilePendingCrdtText(roomId, [file]),
       onStateChange: (state) => {
         this.syncState = state;
         if (state !== "connected") {
