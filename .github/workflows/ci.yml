@@ -58,7 +58,7 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
       - name: Run test suite
-        run: pnpm run test
+        run: pnpm run test ${{ runner.os == 'macOS' && '--maxWorkers=2' || '' }}
       - name: Build and scan plugin
         run: pnpm run build:plugin
       - name: Check committed release assets
