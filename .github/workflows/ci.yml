@@ -25,7 +25,7 @@ jobs:
         include:
           - os: ubuntu-latest
             check: check
-          - os: macos-latest
+          - os: macos-15-intel
             check: check (macOS)
           - os: windows-latest
             check: check (Windows)
