@@ -673,6 +673,51 @@ export class VaultSyncEngine {
     if (await this.matchesCrdtDiskBaseline(room, path, state, text, hash)) state.localSha256 = hash;
   }
 
+  /**
+   * Call before a teammate's rename is applied. An unrelated local file at the new name becomes a conflict copy;
+   * the note's document would otherwise take that file's text for an edit and send it to everyone. A queued note
+   * takes its queue entry and tracking along, and is returned as `moved` so that it can be opened under its new
+   * name. `applies` is false when this device holds something else under the old name: its older note, if the
+   * relay had given the name to `replacement`, or a file the relay never had. Neither may follow the rename.
+   */
+  async prepareRemoteRename(
+    room: MountedRoomState, oldRelativePath: string, relativePath: string, deviceName: string, epoch: number, replacement?: FileIdentity
+  ): Promise<{ applies: boolean; moved?: LiveNoteRevision }> {
+    const target = mountedPath(room, relativePath);
+    const [oldPath, state] = getMountedFileEntry(room, oldRelativePath) ?? [];
+    // Without the old file the rename has already happened here, and the new name holds the note itself.
+    if (portablePathKey(oldRelativePath) !== portablePathKey(relativePath) &&
+        await this.vault.exists(mountedPath(room, oldRelativePath)) && await this.vault.exists(target)) {
+      // A shared note at the new name came with a snapshot newer than this message, which already had the rename.
+      const known = getMountedFileEntry(room, relativePath)?.[1];
+      if (known && known.serverSha256 !== null) return { applies: false };
+      if (this.vault.recoverFile) {
+        await this.replaceRecoveredFile(target, deviceName);
+      } else {
+        await this.writeContent(await createConflictCopyPath(this.vault, target, deviceName, this.now()), await this.readContent(target, relativePath));
+        await this.vault.delete(target);
+      }
+      this.clearAppliedCrdtText(room, relativePath);
+    }
+    if (isReplacedNote(state, { fileIdentity: replacement })) return { applies: false };
+    // A note received only through its document has no tracking yet.
+    if ((!state || state.serverSha256 === null) && await this.vault.exists(mountedPath(room, oldRelativePath)) &&
+        !await this.crdtDisk?.hasDocument?.(room.roomId, oldRelativePath, epoch)) return { applies: false };
+    if (!isPendingCrdtText(room, oldRelativePath)) return { applies: true };
+    this.clearAppliedCrdtText(room, oldRelativePath);
+    if (!oldPath || !state || state.serverSha256 === null) return { applies: true };
+    delete room.files[oldPath];
+    room.files[relativePath] = state;
+    (room.pendingCrdtTextPaths ??= []).push(relativePath);
+    return {
+      applies: true,
+      moved: {
+        relativePath, version: state.serverVersion, sha256: state.serverSha256, deleted: false,
+        ...(state.fileIdentity && { fileIdentity: state.fileIdentity })
+      }
+    };
+  }
+
   /** A queued note whose file already equals the relay's has nothing left to send. */
   private async settleSharedText(room: MountedRoomState, path: string, state: MountedFileState, file: LiveNoteRevision): Promise<void> {
     const diskPath = mountedPath(room, path);

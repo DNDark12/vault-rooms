@@ -2,6 +2,7 @@ import {
   decodeRawFileFrame,
   PRODUCT_VERSION,
   portablePathKey,
+  type FileIdentity,
   type RoomFileListEntry,
   type RawFileFrameMetadata,
   type SyncClientMessage,
@@ -117,6 +118,8 @@ export class RoomSyncSocket {
   private readonly stagedPulls = new Map<string, Map<string, StagedPull>>();
   /** Rooms whose snapshot was asked for because a revision was lost on the way, and has not arrived yet. */
   private readonly recoveringRooms = new Set<string>();
+  /** Per room, the names (as portable keys) that the last snapshot gave to another note than the one tracked here. */
+  private readonly replacements = new Map<string, Map<string, FileIdentity>>();
   /** Per room, the paused names (as portable keys) that a snapshot has already been asked for because their file changed. */
   private readonly retriedPausedNames = new Map<string, Set<string>>();
 
@@ -513,9 +516,9 @@ export class RoomSyncSocket {
           try {
             await this.deps.crdt?.handleRoomSnapshot(message.roomId, message.files, previousPaths);
           } finally {
-            this.deps.crdt?.onRoomVerified?.(message.roomId, message.files
-              .filter((file) => !file.deleted && isReplacedNote(getMountedFileEntry(room, file.relativePath)?.[1], file))
-              .map((file) => file.relativePath));
+            const replaced = message.files.filter((file) => !file.deleted && isReplacedNote(getMountedFileEntry(room, file.relativePath)?.[1], file));
+            this.replacements.set(message.roomId, new Map(replaced.map((file) => [portablePathKey(file.relativePath), file.fileIdentity!])));
+            this.deps.crdt?.onRoomVerified?.(message.roomId, replaced.map((file) => file.relativePath));
           }
           finished = await this.reconcileSnapshot(room, message.files, previousCollisions, isCurrent);
         });
@@ -617,10 +620,8 @@ export class RoomSyncSocket {
         if (!mountedRoom) return;
         if ("relativePath" in message && message.type !== "crdt_created" && message.type !== "crdt_renamed" && message.type !== "crdt_rejected" &&
           (isMountedPathBlocked(mountedRoom, message.relativePath) || ("oldRelativePath" in message && isMountedPathBlocked(mountedRoom, message.oldRelativePath)))) return;
-        if (
-          message.type === "remote_crdt_rename" &&
-          (this.isPathOffLimits(mountedRoom, message.oldRelativePath) || this.isPathOffLimits(mountedRoom, message.relativePath))
-        ) {
+        if (message.type === "remote_crdt_rename") {
+          await this.enqueueRemoteApply(() => this.applyRemoteRename(message));
           return;
         }
         await this.enqueueRemoteApply(() => this.deps.crdt?.handleServerMessage(message) ?? Promise.resolve());
@@ -698,9 +699,35 @@ export class RoomSyncSocket {
     return () => generation === this.socketGeneration && socket === this.socket;
   }
 
+  private async applyRemoteRename(message: Extract<SyncServerMessage, { type: "remote_crdt_rename" }>): Promise<void> {
+    const { roomId, oldRelativePath, relativePath } = message;
+    const room = this.deps.getMountedRoom(roomId);
+    if (!room || isMountedPathBlocked(room, oldRelativePath) || isMountedPathBlocked(room, relativePath) ||
+        this.deps.isCrdtPathProtected?.(roomId, oldRelativePath) || this.deps.isCrdtPathProtected?.(roomId, relativePath)) return;
+    if (isRoomBlockedFileType(room, oldRelativePath) || isRoomBlockedFileType(room, relativePath)) {
+      // Files of a blocked type stay as they are. A snapshot handles the name whose type is still shared.
+      this.recoverLostFrame(roomId);
+      return;
+    }
+    // Left at the old name, a queued note would be sent to whatever the relay has there next, or create it again.
+    const queued = isPendingCrdtText(room, oldRelativePath) || isPendingCrdtText(room, relativePath);
+    const rename = await this.deps.syncEngine.prepareRemoteRename?.(room, oldRelativePath, relativePath, message.renamedBy.displayName,
+      message.epoch, this.replacements.get(roomId)?.get(portablePathKey(oldRelativePath)));
+    if (rename?.applies === false) {
+      // The renamed note was never downloaded here. A snapshot brings it and says what became of the old name.
+      this.recoverLostFrame(roomId);
+    } else {
+      await this.deps.crdt?.handleServerMessage(message);
+    }
+    if (queued) this.deps.onApplied();
+    if (rename?.moved) this.deps.onSavedDocumentQueued?.(roomId, rename.moved);
+  }
+
   /** True when snapshots and live changes must leave this path alone. */
-  private isPathOffLimits(room: MountedRoomState, relativePath: string, recovering = false): boolean {
-    return isMountedPathBlocked(room, relativePath, recovering) || isPendingCrdtText(room, relativePath) ||
+  private isPathOffLimits(room: MountedRoomState, relativePath: string, revision?: { fileIdentity?: FileIdentity }): boolean {
+    // A queued note waits for its own document, which will never bring the text of a note that replaced it.
+    const waits = isPendingCrdtText(room, relativePath) && !(revision && isReplacedNote(getMountedFileEntry(room, relativePath)?.[1], revision));
+    return isMountedPathBlocked(room, relativePath) || waits ||
       Boolean(this.deps.isCrdtPathProtected?.(room.roomId, relativePath));
   }
 
@@ -708,7 +735,7 @@ export class RoomSyncSocket {
   private async applyRevision(roomId: string, remote: RemoteFileContent, author: string, crdtEpoch?: number): Promise<void> {
     this.supersedeStagedPull(roomId, remote.relativePath, remote.version);
     const room = this.deps.getMountedRoom(roomId);
-    if (!room || this.isPathOffLimits(room, remote.relativePath)) return;
+    if (!room || this.isPathOffLimits(room, remote.relativePath, remote)) return;
     // An open CRDT session owns the path; otherwise apply the materialized fallback.
     // Record the document's epoch BEFORE writing anything to disk. That write makes this
     // device's own vault watcher fire a local "create"/"modify", which calls ensureSession -

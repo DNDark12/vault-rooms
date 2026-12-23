@@ -150,7 +150,8 @@ export class CrdtDocStore {
     if (!retainPriorEpochs) await this.prunePriorEpochs(dir, prefix, epoch);
   }
 
-  /** Moves persisted state to a renamed path without changing its epoch. */
+  /** Moves persisted state to a renamed path without changing its epoch. A document left there belongs to a note
+   *  that gave the name up, and Obsidian's adapter refuses to replace a file. */
   async rename(roomId: string, oldRelativePath: string, newRelativePath: string, epoch: number): Promise<void> {
     const { path: oldPath } = await this.keyFor(roomId, oldRelativePath, epoch);
     if (!(await this.adapter.exists(oldPath))) {
@@ -158,6 +159,7 @@ export class CrdtDocStore {
     }
     const { dir, path: newPath } = await this.keyFor(roomId, newRelativePath, epoch);
     await this.ensureDir(dir);
+    if (newPath !== oldPath) await this.deleteEpoch(roomId, newRelativePath, epoch);
     await this.adapter.rename(oldPath, newPath);
   }
 

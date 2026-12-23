@@ -101,20 +101,26 @@ describe("CRDT two-client: a saved document only joins the note it came from", (
     expect(await a.serverText()).toBe("replacement\n");
   });
 
-  it("downloads a replaced note again when the first download failed", { timeout: 30_000 }, async () => {
-    const { a, b } = await sharedNote();
-    b.socket.disconnect();
+  it.each([false, true])("downloads a replaced note again when the first download failed (unsent text: %s)", { timeout: 30_000 }, async (unsent) => {
+    const { a, b: first } = await sharedNote();
+    let b = first;
+    if (unsent) {
+      await typeOffline(first);
+      b = await first.restart();
+      await b.scanLocalEdits();
+    } else b.socket.disconnect();
     await replaceNote(a);
     const api = (b.socket as unknown as { deps: { getApi(): { readFile(...args: unknown[]): Promise<unknown> } } }).deps.getApi();
     const readFile = api.readFile.bind(api);
     let failures = 0;
     api.readFile = (...args) => args[1] === NOTE && failures++ === 0 ? Promise.reject(new Error("network")) : readFile(...args);
-    b.socket.connect();
+    b.connect();
     await waitFor(() => failures > 0, "the first download to fail");
     await settle(500);
     const session = await a.crdt.ensureSession(a.room.roomId, NOTE);
     session.ytext.insert(0, "A again\n");
     await waitFor(() => b.vault.files.get(vaultPath) === "A again\nreplacement\n", "B to receive the note");
     expect(await a.serverText()).toBe("A again\nreplacement\n");
+    expect(b.conflictCopies()).toEqual(unsent ? [`${BASE}B offline\n`] : []);
   });
 });

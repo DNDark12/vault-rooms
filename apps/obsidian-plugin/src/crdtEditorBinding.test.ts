@@ -53,6 +53,7 @@ class FakeDataAdapter {
   async rename(from: string, to: string): Promise<void> {
     const data = this.store.get(from);
     if (!data) throw new Error(`Missing file: ${from}`);
+    if (this.store.has(to)) throw new Error("Destination file already exists!");
     this.store.set(to, data);
     this.store.delete(from);
   }

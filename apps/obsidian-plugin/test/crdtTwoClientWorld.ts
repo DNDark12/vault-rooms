@@ -99,6 +99,11 @@ class FakeVaultAdapter implements VaultAdapter {
     this.onWrite?.(path, content);
     this.listener?.({ type: existed ? "modify" : "create", path });
   }
+  async writeTextIfUnchanged(path: string, expected: string, replacement: string): Promise<boolean> {
+    if (this.files.get(this.actualPath(path)) !== expected) return false;
+    await this.write(path, replacement);
+    return true;
+  }
   async readBinary(): Promise<ArrayBuffer> {
     return new ArrayBuffer(0);
   }
@@ -110,6 +115,8 @@ class FakeVaultAdapter implements VaultAdapter {
   async rename(oldPath: string, newPath: string): Promise<void> {
     const content = this.files.get(this.actualPath(oldPath));
     if (content === undefined) return;
+    // Like the plugin's adapter, never replaces another file.
+    if (this.actualPath(newPath) !== this.actualPath(oldPath) && this.files.has(this.actualPath(newPath))) return;
     this.files.delete(this.actualPath(oldPath));
     this.files.set(newPath, content);
     this.listener?.({ type: "rename", path: newPath, oldPath });
@@ -149,6 +156,8 @@ class FakeDataAdapter {
   async rename(from: string, to: string): Promise<void> {
     const data = this.store.get(from);
     if (data) {
+      // Obsidian's desktop adapter refuses to replace a file.
+      if (this.store.has(to)) throw new Error("Destination file already exists!");
       this.store.set(to, data);
       this.store.delete(from);
     }
@@ -284,6 +293,7 @@ export function buildDevice(input: {
     writeDiskText: async (_roomId, relativePath, text) => {
       vault.files.set(`${MOUNT}/${relativePath}`, text);
     },
+    writeDiskTextIfUnchanged: (_roomId, relativePath, expected, text) => vault.writeTextIfUnchanged(`${MOUNT}/${relativePath}`, expected, text),
     renameDiskFile: async (_roomId, oldRelativePath, newRelativePath) => {
       await vault.rename(`${MOUNT}/${oldRelativePath}`, `${MOUNT}/${newRelativePath}`);
     },
@@ -399,10 +409,10 @@ export function buildDevice(input: {
   const replayPending = async (files: Parameters<VaultSyncEngine["canOpenPendingText"]>[2], complete: boolean): Promise<void> => {
     for (const relativePath of [...(room.pendingCrdtTextPaths ?? [])]) {
       if (room.unmounted || !await syncEngine.canOpenPendingText(room, relativePath, files, complete)) continue;
-      const session = await crdt.ensureSession(room.roomId, relativePath, { brandNewNote: false });
-      if (await session.initialSync === false) continue;
+      const session = await crdt.ensureSession(room.roomId, relativePath, { brandNewNote: false }).catch(() => undefined);
+      if (!session || await session.initialSync === false) continue;
       if (room.unmounted) return;
-      clearPending(relativePath);
+      clearPending(session.relativePath);
       if (editorOpen) await controller.syncOpenViews([{ vaultPath, view }]);
     }
   };

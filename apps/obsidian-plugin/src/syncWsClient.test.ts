@@ -904,6 +904,31 @@ describe("RoomSyncSocket remote_file_change CRDT session gating", () => {
     expect(vault.files.get("Vault Rooms/demo/Projects Demo/Board.md")).toBe("local offline note");
   });
 
+  it("leaves a queued note of a blocked file type as it is when a peer renames it", async () => {
+    const handleServerMessage = vi.fn(async () => undefined);
+    const room: MountedRoomState = { ...createRoom(), crdtEnabled: true, canPushLocalEdits: true, blockExecutables: true, pendingCrdtTextPaths: ["Tool.app/Readme.md"] };
+    room.files["Tool.app/Readme.md"] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false };
+    const before = structuredClone(room);
+    const socket = new RoomSyncSocket(createServer(), {
+      ...createDeps(),
+      getMountedRoom: () => room,
+      crdt: {
+        handleServerMessage,
+        handleRoomSnapshot: () => undefined,
+        onConnected: () => undefined,
+        onDisconnected: () => undefined,
+        registerKnownEpoch: () => undefined,
+        isSessionOpen: () => false
+      }
+    });
+    await (socket as unknown as { handleMessage: (raw: string) => Promise<void> }).handleMessage(JSON.stringify({
+      type: "remote_crdt_rename", roomId: "room_1", oldRelativePath: "Tool.app/Readme.md", relativePath: "Moved.md", epoch: 1,
+      renamedBy: { userId: "user_2", displayName: "Teammate" }
+    }));
+    expect(room).toEqual(before);
+    expect(handleServerMessage).not.toHaveBeenCalled();
+  });
+
   it("does not apply a peer rename across a journal-protected path", async () => {
     const handleServerMessage = vi.fn(async () => undefined);
     const socket = new RoomSyncSocket(createServer(), {

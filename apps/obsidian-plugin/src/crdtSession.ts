@@ -48,6 +48,25 @@ function sharesHistory(doc: Y.Doc, relayState: Uint8Array): boolean {
   return [...relay.keys()].some((client) => local.has(client));
 }
 
+/** True when turning the document into `diskText` would delete text the relay has never had. The file may simply be
+ *  older than that text, which cannot be told from a deletion. */
+function deletesUnsentText(doc: Y.Doc, diskText: string, relayClocks: Map<number, number>): boolean {
+  const trial = new Y.Doc();
+  try {
+    Y.applyUpdate(trial, Y.encodeStateAsUpdate(doc));
+    let deletes = false;
+    trial.on("afterTransaction", (transaction: Y.Transaction) => {
+      transaction.deleteSet.clients.forEach((items, client) => {
+        if (items.some(({ clock, len }) => clock + len > (relayClocks.get(client) ?? 0))) deletes = true;
+      });
+    });
+    reconcileYTextWithDiskText(trial.getText(CRDT_TEXT_KEY), diskText, LOCAL_ORIGIN);
+    return deletes;
+  } finally {
+    trial.destroy();
+  }
+}
+
 function sessionKey(roomId: string, relativePath: string): string {
   return `${roomId}\0${portablePathKey(relativePath)}`;
 }
@@ -97,6 +116,10 @@ export type CrdtSession = {
    *  a handshake shows that they share history. */
   unproven?: boolean;
   editorCloseRead?: Promise<void>;
+  /** The document's text when its editor closed. Obsidian may still write it to the file. */
+  closedEditorText?: string;
+  /** The last write of the document's text to its file, while it runs. */
+  diskWrite?: Promise<void>;
   unblockReconcile?: Promise<void>;
   /** Exact callback registered with Y.Doc, retained so retirement can remove it before destroy. */
   updateHandler: (update: Uint8Array, origin: unknown) => void;
@@ -453,8 +476,14 @@ export class CrdtSessionManager implements CrdtWsBridge {
   async flushUnsent(roomId: string, relativePath: string): Promise<boolean> {
     const session = this.sessions.get(sessionKey(roomId, relativePath));
     if (!session?.unsent) return false;
+    const diskText = await this.deps.readDiskText(roomId, relativePath);
     const text = session.ytext.toJSON();
-    if (await this.deps.readDiskText(roomId, relativePath) !== text) await this.deps.writeDiskText(roomId, relativePath, text);
+    if (diskText === text) return true;
+    // The file can hold an edit of its own that never reached the document.
+    if (diskText !== null && diskText !== session.diskText && await textSha256(diskText) !== this.deps.diskBaselineHash?.(roomId, relativePath)) {
+      await this.deps.preserveRecoveredText?.(roomId, relativePath, diskText, null);
+    }
+    await this.replaceDiskText(session, text, diskText ?? undefined, () => true);
     return true;
   }
 
@@ -683,6 +712,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     // Obsidian's save of the editor text may still be on its way, so read what the file holds. If the save
     // lands later it matches the document, which resumeRoom accepts as is.
     session.diskText = undefined;
+    session.closedEditorText = session.ytext.toJSON();
     const key = sessionKey(roomId, relativePath);
     const read = this.deps.readDiskText(roomId, relativePath).then((text) => {
       if (session.editorCloseRead === read && text !== null && this.sessions.get(key) === session &&
@@ -873,6 +903,11 @@ export class CrdtSessionManager implements CrdtWsBridge {
    * nothing else will move it.
    */
   private async applyRemoteRename(roomId: string, oldRelativePath: string, newRelativePath: string, epoch: number): Promise<void> {
+    // An open that has not produced a session yet would finish under the old name and create that note again.
+    // One for a local note at the new name would join this note with that note's text.
+    for (const key of new Set([sessionKey(roomId, oldRelativePath), sessionKey(roomId, newRelativePath)])) {
+      if (this.pendingSessionOpen.has(key) && !this.sessions.has(key)) this.invalidateOpen(key);
+    }
     await this.rekeyLocalState(roomId, oldRelativePath, newRelativePath, epoch);
     await this.deps.renameDiskFile(roomId, oldRelativePath, newRelativePath);
   }
@@ -916,12 +951,10 @@ export class CrdtSessionManager implements CrdtWsBridge {
         this.materializeTimers.delete(oldKey);
         this.scheduleMaterialize(session);
       }
-      // A handshake started just before the rename would otherwise resolve against a session key
-      // that no longer has anything registered under it once the map entry above moves.
+      // The relay may answer a handshake sent under the old name with the note that has taken that name
+      // since. The one started below asks again under the new name.
       for (const [requestId, pendingKey] of this.pendingHandshake.entries()) {
-        if (pendingKey === oldKey) {
-          this.pendingHandshake.set(requestId, newKey);
-        }
+        if (pendingKey === oldKey) this.pendingHandshake.delete(requestId);
       }
     }
 
@@ -1192,65 +1225,76 @@ export class CrdtSessionManager implements CrdtWsBridge {
   /** After the first handshake the document holds everything a settled file had, so it replaces the file. An
    *  edit saved while the handshake was under way is kept as a copy: there is no common text to merge it on. */
   private async adoptSettledDisk(session: CrdtSession): Promise<void> {
-    if (session.settledDiskText === undefined) return;
     const { roomId, relativePath } = session;
-    const diskText = await this.deps.readDiskText(roomId, relativePath);
-    if (this.disposed || this.isPathBlocked(roomId, relativePath) || this.sessions.get(sessionKey(roomId, relativePath)) !== session) return;
-    if (diskText !== null && diskText !== session.settledDiskText && diskText !== session.ytext.toJSON()) {
-      if (!this.deps.preserveRecoveredText) return;
-      await this.deps.preserveRecoveredText(roomId, relativePath, diskText, null);
-      if (this.disposed || this.sessions.get(sessionKey(roomId, relativePath)) !== session) return;
+    const isCurrent = () => !this.disposed && !this.isPathBlocked(roomId, relativePath) && this.sessions.get(sessionKey(roomId, relativePath)) === session;
+    while (session.settledDiskText !== undefined) {
+      const diskText = await this.deps.readDiskText(roomId, relativePath);
+      if (!isCurrent()) return;
+      if (diskText !== null && diskText !== session.settledDiskText && diskText !== session.ytext.toJSON()) {
+        if (!this.deps.preserveRecoveredText) return;
+        await this.deps.preserveRecoveredText(roomId, relativePath, diskText, null);
+        if (!isCurrent()) return;
+        session.settledDiskText = diskText;
+      }
+      const text = session.ytext.toJSON();
+      if (diskText !== null && diskText !== text && !session.boundToEditor && this.deps.writeDiskTextIfUnchanged) {
+        const written = await this.deps.writeDiskTextIfUnchanged(roomId, relativePath, diskText, text);
+        // A save landed after the read; keep it as a copy on the next pass. A write refused for another reason
+        // is left to the ordinary one below.
+        const saved = !written && await this.deps.readDiskText(roomId, relativePath) !== diskText;
+        if (!isCurrent()) return;
+        if (saved) continue;
+        if (written) session.diskText = text;
+      }
+      session.settledDiskText = undefined;
+      if (session.diskText !== session.ytext.toJSON()) this.scheduleMaterialize(session);
     }
-    session.settledDiskText = undefined;
-    this.scheduleMaterialize(session);
   }
 
-  /** Compare the tracked file baseline with the complete relay state before creating disk edits. */
+  /** Finds the text a disk edit started from before turning it into operations. The file may hold text the relay
+   *  has and the saved document lacks; a comparison with the wrong base would send that text again. */
   private async mergeDeferredDiskEdit(session: CrdtSession, relayUpdate: Uint8Array): Promise<boolean> {
     const { roomId, relativePath } = session;
     const relay = new Y.Doc();
     try {
       Y.applyUpdate(relay, relayUpdate, REMOTE_ORIGIN);
-      const relayYText = relay.getText(CRDT_TEXT_KEY);
-      const relayText = relayYText.toJSON();
+      const relayText = relay.getText(CRDT_TEXT_KEY).toJSON();
       const relayIsDiskBaseline = await textSha256(relayText) === session.deferredDiskHash;
       const diskText = await this.deps.readDiskText(roomId, relativePath);
-      if (this.disposed || this.sessions.get(sessionKey(roomId, relativePath)) !== session || this.isPathBlocked(roomId, relativePath)) return false;
+      const isCurrent = () => !this.disposed && this.sessions.get(sessionKey(session.roomId, session.relativePath)) === session &&
+        !this.isPathBlocked(session.roomId, session.relativePath);
+      if (!isCurrent()) return false;
+      if (diskText === null) {
+        // The file has moved and its rename is not confirmed yet. The handshake under the new name merges the
+        // edit; without its base, the edit would later undo the relay's newer text. Other notes need not wait.
+        session.resolveInitialSync(false);
+        return false;
+      }
 
-      const relayVector = Y.encodeStateVector(relay);
-      const relayClocks = Y.decodeStateVector(relayVector);
-      const relayHasCachedInserts = [...Y.decodeStateVector(Y.encodeStateVector(session.doc))]
-        .every(([client, clock]) => (relayClocks.get(client) ?? 0) >= clock);
-      // Deletes do not advance the state vector. Check whether the cache also changes the relay text.
-      if (relayHasCachedInserts) Y.applyUpdate(relay, Y.encodeStateAsUpdate(session.doc, relayVector), HYDRATE_ORIGIN);
-      const cacheAlreadyOnRelay = relayHasCachedInserts && relayYText.toJSON() === relayText;
-      let diskUpdate: Uint8Array | undefined;
-      if (relayIsDiskBaseline && cacheAlreadyOnRelay && !session.boundToEditor) {
-        // Use the exact revision written by the older client as the diff base. Applying the disk edit
-        // to that document gives the shared insertion its original Yjs ids.
-        if (diskText !== null && reconcileYTextWithDiskText(relayYText, diskText, LOCAL_ORIGIN)) {
-          diskUpdate = Y.encodeStateAsUpdate(relay, relayVector);
-        }
-        session.settledDiskText = diskText ?? undefined;
-      } else if (diskText !== null && !session.boundToEditor) {
-        if (cacheAlreadyOnRelay && relayText !== session.ytext.toJSON()) {
-          // The relay has moved beyond the disk baseline. The disk may already include some of its
-          // edits, so copying it is safer than turning the whole difference into new operations.
-          if (diskText !== relayText) {
-            if (!this.deps.preserveRecoveredText) return false;
-            await this.deps.preserveRecoveredText(roomId, relativePath, diskText, null);
-          }
-          session.settledDiskText = diskText;
-        } else {
-          reconcileYTextWithDiskText(session.ytext, diskText, LOCAL_ORIGIN);
-          // The document now holds the disk edit. Without this, the file, which lacks the relay's newer text,
-          // would be compared with the merged document and delete that text.
-          session.settledDiskText = diskText;
+      const relayClocks = Y.decodeStateVector(Y.encodeStateVector(relay));
+      const cachedClocks = Y.decodeStateVector(Y.encodeStateVector(session.doc));
+      const includes = (all: Map<number, number>, some: Map<number, number>) =>
+        [...some].every(([client, clock]) => (all.get(client) ?? 0) >= clock);
+      let editBase: "document" | "relay" | undefined;
+      if (!session.boundToEditor) {
+        if (includes(cachedClocks, relayClocks) && !deletesUnsentText(session.doc, diskText, relayClocks)) {
+          // The relay has no text that is new to the document, so the file cannot hold any either.
+          editBase = "document";
+        } else if (relayIsDiskBaseline && includes(relayClocks, cachedClocks)) {
+          editBase = "relay";
+        } else if (diskText !== relayText) {
+          if (!this.deps.preserveRecoveredText) return false;
+          await this.deps.preserveRecoveredText(roomId, relativePath, diskText, null);
+          if (!isCurrent()) return false;
         }
       }
-      if (this.disposed || this.sessions.get(sessionKey(roomId, relativePath)) !== session || this.isPathBlocked(roomId, relativePath)) return false;
+      if (editBase === "document") reconcileYTextWithDiskText(session.ytext, diskText, LOCAL_ORIGIN);
       Y.applyUpdate(session.doc, relayUpdate, REMOTE_ORIGIN);
-      if (diskUpdate) Y.applyUpdate(session.doc, diskUpdate, LOCAL_ORIGIN);
+      // The joined document holds the relay's text under its original ids, less what was deleted only here. The
+      // file never saw those deletes, so its text decides.
+      if (editBase === "relay") reconcileYTextWithDiskText(session.ytext, diskText, LOCAL_ORIGIN);
+      // The document replaces the file now. Compared with it instead, the file would delete the relay's newer text.
+      if (!session.boundToEditor) session.settledDiskText = diskText;
       session.deferredDiskHash = undefined;
       return true;
     } finally {
@@ -1816,10 +1860,56 @@ export class CrdtSessionManager implements CrdtWsBridge {
     const { roomId, relativePath } = session;
     if (session.boundToEditor || session.unblockReconcile || this.isPathBlocked(roomId, relativePath) ||
         !this.materializeTimers.has(sessionKey(roomId, relativePath))) return undefined;
-    session.diskText = session.ytext.toJSON();
-    return this.deps.writeDiskText(roomId, relativePath, session.diskText).catch((error: unknown) => {
+    return this.writeDocumentText(session, () => true).catch((error: unknown) => {
       console.error(`Vault Rooms: failed to write the last changes of "${relativePath}"`, error);
     });
+  }
+
+  /** Writes the document's text to its file, after a write that is still running. */
+  private writeDocumentText(session: CrdtSession, isCurrent: () => boolean): Promise<void> {
+    const previous = session.diskWrite;
+    const known = session.diskText;
+    const text = session.ytext.toJSON();
+    session.diskText = text;
+    const write = (async () => {
+      if (previous) await previous.catch(() => undefined);
+      const written = await this.replaceDiskText(session, text, known, isCurrent);
+      // The file still lacks this text; read as an edit, it would delete it from the document.
+      if (!written && session.diskText === text && !session.boundToEditor) {
+        session.diskText = known;
+        this.scheduleMaterialize(session);
+      }
+    })().finally(() => {
+      if (session.diskWrite === write) session.diskWrite = undefined;
+    });
+    session.diskWrite = write;
+    return write;
+  }
+
+  /** Puts `text` in the note's file. Text there that is neither `known` nor from the closed editor was saved by
+   *  someone else, so it is kept as a copy first. Returns false when `isCurrent` ended the attempt. */
+  private async replaceDiskText(session: CrdtSession, text: string, known: string | undefined, isCurrent: () => boolean): Promise<boolean> {
+    const { roomId, relativePath } = session;
+    const { writeDiskTextIfUnchanged, preserveRecoveredText } = this.deps;
+    let expected = known;
+    let refused = false;
+    while (expected !== undefined && writeDiskTextIfUnchanged && preserveRecoveredText) {
+      if (await writeDiskTextIfUnchanged(roomId, relativePath, expected, text)) return true;
+      if (!isCurrent()) return false;
+      const diskText = await this.deps.readDiskText(roomId, relativePath);
+      if (!isCurrent()) return false;
+      if (diskText === text) return true;
+      // Missing, or refused although nothing changed it: only the plain write below can tell.
+      if (diskText === null || (diskText === expected && refused)) break;
+      refused = diskText === expected;
+      if (!refused && diskText !== session.closedEditorText) {
+        await preserveRecoveredText(roomId, relativePath, diskText, null);
+        if (!isCurrent()) return false;
+      }
+      expected = diskText;
+    }
+    await this.deps.writeDiskText(roomId, relativePath, text);
+    return true;
   }
 
   private reportDocumentSaved(session: CrdtSession): void {
@@ -1840,8 +1930,10 @@ export class CrdtSessionManager implements CrdtWsBridge {
       this.materializeTimers.delete(key);
       if (this.disposed || session.unblockReconcile || this.roomDisposals.has(session.roomId) || this.isPathBlocked(session.roomId, session.relativePath) ||
           this.sessions.get(key) !== session || session.boundToEditor || session.unproven || session.settledDiskText !== undefined || session.deferredDiskHash) return;
-      session.diskText = session.ytext.toJSON();
-      void this.deps.writeDiskText(session.roomId, session.relativePath, session.diskText);
+      const { relativePath } = session;
+      this.writeDocumentText(session, () => this.ownsDisk(session, relativePath)).catch((error: unknown) => {
+        console.error(`Vault Rooms: failed to write "${relativePath}"`, error);
+      });
     }, MATERIALIZE_DEBOUNCE_MS);
     this.materializeTimers.set(key, timer);
   }
@@ -1864,6 +1956,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     const key = sessionKey(session.roomId, session.relativePath);
     const timer = this.materializeTimers.get(key);
     if (timer === undefined) {
+      await session.diskWrite;
       return;
     }
     this.cancel(timer);
@@ -1872,8 +1965,13 @@ export class CrdtSessionManager implements CrdtWsBridge {
         session.boundToEditor || session.unproven || session.settledDiskText !== undefined || session.deferredDiskHash) {
       return;
     }
-    session.diskText = session.ytext.toJSON();
-    await this.deps.writeDiskText(session.roomId, session.relativePath, session.diskText);
+    const { relativePath } = session;
+    await this.writeDocumentText(session, () => this.ownsDisk(session, relativePath));
+  }
+
+  private ownsDisk(session: CrdtSession, relativePath: string): boolean {
+    return !this.disposed && !session.boundToEditor && session.relativePath === relativePath && !this.isPathBlocked(session.roomId, relativePath) &&
+      this.sessions.get(sessionKey(session.roomId, relativePath)) === session;
   }
 
   private teardownSession(session: CrdtSession): void {

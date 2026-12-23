@@ -1875,7 +1875,8 @@ export default class VaultRoomsPlugin extends Plugin {
         // Retired before it synced: the relay may not have this text, so the note stays queued.
         if (await session.initialSync === false) continue;
         if (this.crdtSessionManager !== manager || this.settings.mountedRooms[roomId] !== room || room.unmounted) return;
-        await this.clearPendingCrdtText(roomId, relativePath);
+        // A teammate may have renamed the note while it synced.
+        await this.clearPendingCrdtText(roomId, session.relativePath);
         this.handleActiveEditorChanged();
       } catch (error) {
         console.error(`Vault Rooms: failed to reconcile offline CRDT edit for "${relativePath}"`, error);

@@ -176,13 +176,13 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
           ];
     const ensureSession = options.ensureSessionError
       ? vi.fn().mockRejectedValue(options.ensureSessionError)
-      : vi.fn().mockResolvedValue({
+      : vi.fn().mockImplementation(async (_roomId: string, relativePath: string) => ({
           roomId: "room_1",
-          relativePath: "Board.md",
+          relativePath,
           epoch: 0,
           boundToEditor: false,
           initialSync: Promise.resolve()
-        });
+        }));
     const forgetLocalDelete = vi.fn().mockResolvedValue(undefined);
     const knownDocuments = new Set<string>();
     const renameSession = options.renameSession ?? vi.fn().mockResolvedValue(undefined);
@@ -367,6 +367,21 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
     settle(false);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(roomState.pendingCrdtTextPaths).toEqual(["Board.md"]);
+  });
+
+  it("clears the queue entry of a note that was renamed while it synced", async () => {
+    const { internals, roomState, ensureSession } = setUp({ persistedCrdtEnabled: true, visibleRoomCrdtEnabled: true });
+    const file = { relativePath: "Board.md", version: 1, sha256: "s1", deleted: false };
+    roomState.files["Board.md"] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false };
+    roomState.pendingCrdtTextPaths = ["Board.md"];
+    const session = { relativePath: "Board.md", initialSync: Promise.resolve().then(() => {
+      session.relativePath = "Moved.md";
+      roomState.pendingCrdtTextPaths = ["Moved.md"];
+      return true;
+    }) };
+    ensureSession.mockResolvedValue(session as never);
+    await internals.reconcilePendingCrdtText("room_1", [file]);
+    expect(roomState.pendingCrdtTextPaths).toEqual([]);
   });
 
   it("durably queues a cold-start Markdown edit when the relay is unavailable before the first session opens", async () => {

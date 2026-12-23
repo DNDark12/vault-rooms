@@ -173,6 +173,74 @@ describe("CRDT two-client: saved documents and whole-file sync", () => {
     expect(b.vault.files.get(vaultPath)).toBe(BASE);
   });
 
+  it("does not repeat a teammate's text when an earlier version left both unsent text and a newer file", { timeout: 30_000 }, async () => {
+    const { a, b: first } = await sharedNote();
+    await typeOffline(first);
+    const b = await first.restart();
+    const newer = `${BASE}A later\n`;
+    a.type("A later\n");
+    await waitFor(async () => (await a.serverText()) === newer, "relay to materialize A's edit");
+    const [remote] = (await new RelayApiClient(a.baseUrl, a.token).listFiles(a.room.roomId)).files;
+    b.vault.files.set(vaultPath, `B unwatched\n${newer}`);
+    b.room.files[NOTE] = {
+      serverVersion: remote!.version, serverSha256: remote!.sha256, localSha256: remote!.sha256, dirty: false, fileIdentity: remote!.fileIdentity
+    };
+    await b.scanLocalEdits();
+    b.connect();
+    await waitFor(async () => (await a.serverText()).includes("B offline"), "relay to receive the unsent text");
+    await settle(1_500);
+    expect((await a.serverText()).split("\n").sort()).toEqual(["", "A later", "B offline", "shared baseline"]);
+    expect(b.vault.files.get(vaultPath)).toBe(await a.serverText());
+    expect(b.conflictCopies()).toEqual([`B unwatched\n${newer}`]);
+  });
+
+  it("keeps a save made by another program just before a teammate's text is written", { timeout: 30_000 }, async () => {
+    const { a, b } = await sharedNoteClosedOnB();
+    a.type("A first\n");
+    await waitFor(() => b.vault.files.get(vaultPath)?.includes("A first") === true, "B to receive A's text");
+    const saved = `${b.vault.files.get(vaultPath)}B external\n`;
+    a.type("A second\n");
+    const session = await b.crdt.ensureSession(b.room.roomId, NOTE);
+    await waitFor(() => session.ytext.toJSON().includes("A second"), "B's document to receive A's text");
+    b.saveClosedNote(saved);
+    await waitFor(() => b.vault.files.get(vaultPath)?.includes("A second") === true, "B to write A's text");
+    await waitFor(async () => (await a.serverText()).includes("A second"), "relay to store A's text", 8_000);
+    await settle(1_500);
+    expect(b.vault.files.get(vaultPath)).toContain("A second");
+    expect([...b.conflictCopies(), await a.serverText()].join()).toContain("B external");
+  });
+
+  it("keeps unsent text when a teammate only deleted text and the file is newer than the document", { timeout: 30_000 }, async () => {
+    const { a, b: first } = await sharedNote();
+    await typeOffline(first);
+    const b = await first.restart();
+    (await a.crdt.ensureSession(a.room.roomId, NOTE)).ytext.delete(0, "shared ".length);
+    await waitFor(async () => (await a.serverText()) === "baseline\n", "relay to store A's delete");
+    const [remote] = (await new RelayApiClient(a.baseUrl, a.token).listFiles(a.room.roomId)).files;
+    b.vault.files.set(vaultPath, "baseline\nB unwatched\n");
+    b.room.files[NOTE] = {
+      serverVersion: remote!.version, serverSha256: remote!.sha256, localSha256: remote!.sha256, dirty: false, fileIdentity: remote!.fileIdentity
+    };
+    await b.scanLocalEdits();
+    b.connect();
+    await waitFor(async () => (await a.serverText()).includes("B offline"), "relay to receive the unsent text");
+    await settle(1_500);
+    expect(await a.serverText()).not.toContain("shared");
+    expect([...b.conflictCopies(), await a.serverText()].join()).toContain("B unwatched");
+  });
+
+  it("keeps both the unsent text and a separate disk edit when a teammate deletes the note", { timeout: 30_000 }, async () => {
+    const { a, b } = await sharedNote();
+    await typeOffline(b);
+    b.vault.files.set(vaultPath, `${BASE}B offline\nexternal\n`);
+    b.type("not saved\n");
+    await a.deleteNote(NOTE);
+    b.socket.connect();
+    await waitFor(() => !b.vault.files.has(vaultPath), "B to apply the delete");
+    await settle(500);
+    expect(b.conflictCopies().sort()).toEqual([`${BASE}B offline\nexternal\n`, `${BASE}B offline\nnot saved\n`]);
+  });
+
   it.each([false, true])("opens a note that reuses a moved note's name without the old text (unsent text: %s)", { timeout: 30_000 }, async (unsent) => {
     const { a, b: first } = await sharedNote();
     if (unsent) await typeOffline(first);

@@ -39,6 +39,7 @@ class FakeDataAdapter {
   async rename(from: string, to: string): Promise<void> {
     const data = this.store.get(from);
     if (!data) throw new Error(`Missing file: ${from}`);
+    if (this.store.has(to)) throw new Error("Destination file already exists!");
     this.store.set(to, data);
     this.store.delete(from);
   }
@@ -1536,7 +1537,114 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
     }
   });
 
-  it("merges the disk edit when the saved document still has a delete the relay lacks", async () => {
+  it("keeps a save that lands while the relay's text replaces a file without edits", async () => {
+    const store = makeDocStore();
+    const relay = new Y.Doc();
+    const path = "room_1/note.md";
+    const copies: string[] = [];
+    relay.getText(CRDT_TEXT_KEY).insert(0, "one\n");
+    await store.save("room_1", "note.md", 0, Y.encodeStateAsUpdate(relay));
+    relay.getText(CRDT_TEXT_KEY).insert(4, "two\n");
+    const written = "one\ntwo\n";
+    let saveDuringWrite = true;
+    const harness: Harness = createHarness({
+      diskBaselineHash: () => createHash("sha256").update(written).digest("hex"),
+      preserveRecoveredText: async (_roomId, _relativePath, text) => { copies.push(text); },
+      writeDiskTextIfUnchanged: async (_roomId, _relativePath, expected, text) => {
+        if (saveDuringWrite) {
+          saveDuringWrite = false;
+          harness.disk.set(path, `${written}last save\n`);
+        }
+        if (harness.disk.get(path) !== expected) return false;
+        harness.disk.set(path, text);
+        return true;
+      }
+    }, store);
+    harness.disk.set(path, written);
+    relay.getText(CRDT_TEXT_KEY).insert(8, "three\n");
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", "note.md");
+    const step1 = harness.sent.find(message => message.type === "crdt_sync_step1")!;
+    await ack(harness, {
+      type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "note.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64")
+    });
+    expect(session.ytext.toJSON()).toBe("one\ntwo\nthree\n");
+    expect(harness.disk.get(path)).toBe("one\ntwo\nthree\n");
+    expect(copies).toEqual([`${written}last save\n`]);
+    await harness.manager.dispose();
+    relay.destroy();
+  });
+
+  it("stops when the file cannot be written although nothing changed it", async () => {
+    const store = makeDocStore();
+    const relay = new Y.Doc();
+    let attempts = 0;
+    relay.getText(CRDT_TEXT_KEY).insert(0, "one\n");
+    await store.save("room_1", "note.md", 0, Y.encodeStateAsUpdate(relay));
+    relay.getText(CRDT_TEXT_KEY).insert(4, "two\n");
+    const harness = createHarness({
+      diskBaselineHash: () => createHash("sha256").update("one\ntwo\n").digest("hex"),
+      preserveRecoveredText: async () => undefined,
+      writeDiskTextIfUnchanged: async () => {
+        // An endless loop here would hang the test run instead of failing.
+        if (++attempts > 5) throw new Error("still trying");
+        return false;
+      }
+    }, store);
+    harness.disk.set("room_1/note.md", "one\ntwo\n");
+    relay.getText(CRDT_TEXT_KEY).insert(8, "three\n");
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", "note.md");
+    const step1 = harness.sent.find(message => message.type === "crdt_sync_step1")!;
+    await ack(harness, {
+      type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "note.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64")
+    });
+    // Once while joining, then twice before the ordinary write goes ahead.
+    expect(attempts).toBe(3);
+    expect(session.settledDiskText).toBeUndefined();
+    expect(harness.disk.get("room_1/note.md")).toBe("one\ntwo\nthree\n");
+    await harness.manager.dispose();
+    relay.destroy();
+  });
+
+  it("keeps the open document when a local note at the new name is still being created", async () => {
+    const harness = createHarness();
+    const session = await openFreshlyCreatedSession(harness, "room_1", "note.md");
+    const opening = harness.manager.ensureSession("room_1", "moved.md").then(() => "opened", () => "stopped");
+    await vi.waitFor(() => expect(harness.sent.filter(message => message.type === "crdt_create")).toHaveLength(2));
+    const create = harness.sent.filter(message => message.type === "crdt_create")[1]!;
+    await ack(harness, {
+      type: "remote_crdt_rename", roomId: "room_1", oldRelativePath: "note.md", relativePath: "moved.md", epoch: 0,
+      renamedBy: { userId: "usr_1", displayName: "A" }
+    });
+    await ack(harness, { type: "crdt_created", requestId: create.requestId, roomId: "room_1", relativePath: "moved.md", documentId: "doc_1", epoch: 0, adopted: true });
+    expect(await opening).toBe("stopped");
+    expect(await harness.manager.ensureSession("room_1", "moved.md")).toBe(session);
+  });
+
+  it("does not give a moved note the reply for the note that took its name", async () => {
+    const harness = createHarness();
+    const session = await openFreshlyCreatedSession(harness, "room_1", "note.md");
+    session.ytext.insert(0, "moved text");
+    const step1 = harness.sent.find(message => message.type === "crdt_sync_step1")!;
+    await ack(harness, {
+      type: "remote_crdt_rename", roomId: "room_1", oldRelativePath: "note.md", relativePath: "moved.md", epoch: 0,
+      renamedBy: { userId: "usr_1", displayName: "A" }
+    });
+    const replacement = new Y.Doc();
+    replacement.getText(CRDT_TEXT_KEY).insert(0, "replacement");
+    await ack(harness, {
+      type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "note.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(replacement)).toString("base64")
+    });
+    expect(session.ytext.toJSON()).toBe("moved text");
+    expect(harness.sent.at(-1)).toMatchObject({ type: "crdt_sync_step1", relativePath: "moved.md" });
+    replacement.destroy();
+  });
+
+  it("copies the disk edit when neither the saved document nor the relay is its base", async () => {
     const store = makeDocStore();
     const relay = new Y.Doc();
     const cache = new Y.Doc();
@@ -1560,11 +1668,133 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
       type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: path, epoch: 0,
       update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64")
     });
-    expect(session.ytext.toJSON().split("\n").sort()).toEqual(["", "A later", "B unwatched", "hared"]);
-    expect(copies).toEqual([]);
+    expect(session.ytext.toJSON()).toBe("hared\nA later\n");
+    expect(copies).toEqual(["hared\nB unwatched\n"]);
     await harness.manager.dispose();
     cache.destroy();
     relay.destroy();
+  });
+
+  it("keeps a teammate's text and a disk edit when the note is renamed before the relay has answered", async () => {
+    const store = makeDocStore();
+    const relay = new Y.Doc();
+    const baseline = "one\ntwo\n";
+    relay.getText(CRDT_TEXT_KEY).insert(0, "one\n");
+    await store.save("room_1", "note.md", 0, Y.encodeStateAsUpdate(relay));
+    relay.getText(CRDT_TEXT_KEY).insert(4, "two\n");
+    relay.getText(CRDT_TEXT_KEY).insert(8, "A later\n");
+    const copies: string[] = [];
+    const harness = createHarness({
+      diskBaselineHash: () => createHash("sha256").update(baseline).digest("hex"),
+      preserveRecoveredText: async (_roomId, _relativePath, text) => { copies.push(text); }
+    }, store);
+    harness.disk.set("room_1/note.md", `${baseline}B unwatched\n`);
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", "note.md");
+    const answer = () => {
+      const step1 = harness.sent.filter(message => message.type === "crdt_sync_step1").at(-1)!;
+      return ack(harness, {
+        type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: step1.relativePath, epoch: 0,
+        update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64")
+      });
+    };
+    // Obsidian has moved the file; the relay has not confirmed the rename yet.
+    harness.disk.set("room_1/moved.md", harness.disk.get("room_1/note.md")!);
+    harness.disk.delete("room_1/note.md");
+    const renaming = harness.manager.renameSession("room_1", "note.md", "moved.md");
+    await vi.waitFor(() => expect(harness.sent.at(-1)!.type).toBe("crdt_rename"));
+    const rename = harness.sent.at(-1) as Extract<SyncClientMessage, { type: "crdt_rename" }>;
+    await answer();
+    await ack(harness, { type: "crdt_renamed", requestId: rename.requestId, roomId: "room_1", oldRelativePath: "note.md", relativePath: "moved.md", epoch: 0 });
+    await renaming;
+    await answer();
+    expect(session.ytext.toJSON()).toBe(`${baseline}A later\n`);
+    expect(copies).toEqual([`${baseline}B unwatched\n`]);
+    // Other queued notes did not have to wait for the rename.
+    expect(await session.initialSync).toBe(false);
+    await harness.manager.dispose();
+    relay.destroy();
+  });
+
+  it.each(["editor save", "slow write"])("makes no copy of the document's own text (%s)", async (when) => {
+    const copies: string[] = [];
+    const timers = new Map<number, () => void>();
+    let nextTimer = 0;
+    let slow: Promise<void> | undefined;
+    const harness: Harness = createHarness({
+      schedule: (fn) => { timers.set(++nextTimer, fn); return nextTimer; },
+      cancel: (id) => { timers.delete(id); },
+      preserveRecoveredText: async (_roomId, _relativePath, text) => { copies.push(text); },
+      writeDiskTextIfUnchanged: async (roomId, relativePath, expected, text) => {
+        const waiting = slow;
+        slow = undefined;
+        await waiting;
+        if (harness.disk.get(`${roomId}/${relativePath}`) !== expected) return false;
+        harness.disk.set(`${roomId}/${relativePath}`, text);
+        return true;
+      }
+    });
+    const fire = () => { for (const [id, fn] of [...timers]) { timers.delete(id); fn(); } };
+    const session = await openFreshlyCreatedSession(harness, "room_1", "note.md");
+    harness.disk.set("room_1/note.md", "");
+    harness.manager.bindToEditor("room_1", "note.md");
+    session.ytext.insert(0, "typed\n");
+    harness.manager.unbindFromEditor("room_1", "note.md");
+    await session.editorCloseRead;
+    const receive = async (text: string) => {
+      const remote = new Y.Doc();
+      Y.applyUpdate(remote, Y.encodeStateAsUpdate(session.doc));
+      remote.getText(CRDT_TEXT_KEY).insert(0, text);
+      await ack(harness, {
+        type: "remote_crdt_update", roomId: "room_1", relativePath: "note.md", epoch: 0, update: Buffer.from(Y.encodeStateAsUpdate(remote)).toString("base64"),
+        updatedBy: { userId: "usr_1", displayName: "A" }
+      } as SyncServerMessage);
+      remote.destroy();
+    };
+    if (when === "editor save") harness.disk.set("room_1/note.md", "typed\n");
+    let release!: () => void;
+    if (when === "slow write") slow = new Promise<void>((resolve) => { release = resolve; });
+    await receive("A one\n");
+    fire();
+    await receive("A two\n");
+    fire();
+    if (when === "slow write") {
+      // The second write must wait for the first, or it would take the older text for someone else's.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      release();
+    }
+    await vi.waitFor(() => expect(harness.disk.get("room_1/note.md")).toBe("A two\nA one\ntyped\n"));
+    expect(copies).toEqual([]);
+  });
+
+  it("keeps a save that lands while unsent text is written before a delete", async () => {
+    const copies: string[] = [];
+    let saved = false;
+    const harness: Harness = createHarness({
+      preserveRecoveredText: async (_roomId, _relativePath, text) => { copies.push(text); },
+      readDiskText: async (roomId, relativePath) => {
+        const text = harness.disk.get(`${roomId}/${relativePath}`) ?? null;
+        if (session?.unsent && !saved) {
+          saved = true;
+          harness.disk.set("room_1/note.md", "saved late\n");
+        }
+        return text;
+      },
+      writeDiskTextIfUnchanged: async (roomId, relativePath, expected, text) => {
+        if (harness.disk.get(`${roomId}/${relativePath}`) !== expected) return false;
+        harness.disk.set(`${roomId}/${relativePath}`, text);
+        return true;
+      }
+    });
+    let session: Awaited<ReturnType<CrdtSessionManager["ensureSession"]>> | undefined;
+    session = await openFreshlyCreatedSession(harness, "room_1", "note.md");
+    harness.disk.set("room_1/note.md", "");
+    harness.manager.onDisconnected();
+    session.ytext.insert(0, "unsent\n");
+    session.unsent = true;
+    expect(await harness.manager.flushUnsent("room_1", "note.md")).toBe(true);
+    expect(harness.disk.get("room_1/note.md")).toBe("unsent\n");
+    expect(copies).toContain("saved late\n");
   });
 
   it("sends nothing for open notes after a reconnect until a snapshot says which note holds each name", async () => {
