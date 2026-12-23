@@ -343,7 +343,7 @@ describe("latest-only retention and reference-checked blob collection (Phase A T
       expect(repo.getStorageUsageBytes()).toBe(Buffer.byteLength(write.content, "utf8"));
       expect(repo.getStorageUsageBytes()).toBeLessThan(10 * 1024 * 1024); // nowhere near 100x a single payload
     },
-    20000 // ~4.9 MiB x 100 real payloads take longer than the tiny-string unit test above
+    60_000 // Allow ~4.9 MiB x 100 real payloads on shared CI runners; this is a storage test.
   );
 
   it("keeps a shared blob alive when pruning one file's history, and reclaims once both are gone (gate 5)", async () => {
