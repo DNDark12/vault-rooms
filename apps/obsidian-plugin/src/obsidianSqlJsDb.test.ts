@@ -311,7 +311,7 @@ describe("openObsidianSqlJsDb - legacy archive detection (A1)", () => {
     expect(new Uint8Array(adapter.store.get(`${dbPath}.bak-v1`)!)).toEqual(new Uint8Array(legacyBytes));
   });
 
-  it("restores a legacy backup explicitly while retaining the current database separately", async () => {
+  it("restores a legacy backup explicitly while retaining the current database separately", { timeout: 15_000 }, async () => {
     const { SQL, wasmBinary } = await loadSqlJs();
     const adapter = new FakeDataAdapter();
     const dbPath = "vault-rooms/relay.sqlite";

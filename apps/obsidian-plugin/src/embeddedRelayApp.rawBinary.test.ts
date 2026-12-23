@@ -4,7 +4,7 @@ import WebSocket from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAppWithDb } from "vault-rooms-relay/app-core";
 import { openSqlJsDb } from "../../relay-server/src/db/sqlJsAdapter.js";
-import { createEmbeddedRelayApp, type EmbeddedRelayApp } from "./embeddedRelayApp.js";
+import { createEmbeddedRelayApp } from "./embeddedRelayApp.js";
 
 (globalThis as unknown as { window: typeof globalThis }).window ??= globalThis;
 
@@ -24,22 +24,34 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
-async function start(kind: "standalone" | "embedded", maxFileBytes: number): Promise<Runtime> {
-  const db = await openSqlJsDb(":memory:");
-  let runtime: Runtime;
-  if (kind === "embedded") {
+async function startEmbedded(maxFileBytes: number): Promise<Runtime> {
+  for (let attempt = 1; ; attempt += 1) {
+    const db = await openSqlJsDb(":memory:");
     const port = await freePort();
     const baseUrl = `http://127.0.0.1:${port}`;
-    const app: EmbeddedRelayApp = await createEmbeddedRelayApp(db, { publicUrl: baseUrl, maxFileBytes });
-    await app.listen({ host: "127.0.0.1", port });
-    runtime = { baseUrl, pin: app.bootstrapPin, close: () => app.close() };
-  } else {
-    const app = await createAppWithDb(db, { maxFileBytes });
-    await app.listen({ host: "127.0.0.1", port: 0 });
-    const address = app.server.address();
-    if (!address || typeof address === "string") throw new Error("Expected TCP address");
-    runtime = { baseUrl: `http://127.0.0.1:${address.port}`, pin: (app as unknown as { bootstrapPin: string }).bootstrapPin, close: () => app.close() };
+    const app = await createEmbeddedRelayApp(db, { publicUrl: baseUrl, maxFileBytes });
+    try {
+      await app.listen({ host: "127.0.0.1", port });
+      return { baseUrl, pin: app.bootstrapPin, close: () => app.close() };
+    } catch (error) {
+      await app.close();
+      // Another worker can claim the probe's port before the relay binds it.
+      if (attempt === 3 || (error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
+    }
   }
+}
+
+async function startStandalone(maxFileBytes: number): Promise<Runtime> {
+  const db = await openSqlJsDb(":memory:");
+  const app = await createAppWithDb(db, { maxFileBytes });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const address = app.server.address();
+  if (!address || typeof address === "string") throw new Error("Expected TCP address");
+  return { baseUrl: `http://127.0.0.1:${address.port}`, pin: (app as unknown as { bootstrapPin: string }).bootstrapPin, close: () => app.close() };
+}
+
+async function start(kind: "standalone" | "embedded", maxFileBytes: number): Promise<Runtime> {
+  const runtime = kind === "embedded" ? await startEmbedded(maxFileBytes) : await startStandalone(maxFileBytes);
   runtimes.push(runtime);
   return runtime;
 }
