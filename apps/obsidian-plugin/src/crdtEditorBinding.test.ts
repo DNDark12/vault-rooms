@@ -94,7 +94,7 @@ function makeManager(
     isRoomCrdtEnabled: () => true,
     readDiskText: async () => diskText,
     writeDiskText: async (_roomId, _relativePath, text) => { diskText = text; },
-    renameDiskFile: async () => undefined
+    renameDiskFile: async () => true
   });
   return manager;
 }

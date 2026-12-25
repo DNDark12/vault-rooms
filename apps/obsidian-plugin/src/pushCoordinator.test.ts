@@ -35,11 +35,12 @@ class FakeVaultAdapter implements VaultAdapter {
     this.files.delete(path);
   }
 
-  async rename(oldPath: string, newPath: string): Promise<void> {
+  async rename(oldPath: string, newPath: string): Promise<boolean> {
     const content = this.files.get(oldPath);
-    if (content === undefined) return;
+    if (content === undefined) return false;
     this.files.delete(oldPath);
     this.files.set(newPath, content);
+    return true;
   }
 
   async exists(path: string): Promise<boolean> {

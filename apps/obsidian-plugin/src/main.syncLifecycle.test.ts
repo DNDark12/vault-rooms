@@ -335,7 +335,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     expect(connectSyncSocket).toHaveBeenCalledWith({ preserveCrdtSessions: true });
   });
 
-  it("moves a colliding committed receipt path before handing its content to CAS", async () => {
+  it.each([false, true])("moves a colliding committed receipt path before handing its content to CAS (another file has it: %s)", async (taken) => {
     const active = server();
     const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;
     plugin.settings = settings(active);
@@ -347,7 +347,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       crdtEnabled: false,
       canPushLocalEdits: true
     };
-    const rename = vi.fn().mockResolvedValue(undefined);
+    const rename = vi.fn().mockResolvedValue(true);
     const handleLocalChange = vi.fn();
     const saveSettings = vi.fn().mockResolvedValue(undefined);
     const internals = plugin as unknown as {
@@ -364,7 +364,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       ) => Promise<void>;
     };
     internals.selfInflictedRenames = new Set();
-    internals.vaultAdapter = { rename, exists: async (path) => path === "Shared/Note.md" };
+    internals.vaultAdapter = { rename, exists: async (path) => path === "Shared/Note.md" || (taken && path === "Shared/Note 1.md") };
     internals.roomCoordinators = new Map([["room_1", { handleLocalChange }]]);
     internals.getActiveServer = () => active;
     internals.apiFor = () => ({ readFile: async () => ({ version: 4, sha256: "server-sha" }) });
@@ -381,7 +381,13 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       { committed: true, relativePath: "Note 1.md" }
     );
 
-    expect(rename).toHaveBeenCalledWith("Shared/Note.md", "Shared/Note 1.md");
+    if (taken) {
+      expect(rename).not.toHaveBeenCalled();
+      expect(handleLocalChange).toHaveBeenCalledWith("create", "Note.md");
+    } else {
+      expect(rename).toHaveBeenCalledWith("Shared/Note.md", "Shared/Note 1.md", undefined);
+      expect(handleLocalChange).not.toHaveBeenCalledWith("create", "Note.md");
+    }
     expect(handleLocalChange).toHaveBeenCalledWith("modify", "Note 1.md");
     expect(plugin.settings.mountedRooms.room_1?.files["Note 1.md"]).toEqual(
       expect.objectContaining({ serverVersion: 4, serverSha256: "server-sha" })
@@ -394,27 +400,34 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;
     plugin.settings = settings(active);
     plugin.settings.mountedRooms.room_1 = { roomId: "room_1", serverId: active.id, mountPath: "Shared", files: {}, crdtEnabled: true };
-    const rename = vi.fn().mockResolvedValue(undefined);
+    const rename = vi.fn().mockResolvedValue(true);
     const files = new Set(["Shared/New.md"]);
     const internals = plugin as unknown as {
       selfInflictedRenames: Set<string>;
       vaultAdapter: { rename: typeof rename; exists: (path: string) => Promise<boolean> };
       syncEngine: { keepFileInTheWay: (room: unknown, relativePath: string, deviceName: string) => Promise<void> };
-      renameCrdtDiskFile: (roomId: string, oldRelativePath: string, newRelativePath: string, copyName?: string) => Promise<void>;
+      renameCrdtDiskFile: (roomId: string, oldRelativePath: string, newRelativePath: string, copyName?: string, isCurrent?: () => boolean) => Promise<boolean>;
     };
     internals.selfInflictedRenames = new Set();
     internals.vaultAdapter = { rename, exists: async (path) => files.has(path) };
     const keepFileInTheWay = vi.fn(async (_room: unknown, relativePath: string) => { files.delete(`Shared/${relativePath}`); });
     internals.syncEngine = { keepFileInTheWay };
 
-    await internals.renameCrdtDiskFile("room_1", "Old.md", "New.md");
+    expect(await internals.renameCrdtDiskFile("room_1", "Old.md", "New.md")).toBe(false);
     files.add("Shared/Old.md");
-    await internals.renameCrdtDiskFile("room_1", "Old.md", "New.md");
+    expect(await internals.renameCrdtDiskFile("room_1", "Old.md", "New.md")).toBe(false);
+    // The file at the old name is another one by now, so the new name stays with the file that has it.
+    expect(await internals.renameCrdtDiskFile("room_1", "Old.md", "New.md", "Laptop", () => false)).toBe(false);
     expect(internals.selfInflictedRenames.size).toBe(0);
     expect(rename).not.toHaveBeenCalled();
 
     expect(keepFileInTheWay).not.toHaveBeenCalled();
-    await internals.renameCrdtDiskFile("room_1", "Old.md", "New.md", "Laptop");
+    rename.mockResolvedValueOnce(false);
+    expect(await internals.renameCrdtDiskFile("room_1", "Old.md", "Other.md")).toBe(false);
+    expect(internals.selfInflictedRenames.size).toBe(0);
+    rename.mockClear();
+
+    expect(await internals.renameCrdtDiskFile("room_1", "Old.md", "New.md", "Laptop")).toBe(true);
     expect(keepFileInTheWay).toHaveBeenCalledWith(plugin.settings.mountedRooms.room_1, "New.md", "Laptop");
     expect(internals.selfInflictedRenames.size).toBe(1);
     expect(rename).toHaveBeenCalledOnce();

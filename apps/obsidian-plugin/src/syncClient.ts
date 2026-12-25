@@ -23,7 +23,8 @@ export interface VaultAdapter {
   writeBinary(path: string, data: ArrayBuffer): Promise<void>;
   delete(path: string): Promise<void>;
   /** Moves a file in place. */
-  rename(oldPath: string, newPath: string): Promise<void>;
+  /** Never replaces a file. `isCurrent` is asked right before the move. Returns false when nothing was moved. */
+  rename(oldPath: string, newPath: string, isCurrent?: () => boolean): Promise<boolean>;
   /** Move the current file to a local conflict copy, then create the survivor exclusively.
    * Recovery must never overwrite content read before an asynchronous preservation/download. */
   recoverFile?(path: string, conflictCopyPath: string, replacement?: FileContent): Promise<void>;
@@ -492,7 +493,7 @@ export function resolveRoomMountPath(input: {
 /** Names come from teammates and the relay does not check them; one must not add folders to the path or make it
  *  invalid on another system. */
 function conflictCopyLabel(name: string): string {
-  // eslint-disable-next-line no-control-regex
+  // eslint-disable-next-line no-control-regex -- control characters are not allowed in file names, so they are replaced here
   const safe = name.replace(/[\u0000-\u001f\u007f\u2028\u2029/\\:*?"<>|]+/g, "-").trim();
   return [...safe].slice(0, 40).join("").trim() || "device";
 }

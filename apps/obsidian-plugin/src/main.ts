@@ -246,9 +246,11 @@ export default class VaultRoomsPlugin extends Plugin {
       create: async (roomId, relativePath, operationId, options) => {
         const manager = this.crdtSessionManager;
         if (!manager) throw new Error("The CRDT session manager is not available.");
-        const session = await manager.ensureSession(roomId, relativePath, { brandNewNote: options?.adoptIfExists !== true, operationId, resent: options?.resent });
+        const session = await manager.ensureSession(roomId, relativePath, { ...options, brandNewNote: options?.adoptIfExists !== true, operationId });
         return { relativePath: session.relativePath };
       },
+      moveFile: (roomId, relativePath, newRelativePath, isCurrent) =>
+        this.renameCrdtDiskFile(roomId, relativePath, newRelativePath, undefined, isCurrent),
       rename: async (roomId, oldRelativePath, relativePath, operationId, options) => {
         const manager = this.crdtSessionManager;
         if (!manager) throw new Error("The CRDT session manager is not available.");
@@ -281,13 +283,14 @@ export default class VaultRoomsPlugin extends Plugin {
       hasNoteMovedOn: (roomId, relativePath) => this.crdtSessionManager?.hasNoteMovedOn(roomId, relativePath) ?? false,
       isNoteReplaced: (roomId, relativePath, renamedTo) => this.crdtSessionManager?.isNoteReplaced(roomId, relativePath, renamedTo) ?? false,
       isRenameChecked: (roomId, relativePath) => this.crdtSessionManager?.isRenameChecked(roomId, relativePath) ?? false,
+      renamesAreChecked: () => this.syncSocket?.supportsGuardedRenames() ?? false,
       isNameShared: (roomId, relativePath) => this.crdtSessionManager?.isNameShared(roomId, relativePath) ?? true,
       isNoteKnown: (roomId, relativePath) => {
         const room = this.settings.mountedRooms[roomId];
         return Boolean(room && getMountedFileEntry(room, relativePath)) || (this.crdtSessionManager?.hasKnownDocument(roomId, relativePath) ?? false);
       },
       onRenameHeld: (_roomId, { oldRelativePath, relativePath }) => {
-        new Notice(`Vault Rooms: teammates still see "${relativePath}" as "${oldRelativePath}". You renamed it while offline, and this server can't confirm that "${oldRelativePath}" is still the same note, so the rename and later edits wait. To share them, rename the note back and then again while connected, or upgrade the server.`, 15000);
+        new Notice(`Vault Rooms: teammates still see "${relativePath}" as "${oldRelativePath}". This server can't confirm that "${oldRelativePath}" is still the note you renamed, so the rename and later edits wait. To share them, rename the note back and then again while connected, or upgrade the server.`, 15000);
       },
       releaseRenamedNote: async (roomId, oldRelativePath, relativePath) => {
         const manager = this.crdtSessionManager;
@@ -1918,15 +1921,16 @@ export default class VaultRoomsPlugin extends Plugin {
    *  hardware-testing round, 2026-07-23) - see CrdtSessionManagerDeps.renameDiskFile's doc comment.
    *  A no-op if the room is no longer mounted; `vaultAdapter.rename` itself no-ops if the source
    *  path doesn't exist locally (this device may never have downloaded the file). A file that has the new
-   *  name already is kept as a copy that names `copyName`; without that, nothing moves. */
-  private async renameCrdtDiskFile(roomId: string, oldRelativePath: string, newRelativePath: string, copyName?: string): Promise<void> {
+   *  name already is kept as a copy that names `copyName`; without that, nothing moves. Returns whether the file moved. */
+  private async renameCrdtDiskFile(
+    roomId: string, oldRelativePath: string, newRelativePath: string, copyName?: string, isCurrent?: () => boolean
+  ): Promise<boolean> {
     const roomState = this.settings.mountedRooms[roomId];
-    if (!roomState) return;
+    if (!roomState) return false;
     const mountPath = roomState.mountPath.replace(/\/+$/, "");
-    // Nothing moves then, and a mark left behind would hide the user's own rename between these names later.
-    if (!await this.vaultAdapter.exists(`${mountPath}/${oldRelativePath}`)) return;
+    if (!await this.vaultAdapter.exists(`${mountPath}/${oldRelativePath}`) || isCurrent?.() === false) return false;
     if (portablePathKey(oldRelativePath) !== portablePathKey(newRelativePath) && await this.vaultAdapter.exists(`${mountPath}/${newRelativePath}`)) {
-      if (copyName === undefined) return;
+      if (copyName === undefined) return false;
       await this.syncEngine.keepFileInTheWay(roomState, newRelativePath, copyName);
     }
     // Mark this as the plugin's own move before performing it: Obsidian fires an ordinary vault
@@ -1934,13 +1938,16 @@ export default class VaultRoomsPlugin extends Plugin {
     // push back as a crdt_rename - an echo the server can only reject (it already holds the document
     // at the new path), and one that fed the unbounded rename/announce loop. See the suppression
     // check in watchMountedRoom's callback.
-    this.selfInflictedRenames.add(crdtRenameMarkerKey(roomId, oldRelativePath, newRelativePath));
+    const marker = crdtRenameMarkerKey(roomId, oldRelativePath, newRelativePath);
+    this.selfInflictedRenames.add(marker);
+    let moved = false;
     try {
-      await this.vaultAdapter.rename(`${mountPath}/${oldRelativePath}`, `${mountPath}/${newRelativePath}`);
-    } catch (error) {
-      this.selfInflictedRenames.delete(crdtRenameMarkerKey(roomId, oldRelativePath, newRelativePath));
-      throw error;
+      moved = await this.vaultAdapter.rename(`${mountPath}/${oldRelativePath}`, `${mountPath}/${newRelativePath}`, isCurrent);
+    } finally {
+      // A mark left behind would hide the user's own rename between these names later.
+      if (!moved) this.selfInflictedRenames.delete(marker);
     }
+    return moved;
   }
 
   /** Deletes the document an acknowledged operation produced, checked against its receipt. When the
@@ -2037,10 +2044,14 @@ export default class VaultRoomsPlugin extends Plugin {
 
     if (outcome.committed) {
       if (outcome.relativePath !== operation.relativePath) {
-        await this.renameCrdtDiskFile(roomId, operation.relativePath, outcome.relativePath);
-        new Notice(
-          `Vault Rooms: "${operation.relativePath}" already exists in this room - your note was saved as "${outcome.relativePath}".`
-        );
+        if (await this.renameCrdtDiskFile(roomId, operation.relativePath, outcome.relativePath)) {
+          new Notice(
+            `Vault Rooms: "${operation.relativePath}" already exists in this room - your note was saved as "${outcome.relativePath}".`
+          );
+        } else if (!operation.deleteAfterAck && await this.vaultAdapter.exists(mountedPath(room, operation.relativePath))) {
+          // Another file has that name here, and is sent under it below. The note's own one goes on as a new file.
+          coordinator.handleLocalChange("create", operation.relativePath);
+        }
       }
       // The committed rename left the old path first, so a held delete must not leave it tracked.
       if (operation.kind === "rename" && portablePathKey(operation.oldRelativePath) !== portablePathKey(outcome.relativePath)) {
@@ -2489,6 +2500,9 @@ export default class VaultRoomsPlugin extends Plugin {
           return room ? sharedNoteIdentity(room, relativePath) : undefined;
         },
         renamesAreChecked: () => this.syncSocket?.supportsGuardedRenames() ?? false,
+        onAnotherNoteRenamed: (_roomId, oldRelativePath, relativePath) => {
+          new Notice(`Vault Rooms: someone gave the name "${oldRelativePath}" to another note just before you renamed yours, so that note is now called "${relativePath}" for everyone. This server is too old to undo that safely. Rename that note back to "${oldRelativePath}" if it should keep its name. Your own text was kept.`, 15000);
+        },
         isNoteFileAway: (roomId, relativePath) => {
           const room = this.settings.mountedRooms[roomId];
           return Boolean(room && isNoteFileAway(room, relativePath));
@@ -2517,8 +2531,8 @@ export default class VaultRoomsPlugin extends Plugin {
           if (!room || room.unmounted || isMountedPathBlocked(room, path) || isRoomBlockedFileType(room, path)) return Promise.resolve(false);
           return this.vaultAdapter.writeTextIfUnchanged(mountedPath(room, path), expected, text);
         },
-        renameDiskFile: (roomId, oldRelativePath, newRelativePath, replaces) =>
-          this.renameCrdtDiskFile(roomId, oldRelativePath, newRelativePath, replaces ? server.deviceName : undefined),
+        renameDiskFile: (roomId, oldRelativePath, newRelativePath, { replaces, isCurrent } = {}) =>
+          this.renameCrdtDiskFile(roomId, oldRelativePath, newRelativePath, replaces ? server.deviceName : undefined, isCurrent),
         onSessionRetiring: (roomId, relativePath) => this.crdtEditorController.unbindTarget(roomId, relativePath),
         onSessionChanged: (roomId, relativePath) => this.roomCoordinators.get(roomId)?.notifyBlockedPath(relativePath),
         onSessionOpened: () => this.handleActiveEditorChanged(),

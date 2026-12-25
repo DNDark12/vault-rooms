@@ -59,11 +59,27 @@ function sharesHistory(doc: Y.Doc, relayState: Uint8Array): boolean {
   }
 }
 
-/** True when the relay's note has nothing in common with a document that has text or its history. One without any text
- *  is a new note that a teammate has yet to fill, unless `mayBeEmpty`: this document's own text may not be there yet. */
-function isAnotherNote(doc: Y.Doc, relayState: Uint8Array, mayBeEmpty: boolean): boolean {
-  if (Y.encodeStateVector(doc).length === EMPTY_STATE_VECTOR.length) return false;
-  return Y.parseUpdateMeta(relayState).to.size === 0 ? !mayBeEmpty : !sharesHistory(doc, relayState);
+/** Whether the relay's note is the one of this document. A relay note without any text is a new one that a teammate has
+ *  yet to fill, unless `mayBeEmpty`: this document's own text may not be there yet. A document without any history has
+ *  nothing to compare, so it proves neither. */
+function compareNotes(doc: Y.Doc, relayState: Uint8Array, mayBeEmpty: boolean): "same" | "another" | "unknown" {
+  if (Y.encodeStateVector(doc).length === EMPTY_STATE_VECTOR.length) return "unknown";
+  return (Y.parseUpdateMeta(relayState).to.size === 0 ? mayBeEmpty : sharesHistory(doc, relayState)) ? "same" : "another";
+}
+
+function textOf(state: Uint8Array): string {
+  const doc = new Y.Doc();
+  try {
+    Y.applyUpdate(doc, state);
+    return doc.getText(CRDT_TEXT_KEY).toJSON();
+  } finally {
+    doc.destroy();
+  }
+}
+
+/** The answer of a relay that checks renames, for one that does not. */
+function anotherNoteError(): CrdtRejectedError {
+  return new CrdtRejectedError("NOT_FOUND", "Another note has this name now.");
 }
 
 /** True when a document with the clocks `all` has every insertion of one with the clocks `some`. */
@@ -240,6 +256,9 @@ export type CrdtSessionManagerDeps = {
   /** Whether the relay compares the identity sent with a rename to the note it is about to move. Without this, every
    *  rename counts as compared. */
   renamesAreChecked?: () => boolean;
+  /** A relay that does not check renames gave the new name to another note, which took the old one just before the
+   *  rename arrived. */
+  onAnotherNoteRenamed?: (roomId: string, oldRelativePath: string, relativePath: string) => void;
   /** The old edits were preserved and the replacement is on disk. */
   onForeignNoteAdopted?: (roomId: string, relativePath: string) => Promise<void> | void;
   /** Reports whether a note's document holds local changes the relay may not have, so the caller can save that. */
@@ -258,9 +277,11 @@ export type CrdtSessionManagerDeps = {
   /** Writes materialized text for a document without an open editor. */
   writeDiskText: (roomId: string, relativePath: string, text: string) => Promise<void>;
   writeDiskTextIfUnchanged?: (roomId: string, relativePath: string, expected: string, text: string) => Promise<boolean>;
-  /** Applies a remote CRDT rename to the vault file. A file that has the new name already stops it, or, with
-   *  `replaces`, is kept as a copy. */
-  renameDiskFile: (roomId: string, oldRelativePath: string, newRelativePath: string, replaces?: boolean) => Promise<void>;
+  /** Moves the vault file of a note. A file that has the new name already stops it, or, with `replaces`, is kept as a
+   *  copy. `isCurrent` is asked right before the move. Returns false when the file was not moved. */
+  renameDiskFile: (
+    roomId: string, oldRelativePath: string, newRelativePath: string, options?: { replaces?: boolean; isCurrent?: () => boolean }
+  ) => Promise<boolean>;
   onSessionChanged?: (roomId: string, relativePath: string) => void;
   /** Synchronously removes editor bindings before a session's Y.Doc is destroyed. */
   onSessionRetiring?: (roomId: string, relativePath: string) => void;
@@ -277,6 +298,21 @@ export type CrdtSessionManagerDeps = {
   createRequestId?: () => string;
   schedule?: (fn: () => void, ms: number) => number;
   cancel?: (id: number) => void;
+};
+
+/** `noteLeft`: the note had left its old name before the relay answered the rename. It can have come back since. */
+type AckedRename = { epoch: number; relativePath: string; noteLeft: boolean };
+
+/** `isSourceKnown`: false once nothing shows that this device's note still has the name that the rename starts from. */
+type RenameOptions = { operationId?: string; resent?: boolean; isSourceKnown?: () => boolean };
+
+/** `isFileAway`: true once the user has renamed or deleted the file of a new note at `relativePath`, by default the name
+ *  that was asked for. Another file can have that name then.
+ *  `moveToFreeName`: called when another file has the name that the relay gave to a new note. Moves the note's own file to
+ *  a free one like it, and queues that as a rename. Returns the name, or undefined when the file has not moved. */
+type OpenOptions = {
+  brandNewNote?: boolean; operationId?: string; resent?: boolean;
+  isFileAway?: (relativePath?: string) => boolean; moveToFreeName?: (assignedPath: string) => Promise<string | undefined>;
 };
 
 /** The subset of RoomSyncSocket's wiring the CRDT lane needs - kept as a small structural interface
@@ -353,7 +389,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
    *  see `renameSession`. */
   private readonly pendingRename = new Map<
     string,
-    { resolve: (acked: { epoch: number; relativePath: string }) => void; reject: (error: Error) => void }
+    { resolve: (acked: AckedRename) => void; reject: (error: Error) => void; isSourceKnown?: () => boolean }
   >();
   /** Requests for the relay's whole document at a path that this device does not have open; see `requestDocument`. */
   private readonly pendingDocuments = new Map<
@@ -1006,7 +1042,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
   async ensureSession(
     roomId: string,
     relativePath: string,
-    options: { brandNewNote?: boolean; operationId?: string; resent?: boolean } = {}
+    options: OpenOptions = {}
   ): Promise<CrdtSession> {
     if (!this.deps.isRoomCrdtEnabled(roomId) || !isCrdtEligiblePath(relativePath)) {
       throw new Error(`ensureSession called for a non-CRDT target: ${roomId}/${relativePath}`);
@@ -1037,7 +1073,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     if (inFlight) {
       return inFlight;
     }
-    const opening = this.openSession(roomId, relativePath, key, generation, options.brandNewNote === true, options.operationId, options.resent).finally(() => {
+    const opening = this.openSession(roomId, relativePath, key, generation, options).finally(() => {
       if (this.pendingSessionOpen.get(key) === opening) this.pendingSessionOpen.delete(key);
     });
     this.pendingSessionOpen.set(key, opening);
@@ -1088,7 +1124,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     roomId: string,
     oldRelativePath: string,
     newRelativePath: string,
-    options: { operationId?: string; resent?: boolean } = {}
+    options: RenameOptions = {}
   ): Promise<{ relativePath: string; movedOn?: boolean }> {
     // Serialized per room, because Obsidian emits one rename event per *commit* of an inline title
     // edit - retitling a note in several steps ("Untitled" -> "a" -> "ab" -> "abc") fires a chain of
@@ -1122,7 +1158,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
       .catch(() => undefined)
       .then(() => {
         assertCurrent();
-        return this.performRename(roomId, oldRelativePath, newRelativePath, assertCurrent, options.operationId, options.resent);
+        return this.performRename(roomId, oldRelativePath, newRelativePath, assertCurrent, options);
       })
       .finally(() => {
         this.pendingRenameTargets.delete(destinationKey);
@@ -1139,8 +1175,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     oldRelativePath: string,
     newRelativePath: string,
     assertCurrent: () => void,
-    operationId?: string,
-    resent = false
+    { operationId, resent = false, isSourceKnown }: RenameOptions
   ): Promise<{ relativePath: string; movedOn?: boolean }> {
     // A brand-new note renamed immediately ("Untitled" created, then retitled a keystroke later) has
     // its `crdt_create` for the OLD path still in flight at this point. Renaming ahead of it made the
@@ -1155,7 +1190,9 @@ export class CrdtSessionManager implements CrdtWsBridge {
     }
     assertCurrent();
     const isChecked = !this.deps.renamesAreChecked || this.isRenameChecked(roomId, oldRelativePath);
-    const acked = await this.requestRename(roomId, oldRelativePath, newRelativePath, operationId);
+    // Sent by name, the rename would move whatever note has it by now.
+    if (!isChecked && !resent && isSourceKnown?.() === false) throw anotherNoteError();
+    const acked = await this.requestRename(roomId, oldRelativePath, newRelativePath, operationId, isSourceKnown);
     assertCurrent();
     if (!isChecked) await this.verifyRenamedNote(roomId, oldRelativePath, acked, resent, assertCurrent);
     const identity = this.deps.noteIdentity?.(roomId, oldRelativePath) ?? this.deps.noteIdentity?.(roomId, acked.relativePath);
@@ -1180,50 +1217,51 @@ export class CrdtSessionManager implements CrdtWsBridge {
 
   /**
    * A relay that does not check renames moves whatever note has the old name when the request arrives, and a teammate
-   * can have given that name to another note a moment before. Compares the note that was moved with this device's
-   * document before the two can join. Another note gets its name back, and the rename fails as it does on a relay that
-   * checks: this device's note is no longer there.
+   * can have given that name to another note a moment before. The note that was moved is therefore compared with this
+   * device's document, before the two can join. Without anything to compare, it is another note if the relay told, before
+   * it answered, that this device's note had left the name.
+   *
+   * Another note keeps the name it got: asked to undo that by name, the relay could move a third note. The rename fails
+   * as it does on a relay that checks, because this device's note is no longer there.
    */
   private async verifyRenamedNote(
-    roomId: string, oldRelativePath: string, acked: { epoch: number; relativePath: string }, resent: boolean, assertCurrent: () => void
+    roomId: string, oldRelativePath: string, acked: AckedRename, resent: boolean, assertCurrent: () => void
   ): Promise<void> {
-    if (resent) {
-      // The answer can be about an earlier attempt, and the note under that name another one by now. It is compared when
-      // the document opens there, and stays where it is.
-      this.doubtedKeys.add(sessionKey(roomId, acked.relativePath));
-      return;
-    }
+    const doubt = () => { this.doubtedKeys.add(sessionKey(roomId, acked.relativePath)); };
+    // The answer can be about an earlier attempt, and the note under that name another one by now. It is compared when
+    // the document opens there.
+    if (resent) return doubt();
     const relayState = await this.requestDocument(roomId, acked.relativePath, acked.epoch);
     assertCurrent();
-    if (!relayState) {
-      this.doubtedKeys.add(sessionKey(roomId, acked.relativePath));
-      return;
-    }
-    const session = this.sessions.get(sessionKey(roomId, oldRelativePath));
-    let isAnother: boolean;
-    if (session) {
-      isAnother = isAnotherNote(session.doc, relayState, session.createdHere === true && !session.sentSinceConnect);
-    } else {
-      const saved = await this.withCacheAccess(roomId, () => this.deps.docStore.load(roomId, oldRelativePath, acked.epoch));
-      assertCurrent();
-      if (!saved) return;
-      const doc = new Y.Doc();
-      try {
-        Y.applyUpdate(doc, saved, HYDRATE_ORIGIN);
-        isAnother = isAnotherNote(doc, relayState, false);
-      } finally {
-        doc.destroy();
-      }
-    }
-    if (!isAnother) return;
-    try {
-      await this.requestRename(roomId, acked.relativePath, oldRelativePath);
-    } catch (error) {
-      // Its name can be taken again by now. The note then keeps the name it got, with all of its text.
-      console.warn(`Vault Rooms: could not give "${oldRelativePath}" its name back`, error);
-    }
+    if (!relayState) return doubt();
+    const result = await this.compareWithRelay(roomId, oldRelativePath, acked, relayState);
     assertCurrent();
-    throw new CrdtRejectedError("NOT_FOUND", "Another note has this name now.");
+    if (result === "same") return;
+    if (result === "unknown" && !acked.noteLeft) {
+      // The relay still has the text that this device got from it, so there is nothing that could mix.
+      const isUnchanged = await this.isTrackedText(roomId, oldRelativePath, textOf(relayState));
+      assertCurrent();
+      return isUnchanged ? undefined : doubt();
+    }
+    this.deps.onAnotherNoteRenamed?.(roomId, oldRelativePath, acked.relativePath);
+    throw anotherNoteError();
+  }
+
+  /** Compares the relay's document with the open or saved one that this device has under `relativePath`. */
+  private async compareWithRelay(
+    roomId: string, relativePath: string, { epoch, noteLeft }: AckedRename, relayState: Uint8Array
+  ): Promise<ReturnType<typeof compareNotes>> {
+    const session = this.sessions.get(sessionKey(roomId, relativePath));
+    if (session) return compareNotes(session.doc, relayState, session.createdHere === true && !session.sentSinceConnect && !noteLeft);
+    const saved = await this.withCacheAccess(roomId, () => this.deps.docStore.load(roomId, relativePath, epoch));
+    if (!saved) return "unknown";
+    const doc = new Y.Doc();
+    try {
+      Y.applyUpdate(doc, saved, HYDRATE_ORIGIN);
+      return compareNotes(doc, relayState, false);
+    } finally {
+      doc.destroy();
+    }
   }
 
   /** The relay's whole document at this path, without opening it here. Undefined when the relay has none there. */
@@ -1284,12 +1322,13 @@ export class CrdtSessionManager implements CrdtWsBridge {
     roomId: string,
     oldRelativePath: string,
     relativePath: string,
-    operationId?: string
-  ): Promise<{ epoch: number; relativePath: string }> {
+    operationId?: string,
+    isSourceKnown?: () => boolean
+  ): Promise<AckedRename> {
     const requestId = this.createRequestId();
     const fileIdentity = this.renameIdentity(roomId, oldRelativePath);
     return new Promise((resolve, reject) => {
-      this.pendingRename.set(requestId, { resolve, reject });
+      this.pendingRename.set(requestId, { resolve, reject, isSourceKnown });
       // A dropped send never produces a reply, so waiting on one would hang this promise - and with it the
       // room's rename chain and every later ensureSession for the destination path.
       if (this.deps.send({ type: "crdt_rename", requestId, operationId, roomId, oldRelativePath, relativePath, ...(fileIdentity && { fileIdentity }) }) === false) {
@@ -1313,23 +1352,31 @@ export class CrdtSessionManager implements CrdtWsBridge {
       if (this.pendingSessionOpen.has(key) && !this.sessions.has(key)) this.invalidateOpen(key);
     }
     const newKey = sessionKey(roomId, newRelativePath);
+    // Without a file under the new name the document writes one. There is none left to compare it with first.
+    const writeAnew = () => {
+      const session = this.sessions.get(newKey);
+      if (!session) return;
+      session.diskText = session.baseText = undefined;
+      session.unsettled = false;
+    };
     this.movingFiles.add(newKey);
     try {
       await this.rekeyLocalState(roomId, oldRelativePath, newRelativePath, epoch);
       for (let attempt = 0; ; attempt++) {
         try {
-          // The user can have created a file under the new name a moment ago.
-          await this.deps.renameDiskFile(roomId, oldRelativePath, newRelativePath, true);
+          // The user can have created a file under the new name a moment ago. Nothing was queued for the old one when
+          // this began, so with something queued the user has moved the note's file, and another one can be there.
+          await this.deps.renameDiskFile(roomId, oldRelativePath, newRelativePath, {
+            replaces: true, isCurrent: () => this.deps.isPathProtectedByJournal?.(roomId, oldRelativePath) !== true
+          });
           // The user can have renamed or deleted the file in the meantime.
-          const session = this.sessions.get(newKey);
-          if (session && await this.deps.readDiskText(roomId, newRelativePath) === null) session.diskText = session.baseText = undefined;
+          if (this.sessions.has(newKey) && await this.deps.readDiskText(roomId, newRelativePath) === null) writeAnew();
           break;
         } catch (error) {
           const delay = RENAME_RETRY_DELAYS_MS[attempt];
           if (delay === undefined || this.disposed) {
-            // The new name has no file, so the document writes one. The old file stays where it is.
-            const session = this.sessions.get(newKey);
-            if (session) session.diskText = session.baseText = undefined;
+            // The old file stays where it is.
+            writeAnew();
             throw error;
           }
           await new Promise<void>((resolve) => this.schedule(resolve, delay));
@@ -1435,20 +1482,18 @@ export class CrdtSessionManager implements CrdtWsBridge {
     requestedPath: string,
     requestedKey: string,
     requestedGeneration: number,
-    brandNewNote: boolean,
-    operationId?: string,
-    resent = false
+    options: OpenOptions
   ): Promise<CrdtSession> {
-    const created = await this.ensureEpoch(roomId, requestedPath, brandNewNote, operationId);
-    if (resent && created.fileId && this.hasMovedOn(roomId, { fileId: created.fileId, epoch: created.epoch }, created.relativePath)) {
+    const created = await this.ensureEpoch(roomId, requestedPath, options.brandNewNote === true, options.operationId);
+    if (options.resent && created.fileId && this.hasMovedOn(roomId, { fileId: created.fileId, epoch: created.epoch }, created.relativePath)) {
       if (!this.sessions.has(sessionKey(roomId, created.relativePath))) this.forgetKnownDocument(roomId, created.relativePath);
       throw noteMovedOnError();
     }
-    if (!created.documentCreatedNow) return this.openAtEpoch(created, roomId, requestedPath, requestedKey, requestedGeneration, resent);
+    if (!created.documentCreatedNow) return this.openAtEpoch(created, roomId, requestedPath, requestedKey, requestedGeneration, options);
     const key = sessionKey(roomId, created.relativePath);
     this.creatingKeys.add(key);
     try {
-      return await this.openAtEpoch(created, roomId, requestedPath, requestedKey, requestedGeneration, resent);
+      return await this.openAtEpoch(created, roomId, requestedPath, requestedKey, requestedGeneration, options);
     } finally {
       this.creatingKeys.delete(key);
     }
@@ -1460,7 +1505,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     requestedPath: string,
     requestedKey: string,
     requestedGeneration: number,
-    resent: boolean
+    { resent = false, isFileAway = () => false, moveToFreeName }: OpenOptions
   ): Promise<CrdtSession> {
     this.assertOpenCurrent(roomId, requestedPath, requestedKey, requestedGeneration);
     const epoch = created.epoch;
@@ -1470,18 +1515,31 @@ export class CrdtSessionManager implements CrdtWsBridge {
     this.assertOpenCurrent(roomId, relativePath, key, assignedGeneration);
     // Case/normalization aliases still name this document. The vault rename journal owns any
     // pending spelling change; an editor opening the alias must not move the file back.
+    let isAway = false;
     if (key !== requestedKey) {
       // Name collision: someone else already owns this path, so the server gave *this* note its own
       // disambiguated one. Move the local vault file to match before opening the session, so the
       // file the user is looking at and the document being synced are the same thing. Everything
       // below then proceeds entirely under the assigned path.
-      if (resent && await this.deps.readDiskText(roomId, requestedPath) !== null && await this.deps.readDiskText(roomId, relativePath) !== null) {
+      // Already sent once, the note can have been downloaded under its new name. A file with something queued is another
+      // one, but a relay that does not check renames would leave this note waiting for its free name.
+      const isAnotherFile = this.deps.renamesAreChecked?.() !== false && this.deps.isPathProtectedByJournal?.(roomId, relativePath) === true;
+      if (resent && !isAnotherFile &&
+          (isFileAway() || await this.deps.readDiskText(roomId, requestedPath) !== null) && await this.deps.readDiskText(roomId, relativePath) !== null) {
         throw noteMovedOnError();
       }
-      await this.deps.renameDiskFile(roomId, requestedPath, relativePath);
+      const isCurrent = () => !isFileAway();
+      let newPath: string | undefined;
+      if (isCurrent() && await this.deps.renameDiskFile(roomId, requestedPath, relativePath, { isCurrent })) newPath = relativePath;
+      // Whatever has the assigned name now is another file. The queued rename of the note's own one goes on from there.
+      else isAway = true;
+      if (isAway && isCurrent() && await this.deps.readDiskText(roomId, requestedPath) !== null) {
+        newPath = await moveToFreeName?.(relativePath);
+        if (!newPath && isCurrent()) throw new Error(`"${requestedPath}" could not get the name "${relativePath}", because another file has it.`);
+      }
       this.assertOpenCurrent(roomId, requestedPath, requestedKey, requestedGeneration);
       this.assertOpenCurrent(roomId, relativePath, key, assignedGeneration);
-      this.deps.onPathReassigned?.(roomId, requestedPath, relativePath);
+      if (newPath) this.deps.onPathReassigned?.(roomId, requestedPath, newPath);
     }
     const existing = this.sessions.get(key);
     if (existing && existing.epoch === epoch) {
@@ -1510,7 +1568,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     const persisted = await this.withCacheAccess(roomId, () => this.deps.docStore.load(roomId, relativePath, epoch));
     this.assertOpenCurrent(roomId, requestedPath, requestedKey, requestedGeneration);
     this.assertOpenCurrent(roomId, relativePath, key, assignedGeneration);
-    const diskText = await this.deps.readDiskText(roomId, relativePath);
+    const diskText = isAway || isFileAway(relativePath) ? null : await this.deps.readDiskText(roomId, relativePath);
     if (!persisted && !created.documentCreatedNow && diskText !== null) {
       // Step 2 can materialize the server document before reconciliation reads disk again.
       await this.deps.preserveUncachedDiskText?.(roomId, relativePath, diskText);
@@ -1625,7 +1683,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
     doc.on("update", session.updateHandler);
 
     this.startHandshake(session);
-    this.deps.onSessionOpened?.(session.roomId, session.relativePath);
+    // An editor that shows another file with this name must not attach.
+    if (!isAway && !isFileAway(relativePath)) this.deps.onSessionOpened?.(session.roomId, session.relativePath);
     return session;
   }
 
@@ -1912,10 +1971,11 @@ export class CrdtSessionManager implements CrdtWsBridge {
       for (const key of [...keys]) if (key.startsWith(`${roomId}\0`)) keys.delete(key);
     }
     const kept = new Set(keepPaths.map((path) => sessionKey(roomId, path)));
-    const materializing: Array<Promise<void> | undefined> = [];
+    const materializing: Array<Promise<void>> = [];
     for (const session of this.sessions.values()) {
       if (session.roomId === roomId) {
-        if (kept.has(sessionKey(roomId, session.relativePath))) materializing.push(this.materializeBeforeRetiring(session));
+        const writingFile = kept.has(sessionKey(roomId, session.relativePath)) ? this.materializeBeforeRetiring(session) : undefined;
+        if (writingFile) materializing.push(writingFile);
         this.deps.onSessionRetiring?.(roomId, session.relativePath);
         this.cancelSessionTimers(session);
       }
@@ -1959,10 +2019,10 @@ export class CrdtSessionManager implements CrdtWsBridge {
     for (const roomId of rooms) this.invalidateRoomOpens(roomId);
     for (const key of [...this.pendingSessionOpen.keys()]) this.invalidateOpen(key);
     for (const roomId of rooms) this.markUnconfirmed(roomId);
-    const materializing: Array<Promise<void> | undefined> = [];
+    const materializing: Array<Promise<void>> = [];
     const snapshots = [...this.sessions.values()].map((session) => {
       const writingFile = this.materializeBeforeRetiring(session);
-      materializing.push(writingFile);
+      if (writingFile) materializing.push(writingFile);
       this.deps.onSessionRetiring?.(session.roomId, session.relativePath);
       this.cancelSessionTimers(session);
       return { session, writingFile, revision: session.revision, state: Y.encodeStateAsUpdate(session.doc), retainPriorEpochs: this.isPathBlocked(session.roomId, session.relativePath) };
@@ -2075,7 +2135,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
           this.pendingRename.delete(message.requestId);
           // `message.relativePath` is the path the rename actually landed on, which differs from the
           // requested one when that name was already held by another live document.
-          pending.resolve({ epoch: message.epoch, relativePath: message.relativePath });
+          // Asked here, because a message that follows can be about the next note under the old name.
+          pending.resolve({ epoch: message.epoch, relativePath: message.relativePath, noteLeft: pending.isSourceKnown?.() === false });
         }
         return;
       }

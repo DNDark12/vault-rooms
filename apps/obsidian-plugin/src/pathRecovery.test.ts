@@ -18,7 +18,6 @@ function fixture(extension = "md") {
     readBinary: async (f: typeof file) => Uint8Array.from(Buffer.from(files.get(f.path)!, "base64")).buffer,
     process: async (f: typeof file, fn: (text: string) => string) => { files.set(f.path, fn(files.get(f.path)!)); },
     modifyBinary: async (f: typeof file, data: ArrayBuffer) => { files.set(f.path, Buffer.from(data).toString("base64")); },
-    trash: vi.fn(async (f: typeof file, _system: boolean) => { files.delete(f.path); folder.children.splice(folder.children.indexOf(f), 1); }),
     rename: vi.fn(async (f: typeof file, path: string) => {
       if (files.has(path)) throw new Error("Destination file already exists!");
       const oldPath = f.path;
@@ -32,11 +31,12 @@ function fixture(extension = "md") {
     create: vi.fn(async (path: string, data: string) => { if (files.has(path)) throw new Error("Destination exists"); const f = { path, extension }; folder.children.push(f); files.set(path, data); return f; }),
     createBinary: vi.fn(async (path: string, data: ArrayBuffer) => vault.create(path, Buffer.from(data).toString("base64")))
   };
-  const adapter = new ObsidianVaultAdapter({ registerEvent() {}, app: { vault, fileManager: { trashFile: async (f: typeof file) => { files.delete(f.path); folder.children.splice(folder.children.indexOf(f), 1); } } } } as unknown as Plugin);
+  const trashFile = vi.fn(async (f: typeof file) => { files.delete(f.path); folder.children.splice(folder.children.indexOf(f), 1); });
+  const adapter = new ObsidianVaultAdapter({ registerEvent() {}, app: { vault, fileManager: { trashFile } } } as unknown as Plugin);
   const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, pathCollisionKeys: [`note.${extension}`], files: {
     [`Note.${extension}`]: { serverVersion: 1, serverSha256: "old", localSha256: "old", dirty: true }
   } };
-  return { file, files, vault, adapter, room };
+  return { file, files, vault, trashFile, adapter, room };
 }
 
 describe("live whole-file replacement", () => {
@@ -52,7 +52,7 @@ describe("live whole-file replacement", () => {
     expect(changes).toHaveBeenCalledWith({ type: "create", path: "Room/user-choice.md" }, "user-choice.md");
   });
   it("trashes the unchanged binary backup without leaving a conflict file", async () => {
-    const { files, vault, adapter, room } = fixture("png");
+    const { files, trashFile, adapter, room } = fixture("png");
     const path = "Room/Note.png";
     const baseline = "AQID";
     const remote = "BAUG";
@@ -65,7 +65,7 @@ describe("live whole-file replacement", () => {
     }, "device");
 
     expect([...files]).toEqual([[path, remote]]);
-    expect(vault.trash).toHaveBeenCalledWith(expect.objectContaining({ path: expect.stringContaining("(conflict ") }), true);
+    expect(trashFile).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: expect.stringContaining("(conflict ") }));
   });
 
   it.each(["png", "txt"])("puts a %s file back when its replacement cannot be created", async (extension) => {

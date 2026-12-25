@@ -91,10 +91,10 @@ function createHarness(overrides: Partial<CrdtSessionManagerDeps> = {}, docStore
       renames.push({ roomId, oldRelativePath, newRelativePath });
       const key = `${roomId}/${oldRelativePath}`;
       const content = disk.get(key);
-      if (content !== undefined) {
-        disk.delete(key);
-        disk.set(`${roomId}/${newRelativePath}`, content);
-      }
+      if (content === undefined) return false;
+      disk.delete(key);
+      disk.set(`${roomId}/${newRelativePath}`, content);
+      return true;
     },
     createRequestId: () => `req_${++counter}`,
     ...overrides
@@ -427,6 +427,73 @@ describe("CrdtSessionManager - first create", () => {
   // name, so two devices creating one collide constantly. The first creator keeps the name; this
   // device is told its note was filed under a different path, and must move its local file to match
   // so the file the user sees and the document being synced are the same thing.
+  it.each(["Untitled (B).md", "Untitled.md"])("leaves the file alone that took the name of a new note before the relay called it %s", async (assigned) => {
+    const onPathReassigned = vi.fn();
+    const harness = createHarness({ onPathReassigned });
+    harness.disk.set("room_1/Untitled.md", "mine\n");
+    let isAway = false;
+    const opening = harness.manager.ensureSession("room_1", "Untitled.md", { brandNewNote: true, isFileAway: () => isAway });
+    await vi.waitFor(() => expect(harness.sent.some((message) => message.type === "crdt_create")).toBe(true));
+    isAway = true;
+    harness.disk.set("room_1/Untitled.md", "another\n");
+    const { requestId } = harness.sent.find((message) => message.type === "crdt_create") as Extract<SyncClientMessage, { type: "crdt_create" }>;
+    await ack(harness, { type: "crdt_created", requestId, roomId: "room_1", relativePath: assigned, documentId: "file_1", epoch: 0, adopted: false });
+    const session = await opening;
+    expect([session.relativePath, session.ytext.toJSON()]).toEqual([assigned, ""]);
+    expect([...harness.disk]).toEqual([["room_1/Untitled.md", "another\n"]]);
+    expect(onPathReassigned).not.toHaveBeenCalled();
+  });
+
+  it("writes a note that a teammate renamed when its own file was renamed before the two were compared", async () => {
+    let queued = false;
+    const harness = createHarness({
+      isPathProtectedByJournal: (_roomId, relativePath) => queued && relativePath === "Old.md",
+      renameDiskFile: async (_roomId, _oldRelativePath, _newRelativePath, options) => {
+        harness.disk.set("room_1/Mine.md", harness.disk.get("room_1/Old.md")!);
+        harness.disk.set("room_1/Old.md", "another\n");
+        queued = true;
+        expect(options).toMatchObject({ replaces: true });
+        return options?.isCurrent?.() !== false;
+      }
+    });
+    harness.disk.set("room_1/Old.md", "");
+    harness.manager.registerKnownEpoch("room_1", "Old.md", 0);
+    await harness.manager.ensureSession("room_1", "Old.md");
+    await ack(harness, { type: "remote_crdt_rename", roomId: "room_1", oldRelativePath: "Old.md", relativePath: "New.md", epoch: 0, renamedBy: { userId: "u", displayName: "A" } });
+    const relay = new Y.Doc();
+    relay.getText("content").insert(0, "text\n");
+    const step1 = harness.sent.find((message) => message.type === "crdt_sync_step1" && message.relativePath === "New.md") as Extract<SyncClientMessage, { type: "crdt_sync_step1" }>;
+    await ack(harness, {
+      type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "New.md", epoch: 0, update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64")
+    });
+    await vi.waitFor(() => expect(harness.disk.get("room_1/New.md")).toBe("text\n"), 3_000);
+    expect([harness.disk.get("room_1/Old.md"), harness.disk.get("room_1/Mine.md")]).toEqual(["another\n", ""]);
+  });
+
+  it.each([true, false])("never opens a new note with the text of the file that has the name given to it (a free name: %s)", async (isFree) => {
+    const onPathReassigned = vi.fn();
+    const onSessionOpened = vi.fn();
+    const harness = createHarness({ onPathReassigned, onSessionOpened, renameDiskFile: async () => false });
+    harness.disk.set("room_1/Untitled.md", "mine\n");
+    harness.disk.set("room_1/Untitled (B).md", "another\n");
+    const moveToFreeName = vi.fn(async () => isFree ? "Untitled (B) 2.md" : undefined);
+    const opening = harness.manager.ensureSession("room_1", "Untitled.md", { brandNewNote: true, isFileAway: () => false, moveToFreeName });
+    const failure = opening.then(() => undefined, (error: Error) => error.message);
+    await vi.waitFor(() => expect(harness.sent.some((message) => message.type === "crdt_create")).toBe(true));
+    const { requestId } = harness.sent.find((message) => message.type === "crdt_create") as Extract<SyncClientMessage, { type: "crdt_create" }>;
+    await ack(harness, { type: "crdt_created", requestId, roomId: "room_1", relativePath: "Untitled (B).md", documentId: "file_1", epoch: 0, adopted: false });
+    if (isFree) {
+      expect((await opening).ytext.toJSON()).toBe("");
+      expect(onPathReassigned).toHaveBeenCalledExactlyOnceWith("room_1", "Untitled.md", "Untitled (B) 2.md");
+    } else {
+      expect(await failure).toMatch(/another file has it/);
+      expect(harness.manager.isSessionOpen("room_1", "Untitled (B).md")).toBe(false);
+    }
+    expect(moveToFreeName).toHaveBeenCalledExactlyOnceWith("Untitled (B).md");
+    // An editor that shows the other file would attach to this note.
+    expect(onSessionOpened).not.toHaveBeenCalled();
+  });
+
   it("adopts a server-assigned path when the requested name was already taken, moving the local file", async () => {
     const reassignments: Array<{ requested: string; assigned: string }> = [];
     const harness = createHarness({
@@ -2024,11 +2091,12 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
     type Sent<T extends SyncClientMessage["type"]> = Extract<SyncClientMessage, { type: T }>;
 
     /** Renames old.md to new.md up to the request for the note that the relay has moved. */
-    async function renamed({ sendText, ...options }: { resent?: boolean; sendText?: boolean } = {}) {
+    async function renamed({ sendText, text = "mine\n", ...options }: { resent?: boolean; sendText?: boolean; text?: string; isSourceKnown?: () => boolean } = {}) {
       const preserveRecoveredText = vi.fn(async () => undefined);
-      const harness = createHarness({ renamesAreChecked: () => false, preserveRecoveredText });
+      const onAnotherNoteRenamed = vi.fn();
+      const harness = createHarness({ renamesAreChecked: () => false, preserveRecoveredText, onAnotherNoteRenamed });
       const last = <T extends SyncClientMessage["type"]>(type: T) => harness.sent.filter((message) => message.type === type).at(-1) as Sent<T> | undefined;
-      harness.disk.set("room_1/old.md", "mine\n");
+      harness.disk.set("room_1/old.md", text);
       const session = await openFreshlyCreatedSession(harness, "room_1", "old.md");
       await finishHandshake(harness, session);
       if (sendText) session.ytext.insert(0, "typed\n");
@@ -2036,15 +2104,13 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
       const renaming = harness.manager.renameSession("room_1", "old.md", "new.md", options);
       renaming.catch(() => undefined);
       await vi.waitFor(() => expect(last("crdt_rename")).toBeDefined());
-      const acknowledge = () => ack(harness, {
-        type: "crdt_renamed", requestId: last("crdt_rename")!.requestId, roomId: "room_1",
-        oldRelativePath: last("crdt_rename")!.oldRelativePath, relativePath: last("crdt_rename")!.relativePath, epoch: 0
+      await ack(harness, {
+        type: "crdt_renamed", requestId: last("crdt_rename")!.requestId, roomId: "room_1", oldRelativePath: "old.md", relativePath: "new.md", epoch: 0
       } as SyncServerMessage);
-      await acknowledge();
       const answer = (doc: Y.Doc) => ack(harness, {
         type: "crdt_sync_step2", requestId: last("crdt_sync_step1")!.requestId, roomId: "room_1", relativePath: "new.md", epoch: 0, update: encode(doc)
       } as SyncServerMessage);
-      return { harness, session, renaming, last, acknowledge, answer, preserveRecoveredText };
+      return { harness, session, renaming, last, answer, preserveRecoveredText, onAnotherNoteRenamed };
     }
 
     it("moves the document once the relay's note turns out to be the same", async () => {
@@ -2057,8 +2123,8 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
       expect(harness.sent.filter((message) => message.type === "crdt_rename")).toHaveLength(1);
     });
 
-    it("gives another note its name back, also when an update of this note has reached it", async () => {
-      const { harness, session, renaming, last, acknowledge, answer } = await renamed();
+    it("leaves another note where it is, also when an update of this note has reached it", async () => {
+      const { harness, session, renaming, last, answer, onAnotherNoteRenamed } = await renamed();
       await vi.waitFor(() => expect(last("crdt_sync_step1")).toBeDefined());
       const other = written("theirs\n");
       // Typed after what the other note lacks, so it waits there without becoming text.
@@ -2067,9 +2133,10 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
       Y.applyUpdate(other, Y.encodeStateAsUpdate(session.doc, before));
       expect(other.getText("content").toJSON()).toBe("theirs\n");
       await answer(other);
-      await vi.waitFor(() => expect(last("crdt_rename")).toMatchObject({ oldRelativePath: "new.md", relativePath: "old.md" }));
-      await acknowledge();
       await expect(renaming).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(onAnotherNoteRenamed).toHaveBeenCalledExactlyOnceWith("room_1", "old.md", "new.md");
+      // Another rename, by name, could move a third note.
+      expect(harness.sent.filter((message) => message.type === "crdt_rename")).toHaveLength(1);
       expect(session.ytext.toJSON()).toBe("mine\ntyped\n");
       expect(harness.sent.some((message) => message.type === "crdt_update" && message.relativePath === "new.md")).toBe(false);
     });
@@ -2083,9 +2150,47 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
       const sent = await renamed({ sendText: true });
       await vi.waitFor(() => expect(sent.last("crdt_sync_step1")).toBeDefined());
       await sent.answer(new Y.Doc());
-      await vi.waitFor(() => expect(sent.last("crdt_rename")).toMatchObject({ oldRelativePath: "new.md", relativePath: "old.md" }));
-      await sent.acknowledge();
       await expect(sent.renaming).rejects.toMatchObject({ code: "NOT_FOUND" });
+    });
+
+    it.each(["same", "empty"])("lets the note itself decide when it had left its name before the answer (the relay's note: %s)", async (relayNote) => {
+      let calls = 0;
+      const { session, renaming, last, answer, onAnotherNoteRenamed } = await renamed({ isSourceKnown: () => calls++ === 0 });
+      await vi.waitFor(() => expect(last("crdt_sync_step1")).toBeDefined());
+      // The note can have come back to its name. One without text would count as this device's new note otherwise.
+      await answer(relayNote === "same" ? session.doc : new Y.Doc());
+      if (relayNote === "same") await expect(renaming).resolves.toEqual({ relativePath: "new.md" });
+      else await expect(renaming).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(onAnotherNoteRenamed).toHaveBeenCalledTimes(relayNote === "same" ? 0 : 1);
+    });
+
+    it("does not take another note for an empty one", async () => {
+      let calls = 0;
+      const { session, renaming, last, answer } = await renamed({ text: "", isSourceKnown: () => calls++ === 0 });
+      await vi.waitFor(() => expect(last("crdt_sync_step1")).toBeDefined());
+      await answer(written("theirs\n"));
+      await expect(renaming).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(session.ytext.toJSON()).toBe("");
+    });
+
+    it("is not sent once the note has left its name", async () => {
+      const harness = createHarness({ renamesAreChecked: () => false });
+      await expect(harness.manager.renameSession("room_1", "old.md", "new.md", { isSourceKnown: () => false })).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(harness.sent).toEqual([]);
+    });
+
+    it.each([["the text this device has", "known\n", false], ["other text", "theirs\n", true]])(
+      "leaves a note without a document here in doubt unless the relay has %s", async (_what, text, inDoubt) => {
+      const harness = createHarness({ renamesAreChecked: () => false, documentFileHash: () => createHash("sha256").update("known\n").digest("hex") });
+      harness.manager.registerKnownEpoch("room_1", "old.md", 0);
+      const find = <T extends SyncClientMessage["type"]>(type: T) => harness.sent.find((message) => message.type === type) as Sent<T> | undefined;
+      const renaming = harness.manager.renameSession("room_1", "old.md", "new.md");
+      await vi.waitFor(() => expect(find("crdt_rename")).toBeDefined());
+      await ack(harness, { type: "crdt_renamed", requestId: find("crdt_rename")!.requestId, roomId: "room_1", oldRelativePath: "old.md", relativePath: "new.md", epoch: 0 } as SyncServerMessage);
+      await vi.waitFor(() => expect(find("crdt_sync_step1")).toBeDefined());
+      await ack(harness, { type: "crdt_sync_step2", requestId: find("crdt_sync_step1")!.requestId, roomId: "room_1", relativePath: "new.md", epoch: 0, update: encode(written(text)) } as SyncServerMessage);
+      await expect(renaming).resolves.toEqual({ relativePath: "new.md" });
+      expect((harness.manager as unknown as { doubtedKeys: Set<string> }).doubtedKeys.size).toBe(inDoubt ? 1 : 0);
     });
 
     it("does not take a lost connection for a refusal", async () => {

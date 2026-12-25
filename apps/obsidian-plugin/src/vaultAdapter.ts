@@ -53,7 +53,7 @@ export class ObsidianVaultAdapter implements VaultAdapter {
 
   async trashRecoveredFile(path: string): Promise<void> {
     const file = this.resolvePath(normalizePath(path));
-    if (file && isFile(file)) await this.app.vault.trash(file, true);
+    if (file && isFile(file)) await this.app.fileManager.trashFile(file);
   }
 
   async readStrictUtf8(path: string): Promise<string> {
@@ -74,27 +74,31 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     await this.app.vault.createBinary(await this.ensureFolder(normalized), data);
   }
 
-  async rename(oldPath: string, newPath: string): Promise<void> {
+  async rename(oldPath: string, newPath: string, isCurrent?: () => boolean): Promise<boolean> {
     const normalizedOld = normalizePath(oldPath);
     const normalizedNew = normalizePath(newPath);
     const existing = this.resolvePath(normalizedOld);
     if (!existing) {
-      return;
+      return false;
     }
+    const startPath = existing.path;
     // Obsidian throws "Destination file already exists!" rather than reporting it, and that rejection
     // used to propagate all the way out of a remote-rename apply as an uncaught error. Treat an
     // already-occupied destination as nothing-to-do: the local vault, not this move, decides what
     // lives at that path, and the room's next reconciliation settles any real divergence.
     const destination = this.resolvePath(normalizedNew);
     if (destination && destination !== existing) {
-      return;
+      return false;
     }
     const destinationPath = await this.ensureFolder(normalizedNew);
-    if (existing.path === destinationPath) return;
+    // The user can have renamed the file meanwhile, and another one can have its name.
+    if (existing.path !== startPath || isCurrent?.() === false) return false;
+    if (existing.path === destinationPath) return true;
     // FileManager.renameFile (not Vault#rename) so backlinks get updated the same way they would
     // for a user-driven rename in Obsidian's own UI - this is applying someone else's rename, not
     // a raw file-system move.
     await this.app.fileManager.renameFile(existing, destinationPath);
+    return true;
   }
 
   async recoverFile(path: string, conflictCopyPath: string, replacement?: FileContent): Promise<void> {

@@ -52,11 +52,12 @@ class FakeVaultAdapter implements VaultAdapter {
     }
   }
 
-  async rename(oldPath: string, newPath: string): Promise<void> {
+  async rename(oldPath: string, newPath: string): Promise<boolean> {
     const content = this.files.get(oldPath);
-    if (content === undefined) return;
+    if (content === undefined) return false;
     this.files.delete(oldPath);
     this.files.set(newPath, content);
+    return true;
   }
 
   async exists(path: string): Promise<boolean> {
@@ -902,6 +903,27 @@ describe("RoomSyncSocket remote_file_change CRDT session gating", () => {
     // The journal still hears about it, so a delete it holds for that name can settle now.
     expect(onProtectedRemoteDelete).toHaveBeenCalledWith("room_1", "Board.md", false);
     expect(vault.files.get("Vault Rooms/demo/Projects Demo/Board.md")).toBe("local offline note");
+  });
+
+  it.each([
+    ["remembers the identity of a note whose rename waits", 3, { fileId: "file_1", epoch: 0 }],
+    ["does not take the identity of a later note under the same name", 4, undefined]
+  ])("%s", async (_title, version, expected) => {
+    const vault = new FakeVaultAdapter();
+    const room = createRoom();
+    room.files["Board.md"] = { serverVersion: 3, serverSha256: "s1", localSha256: "s1", dirty: false };
+    const socket = new RoomSyncSocket(createServer(), {
+      ...createDeps(),
+      getMountedRoom: () => room,
+      syncEngine: new VaultSyncEngine(vault, new FakeApi()),
+      isCrdtPathProtected: () => true
+    });
+    await (socket as unknown as { handleMessage: (raw: string) => Promise<void> }).handleMessage(JSON.stringify({
+      type: "room_snapshot", roomId: "room_1",
+      files: [{ relativePath: "Board.md", version, sha256: "s1", deleted: false, crdtEpoch: 0, fileIdentity: { fileId: "file_1", epoch: 0 } }]
+    }));
+    expect(room.files["Board.md"]!.fileIdentity).toEqual(expected);
+    expect(vault.files.size).toBe(0);
   });
 
   it("leaves a queued note of a blocked file type as it is when a peer renames it", async () => {

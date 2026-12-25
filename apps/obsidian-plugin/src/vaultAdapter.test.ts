@@ -93,6 +93,30 @@ describe("ObsidianVaultAdapter exact cache with portable children", () => {
     expect(vault.create).toHaveBeenCalledWith("Room/Café/new.md", "new");
   });
 
+  it.each(["the user renames the file", "the move is not wanted any more", "nothing"])("reports whether the file was moved when %s while a folder is created", async (change) => {
+    const { adapter, file, vault, renameFile } = fixture();
+    let isCurrent = true;
+    vault.createFolder.mockImplementation((async (path: string) => {
+      if (change.startsWith("the user")) {
+        // Another file takes the name.
+        file.path = "Room/Café/mine.md";
+        vault.getRoot().children[0]!.children[0]!.children.push({ path: "Room/Café/note.md", extension: "md" });
+      } else if (change !== "nothing") isCurrent = false;
+      return { path };
+    }) as never);
+    await expect(adapter.rename("Room/Café/note.md", "Room/New/note.md", () => isCurrent)).resolves.toBe(change === "nothing");
+    expect(renameFile).toHaveBeenCalledTimes(change === "nothing" ? 1 : 0);
+  });
+
+  it("reports that it moves nothing onto another file or from a missing one", async () => {
+    const { adapter, renameFile } = fixture();
+    const [folder] = adapter["app"].vault.getRoot().children[0]!["children" as never] as unknown as { children: unknown[] }[];
+    folder!.children.push({ path: "Room/Café/taken.md", extension: "md" });
+    await expect(adapter.rename("Room/Café/note.md", "Room/Café/taken.md")).resolves.toBe(false);
+    await expect(adapter.rename("Room/Café/missing.md", "Room/Café/new.md")).resolves.toBe(false);
+    expect(renameFile).not.toHaveBeenCalled();
+  });
+
   it("rejects ambiguous siblings even for an exact cache hit without choosing a winner", async () => {
     const { adapter, vault, renameFile, trashFile } = fixture(true);
     const path = "Room/Café/note.md";

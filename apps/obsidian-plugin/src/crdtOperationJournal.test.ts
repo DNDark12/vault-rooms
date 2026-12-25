@@ -232,10 +232,10 @@ describe("CrdtOperationJournal", () => {
       { operationId: "new_1", kind: "create", relativePath: "Offline.md", queuedAt: "2026-08-03T00:00:00.000Z", adoptIfExists: true },
       { operationId: "new_2", kind: "create", relativePath: "Fresh.md", queuedAt: "2026-08-03T00:00:01.000Z" }
     ];
-    const createOptions: Array<{ relativePath: string; options?: { adoptIfExists?: boolean } }> = [];
+    const createOptions: Array<{ relativePath: string; adoptIfExists?: boolean }> = [];
     const h = harness(recoveredRoom, {
       create: async (_roomId, relativePath, _operationId, options) => {
-        createOptions.push({ relativePath, ...(options ? { options } : {}) });
+        createOptions.push({ relativePath, adoptIfExists: options?.adoptIfExists });
         return { relativePath };
       }
     });
@@ -246,9 +246,28 @@ describe("CrdtOperationJournal", () => {
     await h.journal.drain("room_1");
 
     expect(createOptions).toEqual([
-      { relativePath: "Offline.md", options: { adoptIfExists: true } },
-      { relativePath: "Fresh.md" }
+      { relativePath: "Offline.md", adoptIfExists: true },
+      { relativePath: "Fresh.md", adoptIfExists: undefined }
     ]);
+  });
+
+  it.each(["renamed", "deleted"])("tells an open create once the file of the new note was %s", async (change) => {
+    const away: Array<boolean | undefined> = [];
+    const h = harness(room(), {
+      create: async (_roomId, relativePath, _operationId, options) => {
+        away.push(options?.isFileAway?.());
+        if (change === "deleted") await h.journal.recordDelete("room_1", relativePath);
+        else await h.journal.recordRename("room_1", relativePath, "Moved.md");
+        away.push(options?.isFileAway?.());
+        return { relativePath };
+      }
+    });
+    h.existingPaths.add("New.md");
+    h.existingPaths.add("Moved.md");
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.recordCreate("room_1", "New.md");
+    await h.journal.drain("room_1");
+    expect(away).toEqual([false, true]);
   });
 
   it("resolves the same create payload if live editing was disabled before replay", async () => {
@@ -674,6 +693,50 @@ describe("CrdtOperationJournal", () => {
     // Otherwise a teammate's rename took the note away first, and the old name may be another note's.
     expect(rename).toHaveBeenCalledTimes(known ? 1 : 0);
     expect(onRenameHeld).toHaveBeenCalledTimes(known ? 0 : 1);
+  });
+
+  it.each([true, false])("asks a relay that checks renames for a missing identity instead of renaming by name (told: %s)", async (told) => {
+    const rename = vi.fn(async (_roomId: string, _oldRelativePath: string, relativePath: string) => ({ relativePath }));
+    const onRenameHeld = vi.fn();
+    const onNameReleased = vi.fn();
+    const releaseRenamedNote = vi.fn(async () => undefined);
+    let isIdentified = false;
+    // The last snapshot is older than the note.
+    let isNameShared = false;
+    const h = harness(room(), { rename, onRenameHeld, onNameReleased, releaseRenamedNote, renamesAreChecked: () => true, isRenameChecked: () => isIdentified, isNameShared: () => isNameShared });
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    h.existingPaths.add("New.md");
+    await h.journal.recordRename("room_1", "Old.md", "New.md");
+    await h.journal.drain("room_1");
+    h.journal.resume("room_1");
+    await h.journal.drain("room_1");
+    expect(onNameReleased).toHaveBeenCalledOnce();
+    expect([rename, onRenameHeld, releaseRenamedNote].map((call) => call.mock.calls.length)).toEqual([0, 0, 0]);
+
+    isIdentified = told;
+    isNameShared = true;
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect([rename, onRenameHeld, releaseRenamedNote].map((call) => call.mock.calls.length)).toEqual(told ? [1, 0, 0] : [0, 1, 0]);
+  });
+
+  it("does not send a rename whose note left its name while the attempt was saved", async () => {
+    const state = room();
+    const rename = vi.fn(async (_roomId: string, _oldRelativePath: string, relativePath: string) => ({ relativePath }));
+    let leave = () => undefined as void;
+    const h = harness(state, { rename, releaseRenamedNote: async () => undefined, isRenameChecked: () => false, isNameShared: () => true, persist: async () => {
+      if (state.pendingCrdtOperations?.[0]?.attemptedAt) leave();
+    } });
+    leave = () => h.journal.noteRemoteDelete("room_1", "Old.md");
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    h.existingPaths.add("New.md");
+    await h.journal.recordRename("room_1", "Old.md", "New.md");
+    await h.journal.drain("room_1");
+    expect(rename).not.toHaveBeenCalled();
+    expect(state.pendingCrdtOperations).toMatchObject([{ kind: "rename", relativePath: "New.md" }]);
+    expect(state.pendingCrdtOperations![0]!.attemptedAt).toBeUndefined();
   });
 
   it("holds only a note that can be the one it asked the relay to create", async () => {

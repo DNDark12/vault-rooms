@@ -134,14 +134,15 @@ class FakeVaultAdapter implements VaultAdapter {
     this.files.delete(this.actualPath(path));
     this.listener?.({ type: "delete", path });
   }
-  async rename(oldPath: string, newPath: string): Promise<void> {
+  async rename(oldPath: string, newPath: string, isCurrent?: () => boolean): Promise<boolean> {
     const content = this.files.get(this.actualPath(oldPath));
-    if (content === undefined) return;
+    if (content === undefined || isCurrent?.() === false) return false;
     // Like the plugin's adapter, never replaces another file.
-    if (this.actualPath(newPath) !== this.actualPath(oldPath) && this.files.has(this.actualPath(newPath))) return;
+    if (this.actualPath(newPath) !== this.actualPath(oldPath) && this.files.has(this.actualPath(newPath))) return false;
     this.files.delete(this.actualPath(oldPath));
     this.files.set(newPath, content);
     this.listener?.({ type: "rename", path: newPath, oldPath });
+    return true;
   }
   async exists(path: string): Promise<boolean> {
     return this.files.has(this.actualPath(path));
@@ -246,6 +247,8 @@ export type Device = {
   refusedNames: string[];
   /** New names of the queued renames that wait because the relay cannot check which note they move. */
   heldRenames: string[];
+  /** Notes of someone else that a rename of this device moved, as "old -> new". */
+  misplacedNotes: string[];
   /** Codes of the errors that sending a local delete ended with. */
   pushErrors: string[];
   serverPaths: () => Promise<string[]>;
@@ -312,6 +315,7 @@ export function buildDevice(input: {
   const docStore = new CrdtDocStore(docAdapter as unknown as DataAdapter, `crdt-${input.name}`);
   const refusedNames: string[] = [];
   const heldRenames: string[] = [];
+  const misplacedNotes: string[] = [];
   let journal: CrdtOperationJournal;
   const crdt: CrdtSessionManager = new CrdtSessionManager({
     send: (message) => {
@@ -326,12 +330,13 @@ export function buildDevice(input: {
       vault.files.set(`${MOUNT}/${relativePath}`, text);
     },
     writeDiskTextIfUnchanged: (_roomId, relativePath, expected, text) => vault.writeTextIfUnchanged(`${MOUNT}/${relativePath}`, expected, text),
-    renameDiskFile: async (_roomId, oldRelativePath, newRelativePath, replaces) => {
+    renameDiskFile: async (_roomId, oldRelativePath, newRelativePath, { replaces, isCurrent } = {}) => {
+      if (isCurrent?.() === false) return false;
       if (replaces && portablePathKey(oldRelativePath) !== portablePathKey(newRelativePath) &&
           await vault.exists(`${MOUNT}/${oldRelativePath}`) && await vault.exists(`${MOUNT}/${newRelativePath}`)) {
         await syncEngine.keepFileInTheWay(room, newRelativePath, server.deviceName);
       }
-      await vault.rename(`${MOUNT}/${oldRelativePath}`, `${MOUNT}/${newRelativePath}`);
+      return vault.rename(`${MOUNT}/${oldRelativePath}`, `${MOUNT}/${newRelativePath}`, isCurrent);
     },
     isPathProtectedByJournal: (roomId, relativePath) => journal?.isPathProtected(roomId, relativePath) ?? false,
     preserveUncachedDiskText: async (_roomId, relativePath, text) => {
@@ -347,6 +352,7 @@ export function buildDevice(input: {
     documentFileHash: (_roomId, relativePath) => getMountedFileEntry(room, relativePath)?.[1]?.documentFileSha256,
     noteIdentity: (_roomId, relativePath) => sharedNoteIdentity(room, relativePath),
     renamesAreChecked: () => socket.supportsGuardedRenames(),
+    onAnotherNoteRenamed: (_roomId, oldRelativePath, relativePath) => { misplacedNotes.push(`${oldRelativePath} -> ${relativePath}`); },
     isNoteFileAway: (_roomId, relativePath) => isNoteFileAway(room, relativePath),
     isLocalDeletePending: (_roomId, relativePath) => getMountedFileEntry(room, relativePath)?.[1].localDeleted === true,
     onNoteRenamed: (_roomId, oldRelativePath, relativePath) => { moveNoteTracking(room, oldRelativePath, relativePath); },
@@ -384,9 +390,11 @@ export function buildDevice(input: {
     canReplay: (candidate) => !candidate.unmounted && candidate.crdtEnabled === true && candidate.canPushLocalEdits === true,
     pathExists: async (_roomId, relativePath) => vault.files.has(`${MOUNT}/${relativePath}`),
     create: async (roomId, relativePath, operationId, options) => {
-      const session = await crdt.ensureSession(roomId, relativePath, { brandNewNote: true, operationId, resent: options?.resent });
+      const session = await crdt.ensureSession(roomId, relativePath, { ...options, brandNewNote: true, operationId });
       return { relativePath: session.relativePath };
     },
+    moveFile: (_roomId, relativePath, newRelativePath, isCurrent) =>
+      vault.rename(`${MOUNT}/${relativePath}`, `${MOUNT}/${newRelativePath}`, isCurrent),
     rename: (roomId, oldRelativePath, relativePath, operationId, options) =>
       crdt.renameSession(roomId, oldRelativePath, relativePath, { operationId, ...options }),
     resolveCreate: (roomId, relativePath, operationId) =>
@@ -396,6 +404,7 @@ export function buildDevice(input: {
     hasNoteMovedOn: (roomId, relativePath) => crdt.hasNoteMovedOn(roomId, relativePath),
     isNoteReplaced: (roomId, relativePath, renamedTo) => crdt.isNoteReplaced(roomId, relativePath, renamedTo),
     isRenameChecked: (roomId, relativePath) => crdt.isRenameChecked(roomId, relativePath),
+    renamesAreChecked: () => socket.supportsGuardedRenames(),
     isNameShared: (roomId, relativePath) => crdt.isNameShared(roomId, relativePath),
     isNoteKnown: (roomId, relativePath) => getMountedFileEntry(room, relativePath) !== undefined || crdt.hasKnownDocument(roomId, relativePath),
     onRenameHeld: (_roomId, operation) => { heldRenames.push(operation.relativePath); },
@@ -755,6 +764,7 @@ export function buildDevice(input: {
     pendingOperationIds: () => (room.pendingCrdtOperations ?? []).map((operation) => operation.operationId),
     refusedNames,
     heldRenames,
+    misplacedNotes,
     pushErrors,
     serverPaths: async () => (await api.listFiles(room.roomId)).files
       .filter((file) => !file.deleted)
@@ -870,8 +880,8 @@ export function withoutRenameChecks(): () => void {
   return () => { JSON.parse = parse; };
 }
 
-/** Relays up to 0.2.9 send no file identities, and no baseline for a created note. Drops them from everything received;
- *  returns the undo. */
+/** Relays up to 0.2.9 send no file identities, and no baseline for a created note, so they cannot check renames either.
+ *  Drops all of it from everything received; returns the undo. */
 export function withoutFileIdentities(): () => void {
   const parse = JSON.parse;
   const strip = (value: unknown): void => {
@@ -880,8 +890,9 @@ export function withoutFileIdentities(): () => void {
     Object.values(value).forEach(strip);
   };
   JSON.parse = (text: string, reviver?: Parameters<typeof parse>[1]) => {
-    const value = parse(text, reviver) as { type?: string; baseline?: unknown } | null;
+    const value = parse(text, reviver) as { type?: string; baseline?: unknown; capabilities?: { guardedRenames?: unknown } } | null;
     strip(value);
+    if (value?.type === "hello_ok") delete value.capabilities?.guardedRenames;
     if (value?.type === "crdt_created") delete value.baseline;
     return value;
   };

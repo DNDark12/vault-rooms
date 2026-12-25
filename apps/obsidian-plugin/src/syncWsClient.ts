@@ -971,7 +971,11 @@ export class RoomSyncSocket {
           if (!isCurrent()) break;
         }
         if (this.deps.isCrdtPathProtected?.(roomId, file.relativePath)) {
-          if (!file.deleted) this.passOver(room, file);
+          if (!file.deleted) {
+            // A waiting rename needs the identity. The versions under a name only go up, also from one note to the next.
+            if (rememberSyncedFileIdentity(getMountedFileEntry(room, file.relativePath)?.[1], file)) changed = true;
+            this.passOver(room, file);
+          }
           continue;
         }
         if (file.deleted && this.isWaitingToFollow(room, file.relativePath, files)) continue;

@@ -42,7 +42,9 @@ class FakeVaultAdapter implements VaultAdapter {
   }
   async writeBinary(): Promise<void> {}
   async delete(): Promise<void> {}
-  async rename(): Promise<void> {}
+  async rename(): Promise<boolean> {
+    return true;
+  }
   async exists(): Promise<boolean> {
     return true;
   }

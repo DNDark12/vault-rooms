@@ -38,9 +38,10 @@ export class ByteVault implements VaultAdapter {
     this.afterDelete(path);
   }
 
-  async rename(oldPath: string, newPath: string): Promise<void> {
+  async rename(oldPath: string, newPath: string): Promise<boolean> {
     this.files.set(newPath, this.stored(oldPath));
     this.files.delete(oldPath);
+    return true;
   }
 
   async exists(path: string): Promise<boolean> {
