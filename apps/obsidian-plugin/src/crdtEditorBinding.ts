@@ -252,6 +252,7 @@ export class CrdtEditorController {
       return;
     }
     sessionManager.bindToEditor(target.roomId, target.relativePath);
+    sessionManager.takeTypedText(session, view.state.doc.toString());
     const undoManager = new Y.UndoManager(session.ytext);
     const presence = session.presence.attachView(view);
     current.presence = presence;

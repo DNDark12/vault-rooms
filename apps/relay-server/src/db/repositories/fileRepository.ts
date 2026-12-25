@@ -71,6 +71,8 @@ export type CrdtRenameInput = {
   actorDisplayName?: string;
   fileId?: string;
   resolveCollision?: boolean;
+  /** The note the client renamed. Not part of the receipt: a repeated operation gets its recorded result. */
+  fileIdentity?: FileIdentity;
 };
 
 export type CrdtCreateInput = {
@@ -479,6 +481,9 @@ export class RelayFileRepository {
     }
     if (existing.deleted_at) {
       throw new AppError("FILE_DELETED", "The file has been deleted.", 404);
+    }
+    if (input.fileIdentity && (existing.id !== input.fileIdentity.fileId || existing.crdt_epoch !== input.fileIdentity.epoch)) {
+      throw new AppError("NOT_FOUND", "Another note has this name now.", 404);
     }
     const targetPath = normalizeRelativePath(input.relativePath);
     if (targetPath !== existing.relative_path) assertPortablePath(targetPath);

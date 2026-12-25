@@ -21,7 +21,7 @@ import {
 import { certDerBase64UrlToPem } from "vault-rooms-relay/embedded-core";
 import type { ServerConnection } from "./settings.js";
 import type { MountedRoomState, RemoteFileContent } from "./syncClient.js";
-import { collisionRecoveryPaths, completePathRecovery, getMountedFileEntry, isReplacedNote, rememberSyncedFileIdentity, isMountedPathBlocked, isPendingCrdtText, isRoomBlockedFileType, pullRemoteFile, shouldDeferPendingCrdtText, updatePathCollisionKeys, VaultSyncEngine } from "./syncClient.js";
+import { collisionRecoveryPaths, completePathRecovery, getMountedFileEntry, isReplacedNote, rememberSyncedFileIdentity, isMountedPathBlocked, isPendingCrdtText, isRoomBlockedFileType, pullRemoteFile, sameFileIdentity, sharedNoteIdentity, shouldDeferPendingCrdtText, updatePathCollisionKeys, VaultSyncEngine } from "./syncClient.js";
 
 export type SyncConnectionState = "connected" | "connecting" | "offline";
 
@@ -57,8 +57,8 @@ export type RoomSyncSocketDeps = {
   onHelloOk?: () => void;
   /** Pending offline CRDT structural paths are not owned by snapshot CAS reconciliation. */
   isCrdtPathProtected?: (roomId: string, relativePath: string) => boolean;
-  /** A remote delete skipped because the path is protected. Must not block. */
-  onProtectedRemoteDelete?: (roomId: string, relativePath: string) => void;
+  /** A remote delete, or a rename to another name, skipped because the path is protected. Must not block. */
+  onProtectedRemoteDelete?: (roomId: string, relativePath: string, inSnapshot: boolean) => void;
   /** Fired after epoch registration and CAS reconciliation. Must stay synchronous/non-blocking:
    *  replay waits for later ACK frames, which this socket can only process after this handler returns. */
   onRoomSnapshotApplied?: (roomId: string, crdtOperationReceiptsSupported: boolean, files: RoomFileListEntry[]) => void;
@@ -109,6 +109,7 @@ export class RoomSyncSocket {
   private crdtOperationReceiptsSupported = false;
   private guardedJournalDeletes = false;
   private guardedMarkdownDeletes = false;
+  private guardedRenames = false;
 
   private readonly rawBinaryCapability: RawBinaryCapability;
   private rawBinaryGeneration: number;
@@ -118,7 +119,10 @@ export class RoomSyncSocket {
   private readonly stagedPulls = new Map<string, Map<string, StagedPull>>();
   /** Rooms whose snapshot was asked for because a revision was lost on the way, and has not arrived yet. */
   private readonly recoveringRooms = new Set<string>();
-  /** Per room, the names (as portable keys) that the last snapshot gave to another note than the one tracked here. */
+  /** Names that a delete, rename or revision was passed over for, because a queued operation of this device holds them. */
+  private readonly passedOverNames = new Map<string, Set<string>>();
+  /** Per room, the names (as portable keys) that the last snapshot gave to another note than the one tracked here,
+   *  each with the identity of the note tracked then. Once the tracking has moved on, the entry says nothing. */
   private readonly replacements = new Map<string, Map<string, FileIdentity>>();
   /** Per room, the paused names (as portable keys) that a snapshot has already been asked for because their file changed. */
   private readonly retriedPausedNames = new Map<string, Set<string>>();
@@ -138,6 +142,10 @@ export class RoomSyncSocket {
 
   supportsGuardedMarkdownDeletes(): boolean {
     return this.guardedMarkdownDeletes;
+  }
+
+  supportsGuardedRenames(): boolean {
+    return this.guardedRenames;
   }
 
   getState(): SyncConnectionState {
@@ -182,6 +190,7 @@ export class RoomSyncSocket {
     this.crdtOperationReceiptsSupported = false;
     this.guardedJournalDeletes = false;
     this.guardedMarkdownDeletes = false;
+    this.guardedRenames = false;
     this.resetRawBinary();
     this.setState("offline");
   }
@@ -191,6 +200,7 @@ export class RoomSyncSocket {
     this.rawBinaryNegotiated = false;
     this.stagedPulls.clear();
     this.recoveringRooms.clear();
+    this.passedOverNames.clear();
     this.retriedPausedNames.clear();
     this.rawBinaryGeneration = this.rawBinaryCapability.invalidate();
     return this.rawBinaryGeneration;
@@ -336,6 +346,7 @@ export class RoomSyncSocket {
       this.crdtOperationReceiptsSupported = false;
       this.guardedJournalDeletes = false;
       this.guardedMarkdownDeletes = false;
+      this.guardedRenames = false;
       // The negotiation died with the socket; raw transfer must stay off until the next hello_ok.
       this.resetRawBinary();
       // Announced here, not only from `setState`, because several paths below leave the state alone: the
@@ -454,6 +465,7 @@ export class RoomSyncSocket {
         this.crdtOperationReceiptsSupported = message.capabilities?.crdtOperationReceipts === true;
         this.guardedJournalDeletes = message.capabilities?.guardedJournalDeletes === true;
         this.guardedMarkdownDeletes = message.capabilities?.guardedMarkdownDeletes === true;
+        this.guardedRenames = message.capabilities?.guardedRenames === true;
         this.rawBinaryNegotiated = message.capabilities?.rawBinarySyncV1 === true;
         this.rawBinaryCapability.setFromHello(this.rawBinaryGeneration, {
           rawBinarySyncV1: this.rawBinaryNegotiated,
@@ -517,10 +529,13 @@ export class RoomSyncSocket {
             await this.deps.crdt?.handleRoomSnapshot(message.roomId, message.files, previousPaths);
           } finally {
             const replaced = message.files.filter((file) => !file.deleted && isReplacedNote(getMountedFileEntry(room, file.relativePath)?.[1], file));
-            this.replacements.set(message.roomId, new Map(replaced.map((file) => [portablePathKey(file.relativePath), file.fileIdentity!])));
+            this.replacements.set(message.roomId, new Map(replaced.map((file) =>
+              [portablePathKey(file.relativePath), getMountedFileEntry(room, file.relativePath)![1].fileIdentity!])));
             this.deps.crdt?.onRoomVerified?.(message.roomId, replaced.map((file) => file.relativePath));
           }
-          finished = await this.reconcileSnapshot(room, message.files, previousCollisions, isCurrent);
+          await this.followMissedRenames(room, message.files);
+          finished = isCurrent() && await this.reconcileSnapshot(room, message.files, previousCollisions, isCurrent);
+          if (finished) this.deps.crdt?.recoverMissingDocuments?.(message.roomId);
         });
         if (finished) this.deps.onRoomSnapshotApplied?.(message.roomId, this.crdtOperationReceiptsSupported, message.files);
         return;
@@ -554,7 +569,7 @@ export class RoomSyncSocket {
           const room = this.deps.getMountedRoom(message.roomId);
           if (!room || isMountedPathBlocked(room, message.relativePath)) return;
           if (this.deps.isCrdtPathProtected?.(message.roomId, message.relativePath)) {
-            this.deps.onProtectedRemoteDelete?.(message.roomId, message.relativePath);
+            this.leaveProtectedName(message.roomId, message.relativePath);
             return;
           }
           await this.deps.syncEngine.applyRemoteDelete(
@@ -675,6 +690,29 @@ export class RoomSyncSocket {
     this.refreshRoom(roomId);
   }
 
+  /** Asks for a fresh snapshot of the room, unless one is already on its way. */
+  requestSnapshot(roomId: string): void {
+    this.recoverLostFrame(roomId);
+  }
+
+  /** The relay has no note under an open document's name. Its rename may still be on the way, and a snapshot can
+   *  overtake it: follow the note to the name that the snapshot has it under. */
+  private async followMissedRenames(room: MountedRoomState, files: Extract<SyncServerMessage, { type: "room_snapshot" }>["files"]): Promise<void> {
+    for (const oldRelativePath of this.deps.crdt?.missingDocuments?.(room.roomId) ?? []) {
+      const identity = sharedNoteIdentity(room, oldRelativePath);
+      const file = identity && files.find((candidate) => !candidate.deleted && candidate.fileIdentity && sameFileIdentity(candidate.fileIdentity, identity));
+      if (!file || portablePathKey(file.relativePath) === portablePathKey(oldRelativePath)) continue;
+      try {
+        await this.applyRemoteRename({
+          type: "remote_crdt_rename", roomId: room.roomId, oldRelativePath, relativePath: file.relativePath, epoch: file.fileIdentity!.epoch,
+          renamedBy: { userId: "", displayName: "sync" }
+        }, true);
+      } catch (error) {
+        console.error(`Vault Rooms: could not follow the rename of "${oldRelativePath}"`, toError(error));
+      }
+    }
+  }
+
   /**
    * Asks for one more snapshot when the file of a paused name changed while the last snapshot downloaded it: the
    * live change that followed was ignored because of the pause. Each name counts once until a snapshot needs no
@@ -699,28 +737,80 @@ export class RoomSyncSocket {
     return () => generation === this.socketGeneration && socket === this.socket;
   }
 
-  private async applyRemoteRename(message: Extract<SyncServerMessage, { type: "remote_crdt_rename" }>): Promise<void> {
+  /** A note left a name that a queued operation of this device holds. The operation settles what happens here, but an
+   *  open document must not mix with the next note under that name. An operation that the relay had already carried out
+   *  settles nothing, so the name is looked at again afterwards. */
+  private leaveProtectedName(roomId: string, relativePath: string, inSnapshot = false): void {
+    this.isNameHeld(roomId, relativePath);
+    this.deps.crdt?.holdMissingDocument?.(roomId, relativePath);
+    this.deps.onProtectedRemoteDelete?.(roomId, relativePath, inSnapshot);
+  }
+
+  /** `identified`: the message was made from an identity in the snapshot that is being applied, so it is this device's
+   *  note that moved. That snapshot settles the rest, and asking for another one here would never end. */
+  private async applyRemoteRename(message: Extract<SyncServerMessage, { type: "remote_crdt_rename" }>, identified = false): Promise<void> {
     const { roomId, oldRelativePath, relativePath } = message;
     const room = this.deps.getMountedRoom(roomId);
-    if (!room || isMountedPathBlocked(room, oldRelativePath) || isMountedPathBlocked(room, relativePath) ||
-        this.deps.isCrdtPathProtected?.(roomId, oldRelativePath) || this.deps.isCrdtPathProtected?.(roomId, relativePath)) return;
+    if (!room || isMountedPathBlocked(room, oldRelativePath) || isMountedPathBlocked(room, relativePath)) return;
+    if (this.deps.isCrdtPathProtected?.(roomId, oldRelativePath)) {
+      this.leaveProtectedName(roomId, oldRelativePath, identified);
+      return;
+    }
+    if (this.isNameHeld(roomId, relativePath)) {
+      // The note has left its old name, though, and must not mix with the next note there.
+      this.deps.crdt?.holdMissingDocument?.(roomId, oldRelativePath);
+      return;
+    }
     if (isRoomBlockedFileType(room, oldRelativePath) || isRoomBlockedFileType(room, relativePath)) {
       // Files of a blocked type stay as they are. A snapshot handles the name whose type is still shared.
-      this.recoverLostFrame(roomId);
+      if (!identified) this.recoverLostFrame(roomId);
       return;
     }
     // Left at the old name, a queued note would be sent to whatever the relay has there next, or create it again.
     const queued = isPendingCrdtText(room, oldRelativePath) || isPendingCrdtText(room, relativePath);
     const rename = await this.deps.syncEngine.prepareRemoteRename?.(room, oldRelativePath, relativePath, message.renamedBy.displayName,
-      message.epoch, this.replacements.get(roomId)?.get(portablePathKey(oldRelativePath)));
+      message.epoch, identified ? undefined : this.replacements.get(roomId)?.get(portablePathKey(oldRelativePath)));
     if (rename?.applies === false) {
       // The renamed note was never downloaded here. A snapshot brings it and says what became of the old name.
-      this.recoverLostFrame(roomId);
+      if (!identified) this.recoverLostFrame(roomId);
     } else {
       await this.deps.crdt?.handleServerMessage(message);
+      // The user can have renamed or deleted the file in that moment. An open document writes it again by itself.
+      if (!rename?.moved && !this.deps.crdt?.isSessionOpen(roomId, relativePath) &&
+          await this.deps.syncEngine.forgetMissingFile?.(room, relativePath) && !identified) this.recoverLostFrame(roomId);
     }
     if (queued) this.deps.onApplied();
     if (rename?.moved) this.deps.onSavedDocumentQueued?.(roomId, rename.moved);
+  }
+
+  /** True when a queued operation of this device holds the name, so what the relay has there must wait. */
+  private isNameHeld(roomId: string, relativePath: string): boolean {
+    if (!this.deps.isCrdtPathProtected?.(roomId, relativePath)) return false;
+    const names = this.passedOverNames.get(roomId) ?? new Set<string>();
+    this.passedOverNames.set(roomId, names.add(relativePath));
+    return true;
+  }
+
+  /** Remembers a name that is held while the relay has a note there that this device does not have. */
+  private passOver(room: MountedRoomState, file: { relativePath: string; fileIdentity?: FileIdentity }): void {
+    const tracked = getMountedFileEntry(room, file.relativePath)?.[1];
+    if (!tracked || tracked.serverSha256 === null || isReplacedNote(tracked, file)) this.isNameHeld(room.roomId, file.relativePath);
+  }
+
+  /** Call when queued operations changed: asks again for what was passed over for a name that is free now. */
+  onQueuedOperationsChanged(): void {
+    for (const [roomId, names] of [...this.passedOverNames]) {
+      if ([...names].every((name) => this.deps.isCrdtPathProtected?.(roomId, name))) continue;
+      this.passedOverNames.delete(roomId);
+      this.recoverLostFrame(roomId);
+    }
+  }
+
+  /** True when the note this device has under the name is now, on the relay, under a name that a queued operation holds. */
+  private isWaitingToFollow(room: MountedRoomState, relativePath: string, files: Extract<SyncServerMessage, { type: "room_snapshot" }>["files"]): boolean {
+    const identity = sharedNoteIdentity(room, relativePath);
+    const file = identity && files.find((candidate) => !candidate.deleted && candidate.fileIdentity && sameFileIdentity(candidate.fileIdentity, identity));
+    return file !== undefined && portablePathKey(file.relativePath) !== portablePathKey(relativePath) && this.isNameHeld(room.roomId, file.relativePath);
   }
 
   /** True when snapshots and live changes must leave this path alone. */
@@ -735,7 +825,8 @@ export class RoomSyncSocket {
   private async applyRevision(roomId: string, remote: RemoteFileContent, author: string, crdtEpoch?: number): Promise<void> {
     this.supersedeStagedPull(roomId, remote.relativePath, remote.version);
     const room = this.deps.getMountedRoom(roomId);
-    if (!room || this.isPathOffLimits(room, remote.relativePath, remote)) return;
+    if (!room) return;
+    if (this.isPathOffLimits(room, remote.relativePath, remote)) return this.passOver(room, remote);
     // An open CRDT session owns the path; otherwise apply the materialized fallback.
     // Record the document's epoch BEFORE writing anything to disk. That write makes this
     // device's own vault watcher fire a local "create"/"modify", which calls ensureSession -
@@ -751,7 +842,15 @@ export class RoomSyncSocket {
     // that note's first download failed.
     if (this.deps.crdt?.isSessionOpen(roomId, remote.relativePath) && !(awaiting && isReplacedNote(tracked, remote))) {
       if (awaiting) return;
-      if (tracked && remote.fileIdentity && (isReplacedNote(tracked, remote) || (!tracked.fileIdentity && tracked.serverSha256 !== null && !tracked.localDeleted))) {
+      if (!tracked || (tracked.serverSha256 === null && !tracked.localDeleted && !tracked.dirty)) {
+        // The document came with a live update, so no download recorded its note. Without a record, deleting it here
+        // would never reach the relay.
+        room.files[getMountedFileEntry(room, remote.relativePath)?.[0] ?? remote.relativePath] = {
+          serverVersion: remote.version, serverSha256: remote.sha256, localSha256: null, dirty: false,
+          ...(remote.fileIdentity && { fileIdentity: remote.fileIdentity })
+        };
+        this.deps.onApplied();
+      } else if (remote.fileIdentity && (isReplacedNote(tracked, remote) || (!tracked.fileIdentity && tracked.serverSha256 !== null && !tracked.localDeleted))) {
         // The rename or delete that freed the name came first on this connection, so the document is this note's.
         tracked.fileIdentity = remote.fileIdentity;
         this.deps.onApplied();
@@ -860,6 +959,7 @@ export class RoomSyncSocket {
       (room.pathCollisionKeys ?? []).some((key) => !previousCollisions.has(key));
     const liveKeys = new Set(files.filter((file) => !file.deleted).map((file) => portablePathKey(file.relativePath)));
     const changedPausedKeys: string[] = [];
+    const missing = new Set((this.deps.crdt?.missingDocuments?.(roomId) ?? []).map(portablePathKey));
     for (const file of files) {
       if (!isCurrent()) break;
       if (file.deleted && liveKeys.has(portablePathKey(file.relativePath))) continue;
@@ -870,7 +970,11 @@ export class RoomSyncSocket {
           await this.deps.syncEngine.preserveRecoveredLocalFile(room, file, this.server.deviceName);
           if (!isCurrent()) break;
         }
-        if (this.deps.isCrdtPathProtected?.(roomId, file.relativePath)) continue;
+        if (this.deps.isCrdtPathProtected?.(roomId, file.relativePath)) {
+          if (!file.deleted) this.passOver(room, file);
+          continue;
+        }
+        if (file.deleted && this.isWaitingToFollow(room, file.relativePath, files)) continue;
         // An open document reconnects by itself unless its note was already queued.
         if (!recovering && (isPendingCrdtText(room, file.relativePath) || !this.deps.crdt?.isSessionOpen(roomId, file.relativePath)) &&
             await this.deps.syncEngine.queueSavedDocument?.(room, file)) changed = true;
@@ -885,7 +989,8 @@ export class RoomSyncSocket {
         }
         if (file.deleted) {
           this.supersedeStagedPull(roomId, file.relativePath, file.version);
-          if (local && local.serverSha256 !== null) {
+          // A document received without its file has no tracking, but its note is gone all the same.
+          if (local ? local.serverSha256 !== null : missing.has(portablePathKey(file.relativePath))) {
             await this.deps.syncEngine.applyRemoteDelete(room, { relativePath: file.relativePath, version: file.version }, "sync", true, recovering);
             changed = true;
           }

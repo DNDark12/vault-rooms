@@ -29,7 +29,8 @@ import { CrdtEditorController } from "../src/crdtEditorBinding.js";
 import { CrdtOperationJournal } from "../src/crdtOperationJournal.js";
 import { CrdtSessionManager } from "../src/crdtSession.js";
 import { migrateVaultRoomsSettings, type ServerConnection } from "../src/settings.js";
-import { VaultSyncEngine, documentFollowsFile, getMountedFileEntry, markDocumentSaved, isConflictCopyPath, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
+import { RoomPushCoordinator } from "../src/pushCoordinator.js";
+import { VaultSyncEngine, documentFollowsFile, forgetNote, getMountedFileEntry, isNoteFileAway, markDocumentSaved, moveNoteTracking, sharedNoteIdentity, isConflictCopyPath, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
 import { RoomSyncSocket } from "../src/syncWsClient.js";
 
 // RoomSyncSocket's reconnect backoff uses window.setTimeout; jsdom provides window, but the relay side
@@ -56,19 +57,37 @@ Object.defineProperty(globalThis.document, "hasFocus", { value: () => true, conf
 const heartbeat = setInterval(() => undefined, 50);
 afterAll(() => clearInterval(heartbeat));
 
-const apps: Array<Awaited<ReturnType<typeof createApp>>> = [];
+/** The part of a relay these tests use, so that they can also run on the one embedded in the plugin. */
+export type TestRelay = {
+  /** Only on the standalone relay. */
+  testRepo?: unknown;
+  baseUrl: string;
+  bootstrapPin: string;
+  inject: (request: { method: "POST" | "PATCH"; url: string; headers?: Record<string, string>; payload: object }) => Promise<{ statusCode: number; json: () => any }>;
+  close: () => Promise<unknown>;
+};
+const relays: TestRelay[] = [];
 const sockets: RoomSyncSocket[] = [];
 const views: EditorView[] = [];
 
 afterEach(async () => {
   for (const view of views.splice(0)) view.destroy();
   for (const socket of sockets.splice(0)) socket.disconnect();
-  for (const app of apps.splice(0)) await app.close();
+  for (const relay of relays.splice(0)) await relay.close();
 });
 
-async function injectBootstrap(app: Awaited<ReturnType<typeof createApp>>, payload: { displayName: string; deviceName: string; teamName?: string }) {
-  const bootstrapPin = (app as unknown as { bootstrapPin: string }).bootstrapPin;
-  return app.inject({ method: "POST", url: "/api/bootstrap", remoteAddress: "127.0.0.1", payload: { ...payload, pin: bootstrapPin } });
+async function startStandaloneRelay(): Promise<TestRelay> {
+  const app = await createApp({ dbPath: ":memory:", publicUrl: "http://127.0.0.1:0" });
+  await app.listen({ host: "127.0.0.1", port: 0 });
+  const address = app.server.address();
+  if (address === null || typeof address === "string") throw new Error("Expected a listening address");
+  return {
+    testRepo: (app as unknown as { testRepo: unknown }).testRepo,
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    bootstrapPin: (app as unknown as { bootstrapPin: string }).bootstrapPin,
+    inject: (request) => app.inject({ ...request, remoteAddress: "127.0.0.1" }),
+    close: () => app.close()
+  };
 }
 
 export async function waitFor(check: () => boolean | Promise<boolean>, description: string, timeoutMs = 5_000): Promise<void> {
@@ -135,7 +154,7 @@ class FakeVaultAdapter implements VaultAdapter {
   }
 }
 
-class FakeDataAdapter {
+export class FakeDataAdapter {
   readonly store = new Map<string, ArrayBuffer>();
   async exists(path: string): Promise<boolean> {
     // A folder exists too. Without this, unmounting never deletes the saved documents as Obsidian does.
@@ -212,12 +231,20 @@ export type Device = {
   sessionState: () => { text: string; bound: boolean; epoch: number } | undefined;
   recordOfflineCreate: (relativePath: string, text: string) => Promise<void>;
   recordOfflineRename: (oldRelativePath: string, relativePath: string) => Promise<void>;
+  /** Deletes a file the way a user does, also while connected; main.ts's vault watcher then reports it. */
+  recordOfflineDelete: (relativePath: string) => Promise<void>;
   recordOfflineModify: (relativePath: string) => void;
   scanLocalEdits: () => Promise<boolean>;
   connect: () => void;
   restart: () => Promise<Device>;
   markFirstOperationAttempted: () => void;
   pendingOperationIds: () => string[];
+  /** Names that a queued rename asked for and another note has. Any other replay error while connected fails the test. */
+  refusedNames: string[];
+  /** New names of the queued renames that wait because the relay cannot check which note they move. */
+  heldRenames: string[];
+  /** Codes of the errors that sending a local delete ended with. */
+  pushErrors: string[];
   serverPaths: () => Promise<string[]>;
   serverTextAt: (relativePath: string) => Promise<string>;
   /** Live cursors. Counted separately from content traffic so an idle window can be asserted without
@@ -280,6 +307,8 @@ export function buildDevice(input: {
   let socket: RoomSyncSocket;
   const docAdapter = input.docAdapter ?? new FakeDataAdapter();
   const docStore = new CrdtDocStore(docAdapter as unknown as DataAdapter, `crdt-${input.name}`);
+  const refusedNames: string[] = [];
+  const heldRenames: string[] = [];
   let journal: CrdtOperationJournal;
   const crdt: CrdtSessionManager = new CrdtSessionManager({
     send: (message) => {
@@ -294,7 +323,11 @@ export function buildDevice(input: {
       vault.files.set(`${MOUNT}/${relativePath}`, text);
     },
     writeDiskTextIfUnchanged: (_roomId, relativePath, expected, text) => vault.writeTextIfUnchanged(`${MOUNT}/${relativePath}`, expected, text),
-    renameDiskFile: async (_roomId, oldRelativePath, newRelativePath) => {
+    renameDiskFile: async (_roomId, oldRelativePath, newRelativePath, replaces) => {
+      if (replaces && portablePathKey(oldRelativePath) !== portablePathKey(newRelativePath) &&
+          await vault.exists(`${MOUNT}/${oldRelativePath}`) && await vault.exists(`${MOUNT}/${newRelativePath}`)) {
+        await syncEngine.keepFileInTheWay(room, newRelativePath, server.deviceName);
+      }
       await vault.rename(`${MOUNT}/${oldRelativePath}`, `${MOUNT}/${newRelativePath}`);
     },
     isPathProtectedByJournal: (roomId, relativePath) => journal?.isPathProtected(roomId, relativePath) ?? false,
@@ -307,7 +340,14 @@ export function buildDevice(input: {
     preserveRecoveredText: (_roomId, relativePath, text, expectedSha256) =>
       syncEngine.preserveRecoveredText(room, relativePath, text, expectedSha256, server.deviceName),
     documentFollowsFile: (_roomId, relativePath) => documentFollowsFile(getMountedFileEntry(room, relativePath)?.[1]),
-    onDocumentSaved: (_roomId, relativePath) => { markDocumentSaved(getMountedFileEntry(room, relativePath)?.[1]); },
+    onDocumentSaved: (_roomId, relativePath, fileSha256) => { markDocumentSaved(getMountedFileEntry(room, relativePath)?.[1], fileSha256); },
+    documentFileHash: (_roomId, relativePath) => getMountedFileEntry(room, relativePath)?.[1]?.documentFileSha256,
+    noteIdentity: (_roomId, relativePath) => sharedNoteIdentity(room, relativePath),
+    renamesAreChecked: () => socket.supportsGuardedRenames(),
+    isNoteFileAway: (_roomId, relativePath) => isNoteFileAway(room, relativePath),
+    isLocalDeletePending: (_roomId, relativePath) => getMountedFileEntry(room, relativePath)?.[1].localDeleted === true,
+    onNoteRenamed: (_roomId, oldRelativePath, relativePath) => { moveNoteTracking(room, oldRelativePath, relativePath); },
+    requestSnapshot: (roomId) => socket.requestSnapshot(roomId),
     unidentifiedNote: (_roomId, relativePath) => syncEngine.unidentifiedNote(room, relativePath),
     onForeignNoteAdopted: (_roomId, relativePath) => clearPending(relativePath),
     onUnsentChanged: (_roomId, relativePath, unsent) => {
@@ -330,43 +370,101 @@ export function buildDevice(input: {
     flushUnsent: (roomId, path) => crdt.flushUnsent(roomId, path),
     markUnconfirmed: (roomId) => crdt.markUnconfirmed(roomId),
     matchesBaseline: (roomId, path, epoch, text) => crdt.matchesDiskBaseline(roomId, path, epoch, text),
-    retireReplacedDocument: async (roomId, path, replacementEpoch) => {
-      await crdt.forgetLocalDelete(roomId, path);
+    retireReplacedDocument: async (roomId, path, replacementEpoch, savedEpoch) => {
+      await crdt.forgetLocalDelete(roomId, path, savedEpoch);
       if (replacementEpoch !== undefined) crdt.registerKnownEpoch(roomId, path, replacementEpoch);
     }
   });
   const buildJournal = (): CrdtOperationJournal => new CrdtOperationJournal({
     getRoom: (roomId) => roomId === room.roomId ? room : undefined,
-    persist: async () => undefined,
+    persist: async () => { socket.onQueuedOperationsChanged(); },
     canReplay: (candidate) => !candidate.unmounted && candidate.crdtEnabled === true && candidate.canPushLocalEdits === true,
     pathExists: async (_roomId, relativePath) => vault.files.has(`${MOUNT}/${relativePath}`),
-    create: async (roomId, relativePath, operationId) => {
-      const session = await crdt.ensureSession(roomId, relativePath, { brandNewNote: true, operationId });
+    create: async (roomId, relativePath, operationId, options) => {
+      const session = await crdt.ensureSession(roomId, relativePath, { brandNewNote: true, operationId, resent: options?.resent });
       return { relativePath: session.relativePath };
     },
-    rename: (roomId, oldRelativePath, relativePath, operationId) =>
-      crdt.renameSession(roomId, oldRelativePath, relativePath, { operationId }),
+    rename: (roomId, oldRelativePath, relativePath, operationId, options) =>
+      crdt.renameSession(roomId, oldRelativePath, relativePath, { operationId, ...options }),
     resolveCreate: (roomId, relativePath, operationId) =>
       crdt.resolveCreateOperation(roomId, relativePath, operationId),
     resolveRename: (roomId, oldRelativePath, relativePath, operationId) =>
       crdt.resolveRenameOperation(roomId, oldRelativePath, relativePath, operationId),
-    reconcilePath: async (roomId, relativePath) => {
-      const session = await crdt.ensureSession(roomId, relativePath);
-      await session.initialSync;
+    hasNoteMovedOn: (roomId, relativePath) => crdt.hasNoteMovedOn(roomId, relativePath),
+    isNoteReplaced: (roomId, relativePath, renamedTo) => crdt.isNoteReplaced(roomId, relativePath, renamedTo),
+    isRenameChecked: (roomId, relativePath) => crdt.isRenameChecked(roomId, relativePath),
+    isNameShared: (roomId, relativePath) => crdt.isNameShared(roomId, relativePath),
+    isNoteKnown: (roomId, relativePath) => getMountedFileEntry(room, relativePath) !== undefined || crdt.hasKnownDocument(roomId, relativePath),
+    onRenameHeld: (_roomId, operation) => { heldRenames.push(operation.relativePath); },
+    releaseRenamedNote: async (roomId, oldRelativePath, relativePath) => {
+      await crdt.releaseRenamedNote(roomId, oldRelativePath, relativePath);
+      forgetNote(room, oldRelativePath);
     },
+    onNameReleased: (roomId) => { socket.requestSnapshot(roomId); },
+    reconcilePath: (roomId, relativePath) => crdt.syncNote(roomId, relativePath),
     keepSharedPath: async () => undefined,
     onSharedPathKept: () => undefined,
     onDeleteHeld: () => undefined,
-    queueDelete: async () => undefined,
-    convertToCas: async () => undefined,
+    queueDelete: async (roomId, relativePath, operationId) => {
+      const entry = getMountedFileEntry(room, relativePath);
+      const taken = room.pendingCrdtOperations?.some((operation) =>
+        operation.operationId !== operationId && !operation.deleteAfterAck && portablePathKey(operation.relativePath) === portablePathKey(relativePath));
+      if (!taken && await vault.exists(`${MOUNT}/${relativePath}`)) return;
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          const { version } = await api.readFile(roomId, relativePath);
+          await api.deleteJournalFile(roomId, relativePath, version, operationId);
+          break;
+        } catch (error) {
+          const code = (error as { code?: string }).code;
+          if (code === "VERSION_CONFLICT" && attempt < 3) continue;
+          if (code !== "NOT_FOUND" && code !== "FILE_DELETED" && code !== "CRDT_STALE_EPOCH") throw error;
+          break;
+        }
+      }
+      await crdt.forgetLocalDelete(roomId, relativePath);
+      if (entry && room.files[entry[0]] === entry[1]) delete room.files[entry[0]];
+    },
+    // Only for a rename that the relay refused, of a file deleted since.
+    convertToCas: async (roomId, operation) => {
+      if (operation.kind !== "rename" || !getMountedFileEntry(room, operation.oldRelativePath)?.[1].serverSha256) return;
+      await crdt.forgetLocalDelete(roomId, operation.oldRelativePath);
+      coordinator.handleLocalChange("delete", operation.oldRelativePath);
+    },
     onUnsupported: () => {
       throw new Error("The test relay did not advertise CRDT operation receipts.");
     },
     onReplayError: (_roomId, operation, error) => {
+      if ((error as { code?: unknown }).code === "FILE_EXISTS") {
+        refusedNames.push(operation.relativePath);
+        return;
+      }
+      // The operation is sent again on the next connection.
+      if (socket.getState() !== "connected") return;
       throw new Error(`Failed to replay ${operation.operationId}: ${error.message}`);
     }
   });
   journal = buildJournal();
+  // Without the connection, a delete cannot reach the relay over HTTP either.
+  const deleteFile = api.deleteFile.bind(api);
+  api.deleteFile = async (...args) => {
+    if (socket.getState() !== "connected") throw Object.assign(new Error("offline"), { code: "DELETE_NEEDS_RELAY_UPGRADE" });
+    return deleteFile(...args);
+  };
+  const pushErrors: string[] = [];
+  const coordinator = new RoomPushCoordinator({
+    room, syncEngine, deviceName: input.name, debounceMs: 200, onPersist: () => undefined,
+    onError: (_relativePath, error) => {
+      const code = (error as { code?: unknown }).code;
+      if (code === "CRDT_DELETE_TARGET_CHANGED") socket.refreshRoom(room.roomId);
+      if (socket.getState() === "connected") pushErrors.push(String(code ?? error));
+    },
+    onDeleted: (relativePath) => {
+      crdt.forgetKnownDocument(room.roomId, relativePath);
+      journal.noteRemoteDelete(room.roomId, relativePath);
+    },
+    isStillMounted: () => !room.unmounted
+  });
   const controller = new CrdtEditorController({
     getSessionManager: () => crdt,
     resolveCrdtTarget: (path) => (path === vaultPath ? { roomId: input.roomId, relativePath: NOTE } : undefined)
@@ -382,6 +480,9 @@ export function buildDevice(input: {
       onConnected: () => crdt.onConnected(),
     onDisconnected: () => crdt.onDisconnected(),
       onRoomVerified: (roomId, replacedPaths) => crdt.onRoomVerified(roomId, replacedPaths),
+      missingDocuments: (roomId) => crdt.missingDocuments(roomId),
+      holdMissingDocument: (roomId, relativePath) => crdt.holdMissingDocument(roomId, relativePath),
+      recoverMissingDocuments: (roomId) => crdt.recoverMissingDocuments(roomId),
       confirmText: (roomId, relativePath, sha256) => crdt.confirmText(roomId, relativePath, sha256),
       isAwaitingVerification: (roomId, relativePath) => crdt.isAwaitingVerification(roomId, relativePath),
       registerKnownEpoch: (roomId, relativePath, epoch) => crdt.registerKnownEpoch(roomId, relativePath, epoch),
@@ -398,8 +499,10 @@ export function buildDevice(input: {
       if (state !== "connected") journal.markDisconnected();
     },
     isCrdtPathProtected: (roomId, relativePath) => journal.isPathProtected(roomId, relativePath),
+    onProtectedRemoteDelete: (roomId, relativePath, inSnapshot) => journal.noteRemoteDelete(roomId, relativePath, inSnapshot),
     onRoomSnapshotApplied: (roomId, receiptsSupported, files) => {
       journal.markSnapshotReady(roomId, receiptsSupported);
+      coordinator.retryPending();
       if (editorOpen) void controller.syncOpenViews([{ vaultPath, view }]);
       void replayPending(files, true);
     },
@@ -462,6 +565,8 @@ export function buildDevice(input: {
     },
     saveEditor: () => {
       vault.files.set(vaultPath, view.state.doc.toString());
+      // Obsidian reports its own save too, and main.ts hands it on.
+      if (crdt.isSessionOpen(room.roomId, NOTE)) void crdt.ensureSession(room.roomId, NOTE).catch(() => undefined);
     },
     reloadEditorOnVaultWrites: () => {
       vault.onWrite = (path, content) => {
@@ -596,6 +701,16 @@ export function buildDevice(input: {
     recordOfflineRename: async (oldRelativePath, relativePath) => {
       await vault.rename(`${MOUNT}/${oldRelativePath}`, `${MOUNT}/${relativePath}`);
       await journal.recordRename(room.roomId, oldRelativePath, relativePath);
+      clearPending(oldRelativePath);
+    },
+    recordOfflineDelete: async (relativePath) => {
+      await vault.delete(`${MOUNT}/${relativePath}`);
+      const disposition = await journal.recordDelete(room.roomId, relativePath);
+      clearPending(relativePath);
+      if (disposition.handled) return;
+      await crdt.forgetLocalDelete(room.roomId, disposition.relativePath);
+      coordinator.handleLocalChange("delete", disposition.relativePath);
+      if (disposition.nameReleased) socket.requestSnapshot(room.roomId);
     },
     recordOfflineModify: (relativePath) => {
       const paths = (room.pendingCrdtTextPaths ??= []);
@@ -610,7 +725,10 @@ export function buildDevice(input: {
       socket.subscribe(room.roomId);
     },
     restart: async () => {
+      // Lets the reaction to the last save of a file finish.
+      await new Promise((resolve) => setTimeout(resolve, 20));
       socket.disconnect();
+      coordinator.dispose();
       controller.unbindAll();
       crdt.dispose();
       view.destroy();
@@ -632,6 +750,9 @@ export function buildDevice(input: {
       operation.attemptedAt = "2026-08-03T00:00:01.000Z";
     },
     pendingOperationIds: () => (room.pendingCrdtOperations ?? []).map((operation) => operation.operationId),
+    refusedNames,
+    heldRenames,
+    pushErrors,
     serverPaths: async () => (await api.listFiles(room.roomId)).files
       .filter((file) => !file.deleted)
       .map((file) => file.relativePath),
@@ -639,24 +760,22 @@ export function buildDevice(input: {
   };
 }
 
-export async function setupCrdtRoomWithTwoDevices(): Promise<{ app: (typeof apps)[number]; room: { id: string }; a: Device; b: Device }> {
-  const app = await createApp({ dbPath: ":memory:", publicUrl: "http://127.0.0.1:0" });
-  apps.push(app);
-  await app.listen({ host: "127.0.0.1", port: 0 });
-  const address = app.server.address();
-  if (address === null || typeof address === "string") throw new Error("Expected a listening address");
-  const baseUrl = `http://127.0.0.1:${address.port}`;
-
-  const owner = (await injectBootstrap(app, { displayName: "A", deviceName: "A", teamName: "Demo" })).json();
+export async function setupCrdtRoomWithTwoDevices(startRelay = startStandaloneRelay): Promise<{ app: TestRelay; room: { id: string }; a: Device; b: Device }> {
+  const relay = await startRelay();
+  relays.push(relay);
+  const { baseUrl } = relay;
+  const owner = (await relay.inject({
+    method: "POST", url: "/api/bootstrap", payload: { displayName: "A", deviceName: "A", teamName: "Demo", pin: relay.bootstrapPin }
+  })).json();
   const room = (
-    await app.inject({
+    await relay.inject({
       method: "POST",
       url: "/api/rooms",
       headers: { authorization: `Bearer ${owner.deviceToken}` },
       payload: { name: "Room", type: "folder", sourcePath: "Room", mountName: MOUNT, capabilities: [] }
     })
   ).json().room;
-  await app.inject({
+  await relay.inject({
     method: "PATCH",
     url: `/api/rooms/${room.id}`,
     headers: { authorization: `Bearer ${owner.deviceToken}` },
@@ -664,7 +783,7 @@ export async function setupCrdtRoomWithTwoDevices(): Promise<{ app: (typeof apps
   });
 
   const invite = (
-    await app.inject({
+    await relay.inject({
       method: "POST",
       url: `/api/teams/${owner.team.id}/invites`,
       headers: { authorization: `Bearer ${owner.deviceToken}` },
@@ -672,9 +791,9 @@ export async function setupCrdtRoomWithTwoDevices(): Promise<{ app: (typeof apps
     })
   ).json();
   const member = (
-    await app.inject({ method: "POST", url: "/api/join", payload: { inviteToken: invite.inviteToken, displayName: "B", deviceName: "B" } })
+    await relay.inject({ method: "POST", url: "/api/join", payload: { inviteToken: invite.inviteToken, displayName: "B", deviceName: "B" } })
   ).json();
-  await app.inject({
+  await relay.inject({
     method: "POST",
     url: `/api/rooms/${room.id}/acl`,
     headers: { authorization: `Bearer ${owner.deviceToken}` },
@@ -688,7 +807,7 @@ export async function setupCrdtRoomWithTwoDevices(): Promise<{ app: (typeof apps
     device.socket.subscribe(room.id);
   }
   await waitFor(() => a.socket.getState() === "connected" && b.socket.getState() === "connected", "both devices to connect");
-  return { app, room, a, b };
+  return { app: relay, room, a, b };
 }
 
 /** Text both devices start with in `sharedNote`. */
@@ -696,8 +815,8 @@ export const BASE = "shared baseline\n";
 export const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Both devices hold the note, their editors are saved and their documents are on disk. */
-export async function sharedNote() {
-  const { a, b } = await setupCrdtRoomWithTwoDevices();
+export async function sharedNote(startRelay?: () => Promise<TestRelay>) {
+  const { a, b } = await setupCrdtRoomWithTwoDevices(startRelay);
   a.vault.files.set(vaultPath, "");
   await a.crdt.ensureSession(a.room.roomId, NOTE, { brandNewNote: true });
   await a.openEditor();
@@ -736,7 +855,20 @@ export async function replaceNote(a: Device): Promise<void> {
   await waitFor(async () => (await a.serverText()) === "replacement\n", "relay to hold the replacement");
 }
 
-/** Relays up to 0.2.9 send no file identities. Drops them from everything received; returns the undo. */
+/** Relay 0.3.0 sends file identities, but renames whatever note has the name, and does not say that it checks. */
+export function withoutRenameChecks(): () => void {
+  const parse = JSON.parse;
+  JSON.parse = (text: string, reviver?: Parameters<typeof parse>[1]) => {
+    const value = parse(text, reviver) as { type?: string; fileIdentity?: unknown; capabilities?: { guardedRenames?: unknown } } | null;
+    if (value?.type === "crdt_rename") delete value.fileIdentity;
+    if (value?.type === "hello_ok") delete value.capabilities?.guardedRenames;
+    return value;
+  };
+  return () => { JSON.parse = parse; };
+}
+
+/** Relays up to 0.2.9 send no file identities, and no baseline for a created note. Drops them from everything received;
+ *  returns the undo. */
 export function withoutFileIdentities(): () => void {
   const parse = JSON.parse;
   const strip = (value: unknown): void => {
@@ -745,8 +877,9 @@ export function withoutFileIdentities(): () => void {
     Object.values(value).forEach(strip);
   };
   JSON.parse = (text: string, reviver?: Parameters<typeof parse>[1]) => {
-    const value: unknown = parse(text, reviver);
+    const value = parse(text, reviver) as { type?: string; baseline?: unknown } | null;
     strip(value);
+    if (value?.type === "crdt_created") delete value.baseline;
     return value;
   };
   return () => { JSON.parse = parse; };

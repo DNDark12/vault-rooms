@@ -11,7 +11,8 @@ export function ownerRecoveryOperations(settings: VaultRoomsSettings, serverId?:
     const deviceId = room.serverId && devices.get(room.serverId);
     if (!deviceId) continue;
     for (const operation of room.pendingCrdtOperations ?? []) {
-      if (operation.attemptedAt) pending.push({ ...operation, roomId: room.roomId, deviceId });
+      // A receipt names the path that was asked for.
+      if (operation.attemptedAt) pending.push({ ...operation, relativePath: operation.acknowledgedFor ?? operation.relativePath, roomId: room.roomId, deviceId });
     }
   }
   return pending;

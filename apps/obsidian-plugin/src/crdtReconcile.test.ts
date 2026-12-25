@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { computeTextDiff, reconcileYTextWithDiskText } from "./crdtReconcile.js";
+import { addsNothingTo, computeTextDiff, reconcileYTextWithDiskText } from "./crdtReconcile.js";
 
 /** Reconstructs the target text from a diff's ops, so tests can assert correctness without
  *  depending on any particular (equally-valid) minimal edit script - only that applying the script
@@ -164,5 +164,36 @@ describe("reconcileYTextWithDiskText", () => {
       console.error(`crdtReconcile fuzz test failed with seed ${FIXED_SEED}`);
       throw error;
     }
+  });
+});
+
+describe("addsNothingTo", () => {
+  it.each([
+    ["the same text", "a\nb", "a\nb", "a\nb", true],
+    ["a new line cut short", "a\nhello world", "a\nhello", "a", true],
+    ["a base line that the file and the newer text both go on with", "a and more", "a and", "a", true],
+    ["a base line whose end both replaced", "one three four", "one three", "one two", true],
+    ["a base line that is gone from both", "b", "b", "a\nb", true],
+    ["the end of a base line", "a b\nc", "a\nc", "a b\nc", false],
+    ["the end of a base line that the newer text goes on with", "a b c", "a", "a b", false],
+    ["the end of a base line that the newer text has only in part", "a bc", "a", "a bcd", false],
+    ["the end of a base line next to a line that starts the same", "ab\nab c", "ab\nab", "ab\nab c", false],
+    ["a whole base line", "a\nb", "a", "a\nb", false],
+    ["one of two blank lines", "a\n\n\nb", "a\n\nb", "a\n\n\nb", false],
+    ["text the newer one lacks", "a", "a\nb", "a", false]
+  ])("%s", (_case, newer, text, base, expected) => {
+    expect(addsNothingTo(newer, text, base)).toBe(expected);
+  });
+
+  it("takes a shorter line as cut short when the text both started from is unknown", () => {
+    expect(addsNothingTo("a b", "a")).toBe(true);
+    expect(addsNothingTo("a", "a b")).toBe(false);
+  });
+
+  it("finds nothing in an empty text, unless the text both started from was deleted", () => {
+    expect(addsNothingTo("a", "")).toBe(true);
+    expect(addsNothingTo("a", "", "")).toBe(true);
+    expect(addsNothingTo("a", "", "a")).toBe(false);
+    expect(addsNothingTo("", "a")).toBe(false);
   });
 });

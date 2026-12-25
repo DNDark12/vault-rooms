@@ -5,7 +5,7 @@ import * as Y from "yjs";
 import type { SyncClientMessage, SyncServerMessage } from "@vault-rooms/protocol";
 import { CRDT_TEXT_KEY } from "vault-rooms-relay/embedded-core";
 import { CrdtDocStore } from "./crdtDocStore.js";
-import { CrdtRejectedError, CrdtSessionManager, type CrdtSessionManagerDeps } from "./crdtSession.js";
+import { CrdtRejectedError, CrdtSessionManager, type CrdtSession, type CrdtSessionManagerDeps } from "./crdtSession.js";
 
 (globalThis as unknown as { window: typeof globalThis }).window ??= globalThis;
 
@@ -134,6 +134,15 @@ async function openFreshlyCreatedSession(harness: Harness, roomId: string, relat
     adopted: false
   });
   return opening;
+}
+
+/** Answers the note's first handshake with an empty document. */
+async function finishHandshake(harness: Harness, session: CrdtSession): Promise<void> {
+  const { roomId, relativePath, epoch } = session;
+  const step1 = harness.sent.find((message) => message.type === "crdt_sync_step1" && message.relativePath === relativePath) as Extract<SyncClientMessage, { type: "crdt_sync_step1" }>;
+  await ack(harness, {
+    type: "crdt_sync_step2", requestId: step1.requestId, roomId, relativePath, epoch, update: Buffer.from(Y.encodeStateAsUpdate(new Y.Doc())).toString("base64")
+  });
 }
 
 describe("CrdtSessionManager - first create", () => {
@@ -464,8 +473,18 @@ describe("CrdtSessionManager - persistence across a simulated restart", () => {
     const harness = createHarness({}, docStore);
     harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
     harness.disk.set("room_1/Board.md", "hello world");
+    const relay = new Y.Doc();
+    relay.getText("content").insert(0, "hello world");
+    const answer = async ({ sent, manager }: Harness) => {
+      const step1 = sent.find((message) => message.type === "crdt_sync_step1") as Extract<SyncClientMessage, { type: "crdt_sync_step1" }>;
+      await manager.handleServerMessage({
+        type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "Board.md", epoch: 0,
+        update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64")
+      });
+    };
 
     const session = await harness.manager.ensureSession("room_1", "Board.md");
+    await answer(harness);
     // Simulate a local edit (the editor binding would normally produce this via yCollab).
     session.doc.transact(() => session.ytext.insert(session.ytext.length, "!"), null);
     // Force the debounced persist to run synchronously for the test.
@@ -481,6 +500,9 @@ describe("CrdtSessionManager - persistence across a simulated restart", () => {
     const restartedSession = await restarted.manager.ensureSession("room_1", "Board.md");
 
     expect(restartedSession.ytext.toString()).toBe("hello world!");
+    await answer(restarted);
+    expect(restartedSession.ytext.toString()).toBe("hello world!");
+    expect(restarted.disk.get("room_1/Board.md")).toBe("hello world!");
   });
 });
 
@@ -680,6 +702,18 @@ describe("CrdtSessionManager - bidirectional handshake and outbound recovery", (
     blocked = true;
     blocked = false;
     await harness.manager.resumeRoom("room_1");
+    await vi.waitFor(() => expect(harness.disk.get("room_1/Board.md")).toBe("peer base"));
+    expect(session.ytext.toString()).toBe("peer base");
+    expect(relayText()).toBe("peer base");
+  });
+
+  it("writes text that arrived while the editor was open to a file that nobody saved since", async () => {
+    const { harness, session, teammateEdit, relayText } = await syncedBoard({});
+    await vi.waitFor(() => expect(harness.disk.get("room_1/Board.md")).toBe("base"));
+    harness.manager.bindToEditor("room_1", "Board.md");
+    await teammateEdit("peer ");
+    harness.manager.unbindFromEditor("room_1", "Board.md");
+    await harness.manager.ensureSession("room_1", "Board.md");
     await vi.waitFor(() => expect(harness.disk.get("room_1/Board.md")).toBe("peer base"));
     expect(session.ytext.toString()).toBe("peer base");
     expect(relayText()).toBe("peer base");
@@ -885,11 +919,47 @@ describe("CrdtSessionManager - bidirectional handshake and outbound recovery", (
     expect(harness.sent.some((message) => message.type === "crdt_sync_step1")).toBe(false);
   });
 
+  it.each([
+    ["the tracked note", { fileId: "fil_1", epoch: 2 }, true, { fileId: "fil_1", epoch: 2 }],
+    ["a closed note", { fileId: "fil_1", epoch: 1 }, false, { fileId: "fil_1", epoch: 1 }],
+    ["no note when the tracking is older than the open document", { fileId: "fil_1", epoch: 1 }, true, undefined],
+    ["no note when none is tracked", undefined, true, undefined]
+  ])("names %s in a rename", async (_name, tracked, open, sent) => {
+    const harness = createHarness({ noteIdentity: () => tracked });
+    harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "Old.md", crdtEpoch: 2 }]);
+    if (open) await harness.manager.ensureSession("room_1", "Old.md");
+    void harness.manager.renameSession("room_1", "Old.md", "New.md").catch(() => undefined);
+    await vi.waitFor(() => expect(harness.sent.some((message) => message.type === "crdt_rename")).toBe(true));
+    const rename = harness.sent.find((message) => message.type === "crdt_rename")!;
+    expect("fileIdentity" in rename ? rename.fileIdentity : undefined).toEqual(sent);
+  });
+
+  it("keeps a teammate's update that arrives before the first handshake is answered", async () => {
+    const harness = createHarness();
+    harness.disk.set("room_1/Board.md", "shared");
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", "Board.md");
+    const step1 = harness.sent.find((message) => message.type === "crdt_sync_step1")!;
+    const relay = new Y.Doc();
+    relay.getText(CRDT_TEXT_KEY).insert(0, "shared");
+    const answer = Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64");
+    const before = Y.encodeStateVector(relay);
+    relay.getText(CRDT_TEXT_KEY).insert(6, " and new");
+    await ack(harness, {
+      type: "remote_crdt_update", roomId: "room_1", relativePath: "Board.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(relay, before)).toString("base64"), updatedBy: { userId: "user_2", displayName: "Teammate" }
+    });
+    await ack(harness, { type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "Board.md", epoch: 0, update: answer });
+    expect(session.ytext.toJSON()).toBe("shared and new");
+    await harness.manager.dispose();
+    relay.destroy();
+  });
+
   it("preserves an uncached held edit before the first handshake materializes the existing document", async () => {
     const preserved: string[] = [];
-    const harness = createHarness({
-      preserveUncachedDiskText: async (_roomId, _path, text) => { preserved.push(text); }
-    });
+    // Like the real one, it keeps the same text only once.
+    const preserve = async (_roomId: string, _path: string, text: string) => { if (!preserved.includes(text)) preserved.push(text); };
+    const harness = createHarness({ preserveUncachedDiskText: preserve, preserveRecoveredText: preserve });
     const relativePath = "Tool.app/Readme.md";
     harness.disk.set(`r/${relativePath}`, "held edit");
     await harness.manager.handleRoomSnapshot("r", [{ relativePath, crdtEpoch: 0 }]);
@@ -1047,7 +1117,7 @@ describe("CrdtSessionManager - materialization when not bound to an editor", () 
       cancel: () => undefined
     });
     harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
-    await harness.manager.ensureSession("room_1", "Board.md");
+    await finishHandshake(harness, await harness.manager.ensureSession("room_1", "Board.md"));
 
     const remoteDoc = new Y.Doc();
     remoteDoc.getText(CRDT_TEXT_KEY).insert(0, "from teammate");
@@ -1601,8 +1671,8 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
       type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "note.md", epoch: 0,
       update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64")
     });
-    // Once while joining, then twice before the ordinary write goes ahead.
-    expect(attempts).toBe(3);
+    // Twice before the ordinary write goes ahead.
+    expect(attempts).toBe(2);
     expect(session.settledDiskText).toBeUndefined();
     expect(harness.disk.get("room_1/note.md")).toBe("one\ntwo\nthree\n");
     await harness.manager.dispose();
@@ -1698,6 +1768,7 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
         update: Buffer.from(Y.encodeStateAsUpdate(relay)).toString("base64")
       });
     };
+    const firstSync = session.initialSync;
     // Obsidian has moved the file; the relay has not confirmed the rename yet.
     harness.disk.set("room_1/moved.md", harness.disk.get("room_1/note.md")!);
     harness.disk.delete("room_1/note.md");
@@ -1711,7 +1782,8 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
     expect(session.ytext.toJSON()).toBe(`${baseline}A later\n`);
     expect(copies).toEqual([`${baseline}B unwatched\n`]);
     // Other queued notes did not have to wait for the rename.
-    expect(await session.initialSync).toBe(false);
+    expect(await firstSync).toBe(false);
+    expect(await session.initialSync).toBe(true);
     await harness.manager.dispose();
     relay.destroy();
   });
@@ -1737,6 +1809,7 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
     const fire = () => { for (const [id, fn] of [...timers]) { timers.delete(id); fn(); } };
     const session = await openFreshlyCreatedSession(harness, "room_1", "note.md");
     harness.disk.set("room_1/note.md", "");
+    await finishHandshake(harness, session);
     harness.manager.bindToEditor("room_1", "note.md");
     session.ytext.insert(0, "typed\n");
     harness.manager.unbindFromEditor("room_1", "note.md");
@@ -1862,6 +1935,323 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
     await harness.manager.dispose();
     expect(unsent).toEqual([["unheard.md", true]]);
     expect(await heard.initialSync).toBe(false);
+  });
+
+  it.each([true, false])("takes no update for a note that a queued operation keeps from the relay (file differs from the document: %s)", async (differs) => {
+    const saved = new Y.Doc();
+    saved.getText("content").insert(0, "mine");
+    const docStore = makeDocStore();
+    await docStore.save("room_1", "note.md", 0, Y.encodeStateAsUpdate(saved));
+    let queued = true;
+    const harness = createHarness({
+      isPathProtectedByJournal: () => queued,
+      diskBaselineHash: () => createHash("sha256").update("older").digest("hex"),
+      preserveRecoveredText: async () => undefined
+    }, docStore);
+    harness.disk.set("room_1/note.md", differs ? "mine, edited" : "mine");
+    queued = false;
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", "note.md");
+    queued = true;
+    harness.manager.onDisconnected();
+    harness.sent.length = 0;
+    await harness.manager.handleRoomSnapshot("room_1", []);
+    harness.manager.onRoomVerified("room_1", []);
+    expect(harness.sent.filter((message) => message.type === "crdt_sync_step1")).toEqual([]);
+
+    // A teammate gives the name, free on the relay by now, to a new note.
+    const other = new Y.Doc();
+    other.getText("content").insert(0, "another note");
+    await harness.manager.handleServerMessage({
+      type: "remote_crdt_update", roomId: "room_1", relativePath: "note.md", epoch: 0,
+      update: Buffer.from(Y.encodeStateAsUpdate(other)).toString("base64"), updatedBy: { userId: "u", displayName: "A" }
+    } as SyncServerMessage);
+    expect(session.ytext.toJSON()).toBe("mine");
+    expect(session.heldUpdates ?? []).toEqual([]);
+  });
+
+  it("greets a note left out at the reconnect once no queued operation holds its name", async () => {
+    let queued = false;
+    const harness = createHarness({ isPathProtectedByJournal: () => queued });
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    await harness.manager.ensureSession("room_1", "note.md");
+    queued = true;
+    harness.manager.onDisconnected();
+    harness.sent.length = 0;
+    const greetings = () => harness.sent.filter((message) => message.type === "crdt_sync_step1").length;
+    const snapshot = async () => {
+      await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+      harness.manager.onRoomVerified("room_1", []);
+    };
+    await snapshot();
+    expect(greetings()).toBe(0);
+    queued = false;
+    await snapshot();
+    expect(greetings()).toBe(1);
+    await snapshot();
+    expect(greetings()).toBe(1);
+  });
+
+  it("sends nothing under a name that has no note any more, until a snapshot has one there", async () => {
+    const harness = createHarness({ requestSnapshot: () => undefined });
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", "note.md");
+    harness.manager.onDisconnected();
+    harness.sent.length = 0;
+    const greetings = () => harness.sent.filter((message) => message.type === "crdt_sync_step1").length;
+
+    await harness.manager.handleRoomSnapshot("room_1", []);
+    harness.manager.onRoomVerified("room_1", []);
+    expect(greetings()).toBe(0);
+    expect(harness.manager.missingDocuments("room_1")).toEqual(["note.md"]);
+    // Whoever waits for this note must not wait for an answer that no relay will send.
+    expect(await session.initialSync).toBe(false);
+
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    harness.manager.onRoomVerified("room_1", []);
+    expect(greetings()).toBe(1);
+    expect(harness.manager.missingDocuments("room_1")).toEqual([]);
+  });
+
+  it("takes typed text only from an editor that has all of a note created here", async () => {
+    const harness = createHarness();
+    harness.disk.set("room_1/new.md", "one");
+    const created = await openFreshlyCreatedSession(harness, "room_1", "new.md");
+    // An editor that still shows older text says nothing about what was deleted.
+    harness.manager.takeTypedText(created, "on");
+    expect(created.ytext.toJSON()).toBe("one");
+    harness.manager.takeTypedText(created, "one two");
+    expect(created.ytext.toJSON()).toBe("one two");
+
+    harness.disk.set("room_1/empty.md", "");
+    harness.sent.length = 0;
+    const empty = await openFreshlyCreatedSession(harness, "room_1", "empty.md");
+    harness.manager.takeTypedText(empty, "typed");
+    expect(empty.ytext.toJSON()).toBe("typed");
+
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "shared.md", crdtEpoch: 0 }]);
+    const shared = await harness.manager.ensureSession("room_1", "shared.md");
+    const relay = new Y.Doc();
+    relay.getText("content").insert(0, "one");
+    Y.applyUpdate(shared.doc, Y.encodeStateAsUpdate(relay));
+    harness.manager.takeTypedText(shared, "one two");
+    expect(shared.ytext.toJSON()).toBe("one");
+  });
+
+  it.each(["the caller", "the tracking"])("deletes the saved document of a note that was not opened, at the epoch known to %s", async (source) => {
+    const docStore = makeDocStore();
+    const saved = new Y.Doc();
+    saved.getText("content").insert(0, "deleted note");
+    await docStore.save("room_1", "note.md", 3, Y.encodeStateAsUpdate(saved));
+    const { manager } = createHarness({ noteIdentity: () => source === "the tracking" ? { fileId: "file_1", epoch: 3 } : undefined }, docStore);
+    await manager.forgetLocalDelete("room_1", "note.md", source === "the caller" ? 3 : undefined);
+    // Left there, the next note of this name and epoch would open with its text.
+    expect(await docStore.load("room_1", "note.md", 3)).toBeNull();
+  });
+
+  describe("a document that can be another note's", () => {
+    const NOTE = { fileId: "file_1", epoch: 0 };
+    const stateOf = (text: string) => {
+      const doc = new Y.Doc();
+      if (text) doc.getText("content").insert(0, text);
+      return Y.encodeStateAsUpdate(doc);
+    };
+    const snapshotOf = (identified: boolean) => [{ relativePath: "note.md", crdtEpoch: 0, ...(identified && { fileIdentity: NOTE }) }];
+
+    /** A device with a saved document "mine" for note.md, and a file with the same text. */
+    async function withSavedNote(overrides: Partial<CrdtSessionManagerDeps> = {}) {
+      const saved = stateOf("mine");
+      const docStore = makeDocStore();
+      await docStore.save("room_1", "note.md", 0, saved);
+      const preserveRecoveredText = vi.fn(async () => undefined);
+      const harness = createHarness({ noteIdentity: () => NOTE, requestSnapshot: () => undefined, preserveRecoveredText, ...overrides }, docStore);
+      harness.disk.set("room_1/note.md", "mine");
+      const answer = async (state: Uint8Array) => {
+        const step1 = harness.sent.filter((message) => message.type === "crdt_sync_step1").at(-1) as { requestId: string };
+        await ack(harness, {
+          type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "note.md", epoch: 0, update: Buffer.from(state).toString("base64")
+        });
+      };
+      return { harness, saved, answer, preserveRecoveredText, isUnproven: () => harness.manager.isAwaitingVerification("room_1", "note.md") };
+    }
+
+    it.each([true, false])("waits for proof when it opens unless the snapshot names the note (named: %s)", async (named) => {
+      const { harness, isUnproven } = await withSavedNote();
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(named));
+      await harness.manager.ensureSession("room_1", "note.md");
+      expect(isUnproven()).toBe(!named);
+    });
+
+    it.each(["file_1", "file_2"])("waits for proof when the relay opens another note than the tracked one (%s)", async (documentId) => {
+      const { harness, isUnproven } = await withSavedNote();
+      const opening = harness.manager.ensureSession("room_1", "note.md");
+      await vi.waitFor(() => expect(harness.sent.some((message) => message.type === "crdt_create")).toBe(true));
+      const { requestId } = harness.sent.find((message) => message.type === "crdt_create") as { requestId: string };
+      await ack(harness, { type: "crdt_created", requestId, roomId: "room_1", relativePath: "note.md", documentId, epoch: 0, adopted: true });
+      await opening;
+      expect(isUnproven()).toBe(documentId === "file_2");
+    });
+
+    it.each([true, false])("waits for proof after a reconnect to a relay that names no notes (names them: %s)", async (named) => {
+      const { harness, saved, answer, isUnproven } = await withSavedNote();
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(true));
+      await harness.manager.ensureSession("room_1", "note.md");
+      await answer(saved);
+      harness.manager.onDisconnected();
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(named));
+      harness.manager.onRoomVerified("room_1", []);
+      expect(isUnproven()).toBe(!named);
+    });
+
+    it("waits for proof when the tracking learned the name's note only after the connection was lost", async () => {
+      let tracked: typeof NOTE | undefined;
+      const { harness, saved, answer, isUnproven } = await withSavedNote({ noteIdentity: () => tracked, unidentifiedNote: () => !tracked });
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(false));
+      await harness.manager.ensureSession("room_1", "note.md");
+      await answer(saved);
+      expect(isUnproven()).toBe(false);
+      harness.manager.onDisconnected();
+      tracked = NOTE;
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(true));
+      harness.manager.onRoomVerified("room_1", []);
+      expect(isUnproven()).toBe(true);
+    });
+
+    it("stays the tracked note's while the relay has no text of it yet", async () => {
+      const { harness, answer, preserveRecoveredText, isUnproven } = await withSavedNote();
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(false));
+      const session = await harness.manager.ensureSession("room_1", "note.md");
+      await answer(stateOf(""));
+      expect(isUnproven()).toBe(false);
+      expect(harness.manager.isSessionOpen("room_1", "note.md")).toBe(true);
+      expect(session.ytext.toJSON()).toBe("mine");
+      expect(preserveRecoveredText).not.toHaveBeenCalled();
+    });
+
+    it("stays the note created here, untracked as yet, while the relay has no text of it", async () => {
+      const preserveRecoveredText = vi.fn(async () => undefined);
+      const harness = createHarness({ unidentifiedNote: () => true, requestSnapshot: () => undefined, preserveRecoveredText });
+      harness.disk.set("room_1/note.md", "mine");
+      const session = await openFreshlyCreatedSession(harness, "room_1", "note.md");
+      harness.manager.onDisconnected();
+      harness.sent.length = 0;
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(false));
+      harness.manager.onRoomVerified("room_1", []);
+      expect(harness.manager.isAwaitingVerification("room_1", "note.md")).toBe(true);
+      await finishHandshake(harness, session);
+      expect(harness.manager.isAwaitingVerification("room_1", "note.md")).toBe(false);
+      expect(session.ytext.toJSON()).toBe("mine");
+      expect(preserveRecoveredText).not.toHaveBeenCalled();
+    });
+
+    // The file was recorded empty, or never, and the text that arrived just before the plugin stopped is only in the document.
+    it.each([
+      { file: "", recorded: "" }, { file: "mine\n", recorded: "" }, { file: "mine\n", recorded: undefined }
+    ])("does not take text for deleted that had not reached the file before a restart ($file, $recorded)", async ({ file, recorded }) => {
+      const saved = stateOf("mine\nand a teammate's\n");
+      const docStore = makeDocStore();
+      await docStore.save("room_1", "note.md", 0, saved);
+      const { harness, answer, preserveRecoveredText } = await withSavedNote({
+        docStore, diskBaselineHash: () => recorded === undefined ? undefined : createHash("sha256").update(recorded).digest("hex")
+      });
+      harness.disk.set("room_1/note.md", file);
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(true));
+      const session = await harness.manager.ensureSession("room_1", "note.md");
+      expect(session.ytext.toJSON()).toBe("mine\nand a teammate's\n");
+      await answer(saved);
+      expect(session.ytext.toJSON()).toBe("mine\nand a teammate's\n");
+      await vi.waitFor(() => expect(harness.disk.get("room_1/note.md")).toBe("mine\nand a teammate's\n"));
+      expect(preserveRecoveredText).not.toHaveBeenCalled();
+    });
+
+    it("takes no answer to a handshake that began before the note left its name", async () => {
+      const { harness, answer } = await withSavedNote();
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(true));
+      const session = await harness.manager.ensureSession("room_1", "note.md");
+      harness.manager.holdMissingDocument("room_1", "note.md");
+      await answer(stateOf("the next note there"));
+      expect(session.ytext.toJSON()).toBe("mine");
+    });
+  });
+
+  it("ends a queued operation's wait for a note when the connection is lost", async () => {
+    const harness = createHarness();
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    const waiting = harness.manager.syncNote("room_1", "note.md");
+    const outcome = expect(waiting).rejects.toThrow("The connection to the server was lost");
+    await vi.waitFor(() => expect(harness.sent.some((message) => message.type === "crdt_sync_step1")).toBe(true));
+    harness.manager.onDisconnected();
+    await outcome;
+    await expect(harness.manager.syncNote("room_1", "note.md")).rejects.toThrow("The connection to the server was lost");
+  });
+
+  it("counts text sent in answer to the relay's handshake as unsent when the relay then refuses it", async () => {
+    const saved = new Y.Doc();
+    saved.getText("content").insert(0, "from the last run");
+    const docStore = makeDocStore();
+    await docStore.save("room_1", "note.md", 0, Y.encodeStateAsUpdate(saved));
+    const unsent: Array<[string, boolean]> = [];
+    const harness = createHarness({ onUnsentChanged: (_roomId, relativePath, value) => unsent.push([relativePath, value]), requestSnapshot: () => undefined }, docStore);
+    harness.disk.set("room_1/note.md", "from the last run");
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    const session = await harness.manager.ensureSession("room_1", "note.md");
+    expect(session.ytext.toJSON()).toBe("from the last run");
+    const relayKnows = (doc: Y.Doc) => ({
+      type: "crdt_sync_step1", roomId: "room_1", relativePath: "note.md", epoch: 0,
+      stateVector: Buffer.from(Y.encodeStateVector(doc)).toString("base64")
+    }) as SyncServerMessage;
+    const refused = { type: "crdt_rejected", roomId: "room_1", relativePath: "note.md", code: "NOT_FOUND", message: "gone" } as SyncServerMessage;
+
+    await harness.manager.handleServerMessage(relayKnows(new Y.Doc()));
+    expect(harness.sent.some((message) => message.type === "crdt_sync_step2")).toBe(true);
+    expect(unsent).toEqual([]);
+    await harness.manager.handleServerMessage(refused);
+    expect(unsent).toEqual([["note.md", true]]);
+  });
+
+  it("does not count a handshake answer without news for the relay as unsent text", async () => {
+    const saved = new Y.Doc();
+    saved.getText("content").insert(0, "shared");
+    const docStore = makeDocStore();
+    await docStore.save("room_1", "note.md", 0, Y.encodeStateAsUpdate(saved));
+    const unsent: Array<[string, boolean]> = [];
+    const harness = createHarness({ onUnsentChanged: (_roomId, relativePath, value) => unsent.push([relativePath, value]), requestSnapshot: () => undefined }, docStore);
+    harness.disk.set("room_1/note.md", "shared");
+    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "note.md", crdtEpoch: 0 }]);
+    await harness.manager.ensureSession("room_1", "note.md");
+    await harness.manager.handleServerMessage({
+      type: "crdt_sync_step1", roomId: "room_1", relativePath: "note.md", epoch: 0,
+      stateVector: Buffer.from(Y.encodeStateVector(saved)).toString("base64")
+    } as SyncServerMessage);
+    await harness.manager.handleServerMessage({ type: "crdt_rejected", roomId: "room_1", relativePath: "note.md", code: "NOT_FOUND", message: "gone" } as SyncServerMessage);
+    expect(unsent).toEqual([]);
+  });
+
+  it("records the file of a new note soon after it was created, without waiting for another change", async () => {
+    const timers: Array<{ run: () => void; delayMs: number }> = [];
+    const onDocumentSaved = vi.fn();
+    const docStore = makeDocStore();
+    const harness = createHarness({
+      onDocumentSaved,
+      schedule: (run, delayMs) => { timers.push({ run, delayMs }); return timers.length - 1; },
+      cancel: (handle) => { timers[handle as number]!.run = () => undefined; }
+    }, docStore);
+    harness.disk.set("room_1/new.md", "new\n");
+    const session = await openFreshlyCreatedSession(harness, "room_1", "new.md");
+    const answer = async () => {
+      const step1 = harness.sent.find((message) => message.type === "crdt_sync_step1") as { requestId: string };
+      await harness.manager.handleServerMessage({
+        type: "crdt_sync_step2", requestId: step1.requestId, roomId: "room_1", relativePath: "new.md", epoch: 0,
+        update: Buffer.from(Y.encodeStateAsUpdate(new Y.Doc())).toString("base64")
+      } as SyncServerMessage);
+      expect(await session.initialSync).toBe(true);
+    };
+    for (const timer of timers.splice(0)) timer.run();
+    await vi.waitFor(async () => expect(await docStore.load("room_1", "new.md", 0)).toBeTruthy());
+    // Only a note that the relay has answered for counts as shared.
+    expect(onDocumentSaved).not.toHaveBeenCalled();
+    await answer();
+    await vi.waitFor(() => expect(onDocumentSaved).toHaveBeenCalledWith("room_1", "new.md", createHash("sha256").update("new\n").digest("hex")));
   });
 
   it("does not send an unidentified document to a relay with no shared history", async () => {

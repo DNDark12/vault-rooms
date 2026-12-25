@@ -352,7 +352,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     const saveSettings = vi.fn().mockResolvedValue(undefined);
     const internals = plugin as unknown as {
       selfInflictedRenames: Set<string>;
-      vaultAdapter: { rename: typeof rename };
+      vaultAdapter: { rename: typeof rename; exists: (path: string) => Promise<boolean> };
       roomCoordinators: Map<string, { handleLocalChange: typeof handleLocalChange }>;
       getActiveServer: () => ServerConnection;
       apiFor: () => { readFile: () => Promise<{ version: number; sha256: string }> };
@@ -364,7 +364,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       ) => Promise<void>;
     };
     internals.selfInflictedRenames = new Set();
-    internals.vaultAdapter = { rename };
+    internals.vaultAdapter = { rename, exists: async (path) => path === "Shared/Note.md" };
     internals.roomCoordinators = new Map([["room_1", { handleLocalChange }]]);
     internals.getActiveServer = () => active;
     internals.apiFor = () => ({ readFile: async () => ({ version: 4, sha256: "server-sha" }) });
@@ -387,6 +387,37 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       expect.objectContaining({ serverVersion: 4, serverSha256: "server-sha" })
     );
     expect(saveSettings).toHaveBeenCalledOnce();
+  });
+
+  it("leaves no mark of its own rename when the file has moved already", async () => {
+    const active = server();
+    const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;
+    plugin.settings = settings(active);
+    plugin.settings.mountedRooms.room_1 = { roomId: "room_1", serverId: active.id, mountPath: "Shared", files: {}, crdtEnabled: true };
+    const rename = vi.fn().mockResolvedValue(undefined);
+    const files = new Set(["Shared/New.md"]);
+    const internals = plugin as unknown as {
+      selfInflictedRenames: Set<string>;
+      vaultAdapter: { rename: typeof rename; exists: (path: string) => Promise<boolean> };
+      syncEngine: { keepFileInTheWay: (room: unknown, relativePath: string, deviceName: string) => Promise<void> };
+      renameCrdtDiskFile: (roomId: string, oldRelativePath: string, newRelativePath: string, copyName?: string) => Promise<void>;
+    };
+    internals.selfInflictedRenames = new Set();
+    internals.vaultAdapter = { rename, exists: async (path) => files.has(path) };
+    const keepFileInTheWay = vi.fn(async (_room: unknown, relativePath: string) => { files.delete(`Shared/${relativePath}`); });
+    internals.syncEngine = { keepFileInTheWay };
+
+    await internals.renameCrdtDiskFile("room_1", "Old.md", "New.md");
+    files.add("Shared/Old.md");
+    await internals.renameCrdtDiskFile("room_1", "Old.md", "New.md");
+    expect(internals.selfInflictedRenames.size).toBe(0);
+    expect(rename).not.toHaveBeenCalled();
+
+    expect(keepFileInTheWay).not.toHaveBeenCalled();
+    await internals.renameCrdtDiskFile("room_1", "Old.md", "New.md", "Laptop");
+    expect(keepFileInTheWay).toHaveBeenCalledWith(plugin.settings.mountedRooms.room_1, "New.md", "Laptop");
+    expect(internals.selfInflictedRenames.size).toBe(1);
+    expect(rename).toHaveBeenCalledOnce();
   });
 
   it("converts an uncommitted offline rename using the original tracked baseline for the delete", async () => {
@@ -440,6 +471,28 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       expect.objectContaining({ serverVersion: 3, serverSha256: "old-sha" })
     );
     expect(saveSettings).toHaveBeenCalledOnce();
+  });
+
+  it("deletes the note under its old name, document included, when its refused rename was deleted too", async () => {
+    const active = server();
+    const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;
+    plugin.settings = settings(active);
+    plugin.settings.mountedRooms.room_1 = {
+      roomId: "room_1", serverId: active.id, mountPath: "Shared", crdtEnabled: true, canPushLocalEdits: true,
+      files: { "Old.md": { serverVersion: 3, serverSha256: "old-sha", localSha256: "old-sha", dirty: false } }
+    };
+    const steps: string[] = [];
+    Object.assign(plugin, {
+      roomCoordinators: new Map([["room_1", { handleLocalChange: (kind: string, path: string) => steps.push(`${kind} ${path}`) }]]),
+      crdtSessionManager: { forgetLocalDelete: async (_roomId: string, path: string) => { steps.push(`forget ${path}`); } },
+      getActiveServer: () => active,
+      saveSettings: vi.fn().mockResolvedValue(undefined)
+    });
+    await (plugin as unknown as { convertJournalOperationToCas: (roomId: string, operation: object, outcome: object) => Promise<void> })
+      .convertJournalOperationToCas("room_1", {
+        operationId: "op_rename", kind: "rename", oldRelativePath: "Old.md", relativePath: "Taken.md", queuedAt: "t", deleteAfterAck: true
+      }, { committed: false, relativePath: "Taken.md" });
+    expect(steps).toEqual(["forget Old.md", "delete Old.md"]);
   });
 
   it("replaces only the socket while retaining the live Y.Doc manager, editor bindings, and watchers", async () => {

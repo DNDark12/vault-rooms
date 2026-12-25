@@ -85,12 +85,28 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
       const blobKeys = target ? repo.listBlobKeysForFile(target.id) : [];
       const result = await repo.durable(() => repo.renameFileById({ roomId: room.id, fileId: before.id, relativePath, actorUserId: principal.userId }));
       const file = repo.getFileById(before.id)!;
+      // Announced before anything else is awaited: a teammate's update handled in between would be refused under
+      // the old name before that teammate could know the new one.
+      let announceFailed = false;
+      if (!before.path_collision && currentRoom.crdt_enabled && isCrdtEligiblePath(file.relative_path)) {
+        try {
+          const aclRules = repo.listAclRulesForRoom(room.id);
+          const canRead = (recipient: typeof principal, path: string) => hasRoomPermission({ repo, principal: recipient, room: currentRoom, permission: "file:read", relativePath: path, aclRules });
+          options.connectionRegistry?.broadcastToRoom(room.id, { type: "remote_crdt_rename", roomId: room.id, oldRelativePath: before.relative_path, relativePath: file.relative_path, epoch: file.crdt_epoch, renamedBy: { userId: principal.userId, displayName: principal.userDisplayName } }, {
+            canReceive: recipient => canRead(recipient, before.relative_path) && canRead(recipient, file.relative_path),
+            connectionFilter: connection => connection.capabilities.crdt
+          });
+        } catch (error) {
+          announceFailed = true;
+          console.warn("Vault Rooms relay: could not announce a repaired file name", error);
+        }
+      }
       const deletedVersion = Math.max(before.version + 1, ...repo.listFiles(room.id).filter(row => row.path_key === before.path_key && row.deleted_at).map(row => row.version));
-      return { before, result, blobKeys, file, deletedVersion, crdtEnabled: currentRoom.crdt_enabled };
+      return { before, result, blobKeys, file, deletedVersion, announceFailed, crdtEnabled: currentRoom.crdt_enabled };
     });
     const { before, result, file, deletedVersion } = outcome;
     const updatedBy = { userId: principal.userId, displayName: principal.userDisplayName };
-    let needsSnapshot = Boolean(before.path_collision);
+    let needsSnapshot = Boolean(before.path_collision) || outcome.announceFailed;
     try {
       if (!before.path_collision) {
         const binaryFile = contentTypeForPath(file.relative_path) === "binary";
@@ -100,16 +116,11 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
         const latest = repo.getFileById(file.id);
         const currentRoom = repo.getRoom(room.id);
         if (currentRoom && latest && !latest.deleted_at && latest.id === current.id && latest.relative_path === file.relative_path && latest.version === file.version && latest.crdt_epoch === file.crdt_epoch && current.version === file.version) {
-          needsSnapshot = currentRoom.crdt_enabled !== outcome.crdtEnabled;
+          needsSnapshot ||= currentRoom.crdt_enabled !== outcome.crdtEnabled;
           const sameKey = before.path_key === file.path_key;
           const aclRules = repo.listAclRulesForRoom(room.id);
           const canRead = (recipient: typeof principal, path: string) => hasRoomPermission({ repo, principal: recipient, room: currentRoom, permission: "file:read", relativePath: path, aclRules });
           const liveEditing = Boolean(currentRoom.crdt_enabled) && isCrdtEligiblePath(file.relative_path);
-          if (liveEditing)
-            options.connectionRegistry?.broadcastToRoom(room.id, { type: "remote_crdt_rename", roomId: room.id, oldRelativePath: before.relative_path, relativePath: file.relative_path, epoch: file.crdt_epoch, renamedBy: updatedBy }, {
-              canReceive: recipient => canRead(recipient, before.relative_path) && canRead(recipient, file.relative_path),
-              connectionFilter: connection => connection.capabilities.crdt
-            });
           if (!sameKey)
             options.connectionRegistry?.broadcastToRoom(room.id, { type: "remote_file_delete", roomId: room.id, relativePath: before.relative_path, version: deletedVersion, deletedBy: updatedBy, deletedAt: new Date().toISOString() }, {
               canReceive: recipient => canRead(recipient, before.relative_path),

@@ -7,7 +7,7 @@ import { WebSocketServer } from "ws";
 import { FakeBinaryRelay } from "../test/fakeBinaryRelay.js";
 import { ControlledSocket, openSyncWorld, settle, type SyncWorld } from "../test/syncSocketWorld.js";
 import { RoomSyncSocket, toWsUrl, type RoomSyncSocketDeps } from "./syncWsClient.js";
-import { isMountedPathBlocked, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type VaultAdapter } from "./syncClient.js";
+import { moveNoteTracking, isMountedPathBlocked, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type VaultAdapter } from "./syncClient.js";
 import type { ServerConnection } from "./settings.js";
 import type { RelayApiClient } from "./apiClient.js";
 import type { CrdtWsBridge } from "./crdtSession.js";
@@ -900,7 +900,7 @@ describe("RoomSyncSocket remote_file_change CRDT session gating", () => {
     expect(applyChange).not.toHaveBeenCalled();
     expect(applyDelete).not.toHaveBeenCalled();
     // The journal still hears about it, so a delete it holds for that name can settle now.
-    expect(onProtectedRemoteDelete).toHaveBeenCalledWith("room_1", "Board.md");
+    expect(onProtectedRemoteDelete).toHaveBeenCalledWith("room_1", "Board.md", false);
     expect(vault.files.get("Vault Rooms/demo/Projects Demo/Board.md")).toBe("local offline note");
   });
 
@@ -956,6 +956,56 @@ describe("RoomSyncSocket remote_file_change CRDT session gating", () => {
 
     expect(handleServerMessage).not.toHaveBeenCalled();
   });
+
+  /** A note tracked as Board.md, and what the socket does when a peer renames it to Moved.md. */
+  async function renamedByPeer(overrides: Partial<ConstructorParameters<typeof RoomSyncSocket>[1]>) {
+    const room: MountedRoomState = { ...createRoom(), crdtEnabled: true };
+    room.files["Board.md"] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false };
+    const handleServerMessage = vi.fn(async () => { moveNoteTracking(room, "Board.md", "Moved.md"); });
+    const holdMissingDocument = vi.fn();
+    const vault = new FakeVaultAdapter();
+    const socket = new RoomSyncSocket(createServer(), {
+      ...createDeps(),
+      getMountedRoom: () => room,
+      syncEngine: new VaultSyncEngine(vault, new FakeApi()),
+      crdt: {
+        handleServerMessage, holdMissingDocument,
+        handleRoomSnapshot: () => undefined,
+        onConnected: () => undefined,
+        onDisconnected: () => undefined,
+        registerKnownEpoch: () => undefined,
+        isSessionOpen: () => false
+      },
+      ...overrides
+    });
+    socket.subscribe("room_1");
+    const refreshRoom = vi.spyOn(socket, "refreshRoom").mockImplementation(() => undefined);
+    const rename = () => (socket as unknown as { handleMessage: (raw: string) => Promise<void> }).handleMessage(JSON.stringify({
+      type: "remote_crdt_rename", roomId: "room_1", oldRelativePath: "Board.md", relativePath: "Moved.md", epoch: 0,
+      renamedBy: { userId: "user_2", displayName: "Teammate" }
+    }));
+    return { room, vault, handleServerMessage, holdMissingDocument, refreshRoom, rename };
+  }
+
+  it.each([true, false])("downloads a note again whose file went missing while a peer renamed it (missing: %s)", async (missing) => {
+    const { room, vault, handleServerMessage, refreshRoom, rename } = await renamedByPeer({});
+    // The user can delete or rename the file just before it gets its new name.
+    if (!missing) vault.files.set("Vault Rooms/demo/Projects Demo/Moved.md", "text");
+    await rename();
+    expect(handleServerMessage).toHaveBeenCalledOnce();
+    expect(Object.keys(room.files)).toEqual(missing ? [] : ["Moved.md"]);
+    expect(refreshRoom).toHaveBeenCalledTimes(missing ? 1 : 0);
+  });
+
+  it("closes the old name of a note that a peer moves to a name that waits for a queued operation", async () => {
+    const { handleServerMessage, holdMissingDocument, rename } = await renamedByPeer({
+      isCrdtPathProtected: (_roomId, relativePath) => relativePath === "Moved.md"
+    });
+    await rename();
+    expect(handleServerMessage).not.toHaveBeenCalled();
+    // Left open, the document would mix with the next note under its old name.
+    expect(holdMissingDocument).toHaveBeenCalledExactlyOnceWith("room_1", "Board.md");
+  });
 });
 
 describe("RoomSyncSocket.reconcileSnapshot", () => {
@@ -992,6 +1042,61 @@ describe("RoomSyncSocket.reconcileSnapshot", () => {
     expect(readFile).not.toHaveBeenCalled();
     expect(applyChange).not.toHaveBeenCalled();
     expect(vault.files.get("Vault Rooms/demo/Projects Demo/Board.md")).toBe("local offline edit");
+  });
+
+  it.each([true, false])("keeps the file of a note whose new name waits for a queued operation (waits: %s)", async (waits) => {
+    const vault = new FakeVaultAdapter();
+    vault.files.set("Vault Rooms/demo/Projects Demo/Board.md", "text");
+    const fileIdentity = { fileId: "file_1", epoch: 0 };
+    const room: MountedRoomState = { ...createRoom(), crdtEnabled: true, canPushLocalEdits: true };
+    room.files["Board.md"] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false, fileIdentity };
+    const api = new FakeApi();
+    const engine = new VaultSyncEngine(vault, api);
+    const applyDelete = vi.spyOn(engine, "applyRemoteDelete");
+    const socket = new RoomSyncSocket(createServer(), {
+      ...createDeps(),
+      getMountedRoom: () => room,
+      getApi: () => api as unknown as RelayApiClient,
+      syncEngine: engine,
+      isCrdtPathProtected: (_roomId, relativePath) => waits && relativePath === "Moved.md"
+    });
+    await (socket as unknown as { handleMessage: (raw: string) => Promise<void> }).handleMessage(JSON.stringify({
+      type: "room_snapshot", roomId: "room_1", files: [
+        { relativePath: "Board.md", version: 2, sha256: null, deleted: true },
+        // Without the queued operation another note has the new name, so the deleted name is just that.
+        { relativePath: "Moved.md", version: 1, sha256: "s1", deleted: false, crdtEpoch: 0, fileIdentity: waits ? fileIdentity : { fileId: "file_2", epoch: 0 } }
+      ]
+    }));
+    expect(applyDelete).toHaveBeenCalledTimes(waits ? 0 : 1);
+    expect(vault.files.has("Vault Rooms/demo/Projects Demo/Board.md")).toBe(waits);
+  });
+
+  it.each([
+    ["a snapshot has a new note there", { type: "room_snapshot", roomId: "room_1", files: [{ relativePath: "New.md", version: 1, sha256: "s1", deleted: false, crdtEpoch: 0 }] }],
+    ["a live change brings a new note there", {
+      type: "remote_file_change", roomId: "room_1", relativePath: "New.md", version: 1, sha256: "s1", content: "text", encoding: "utf8", crdtEpoch: 0,
+      updatedBy: { userId: "user_2", displayName: "Teammate" }, updatedAt: "2026-01-01"
+    }],
+    ["a peer deletes the note there", {
+      type: "remote_file_delete", roomId: "room_1", relativePath: "New.md", version: 2, deletedBy: { userId: "user_2", displayName: "Teammate" }, deletedAt: "2026-01-01"
+    }]
+  ])("asks again about a name once no queued operation holds it, when %s", async (_when, message) => {
+    let queued = true;
+    const room: MountedRoomState = { ...createRoom(), crdtEnabled: true, canPushLocalEdits: true };
+    const socket = new RoomSyncSocket(createServer(), {
+      ...createDeps(),
+      getMountedRoom: () => room,
+      isCrdtPathProtected: (_roomId, relativePath) => queued && relativePath === "New.md"
+    });
+    const requestSnapshot = vi.spyOn(socket as unknown as { recoverLostFrame: (roomId: string) => void }, "recoverLostFrame").mockImplementation(() => undefined);
+    await (socket as unknown as { handleMessage: (raw: string) => Promise<void> }).handleMessage(JSON.stringify(message));
+    expect(room.files).toEqual({});
+    socket.onQueuedOperationsChanged();
+    expect(requestSnapshot).not.toHaveBeenCalled();
+    queued = false;
+    socket.onQueuedOperationsChanged();
+    socket.onQueuedOperationsChanged();
+    expect(requestSnapshot).toHaveBeenCalledExactlyOnceWith("room_1");
   });
 
   it("still applies a reconnect snapshot without a CRDT epoch after live editing was disabled", async () => {

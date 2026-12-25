@@ -97,7 +97,17 @@ export type SyncClientMessage =
   | { type: "crdt_sync_step2"; requestId: string; roomId: string; relativePath: string; epoch: number; update: string }
   | { type: "crdt_update"; requestId: string; roomId: string; relativePath: string; epoch: number; update: string }
   // Atomic CRDT rename preserves file identity and epoch.
-  | { type: "crdt_rename"; requestId: string; operationId?: string; roomId: string; oldRelativePath: string; relativePath: string }
+  | {
+      type: "crdt_rename";
+      requestId: string;
+      operationId?: string;
+      roomId: string;
+      oldRelativePath: string;
+      relativePath: string;
+      /** The note the sender renamed. The relay answers NOT_FOUND when another one has the old name by now.
+       *  Older clients leave it out, and relays without guardedRenames go by the name alone. */
+      fileIdentity?: FileIdentity;
+    }
   | PresenceSet;
 
 /** Metadata that prefixes a raw binary frame; the original file bytes follow it. */
@@ -133,6 +143,8 @@ export type SyncServerMessage =
         guardedJournalDeletes?: boolean;
         /** POST files/delete checks the file ID and epoch on ordinary Markdown deletes. */
         guardedMarkdownDeletes?: boolean;
+        /** crdt_rename checks the file ID and epoch it is given. */
+        guardedRenames?: boolean;
         /** The relay sends raw binary frames and remote_file_available notices to clients that negotiate them. */
         rawBinarySyncV1?: boolean;
         /** The relay's per-file limit in original bytes. */

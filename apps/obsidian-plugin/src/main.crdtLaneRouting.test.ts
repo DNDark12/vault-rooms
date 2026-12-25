@@ -209,7 +209,8 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
       renameSession,
       resumeRoom: vi.fn().mockResolvedValue(undefined),
       isSessionOpen: vi.fn().mockReturnValue(false),
-      hasKnownDocument: (_roomId: string, relativePath: string) => knownDocuments.has(relativePath)
+      hasKnownDocument: (_roomId: string, relativePath: string) => knownDocuments.has(relativePath),
+      forgetKnownDocument: (_roomId: string, relativePath: string) => { knownDocuments.delete(relativePath); }
     } as unknown as CrdtSessionManager;
     internals.crdtOperationJournal = {
       recordCreate,
@@ -340,18 +341,24 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
     expect(roomState.files["Board.md"]).toBeUndefined();
   });
 
-  it("creates a queued note only when a full snapshot shows the relay never had it", async () => {
+  it("creates a queued note only when a full snapshot shows that the relay never had it", async () => {
     const { internals, roomState, vaultAdapter, ensureSession } = setUp({ persistedCrdtEnabled: true, visibleRoomCrdtEnabled: true });
     roomState.pendingCrdtTextPaths = ["Repaired.md"];
     roomState.files["Repaired.md"] = { serverVersion: 0, serverSha256: null, localSha256: null, dirty: true };
     vi.spyOn(vaultAdapter, "exists").mockResolvedValue(true);
     const other = { relativePath: "Other.md", version: 1, sha256: "s", deleted: false };
 
+    const deleted = { ...other, relativePath: "Repaired.md", sha256: null, deleted: true };
     await internals.reconcilePendingCrdtText("room_1", [other]);
-    await internals.reconcilePendingCrdtText("room_1", [{ ...other, relativePath: "Repaired.md", sha256: null, deleted: true }], true);
+    // A teammate deleted this very note: opening it would bring it back.
+    const unshared = roomState.files["Repaired.md"];
+    roomState.files["Repaired.md"] = { ...unshared, serverSha256: "shared" };
+    await internals.reconcilePendingCrdtText("room_1", [deleted], true);
     expect(ensureSession).not.toHaveBeenCalled();
 
-    await internals.reconcilePendingCrdtText("room_1", [other], true);
+    // Any other note that had the name before does not matter.
+    roomState.files["Repaired.md"] = unshared;
+    await internals.reconcilePendingCrdtText("room_1", [other, deleted], true);
     expect(ensureSession).toHaveBeenCalledWith("room_1", "Repaired.md", { brandNewNote: false });
     expect(roomState.pendingCrdtTextPaths).toEqual([]);
   });
@@ -499,6 +506,35 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
 
     expect(roomState.files["Board.md"]?.localDeleted).toBe(true);
     expect(forgetLocalDelete.mock.calls).toEqual([["room_1", "Board.md"]]);
+  });
+
+  it("downloads the note that had the name when the file waiting for that name is deleted", async () => {
+    const { internals, roomState, vaultAdapter } = setUp({ persistedCrdtEnabled: true });
+    const requestSnapshot = vi.fn();
+    Object.assign(internals, { syncSocket: { requestSnapshot } });
+    internals.crdtOperationJournal.recordDelete.mockResolvedValue({ handled: false, relativePath: "Old.md", nameReleased: true });
+    internals.watchMountedRoom("room_1");
+    vaultAdapter.emit({ type: "delete", path: `${roomState.mountPath}/Taken.md` });
+    await vi.waitFor(() => expect(requestSnapshot).toHaveBeenCalledExactlyOnceWith("room_1"));
+  });
+
+  it("retries the waiting rename once this device's own delete of that name got through", async () => {
+    const { plugin, internals, roomState, vaultAdapter } = setUp({ persistedCrdtEnabled: true });
+    plugin.settings.debounceMs = 0;
+    const noteRemoteDelete = vi.fn();
+    Object.assign(internals.crdtOperationJournal, { noteRemoteDelete });
+    internals.crdtOperationJournal.recordDelete.mockResolvedValue({ handled: false, relativePath: "Taken.md" });
+    const deleteFile = vi.spyOn((internals.syncEngine as unknown as { api: RelayFileApi }).api, "deleteFile")
+      .mockResolvedValue({ ok: true, relativePath: "Taken.md", version: 4 });
+    roomState.files["Taken.md"] = { serverVersion: 3, serverSha256: "s3", localSha256: "s3", dirty: false };
+    roomState.pendingCrdtOperations = [{ operationId: "r1", kind: "rename", oldRelativePath: "Old.md", relativePath: "Taken.md", queuedAt: "t" }];
+    // The renamed note's file is under the name already.
+    vaultAdapter.exists = async () => true;
+    internals.watchMountedRoom("room_1");
+    vaultAdapter.emit({ type: "delete", path: `${roomState.mountPath}/Taken.md` });
+    await vi.waitFor(() => expect(noteRemoteDelete).toHaveBeenCalledExactlyOnceWith("room_1", "Taken.md"));
+    expect(deleteFile).toHaveBeenCalledOnce();
+    expect(roomState.files["Taken.md"]).toBeUndefined();
   });
 
   it("routes to the legacy CAS lane for a non-CRDT room (visibleRooms confirms crdtEnabled: false even though a stale persisted flag says true)", () => {

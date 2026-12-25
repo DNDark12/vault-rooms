@@ -507,12 +507,15 @@ describe("CrdtOperationJournal", () => {
         deleteAfterAck: true
       }
     ];
-    const h = harness(attemptedRoom);
+    const resolveCreate = vi.fn().mockResolvedValue({ relativePath: "Gone 1.md" });
+    const h = harness(attemptedRoom, { resolveCreate });
     h.journal.markSnapshotReady("room_1", true);
     await h.journal.drain("room_1");
 
-    expect(h.sends).toEqual([{ kind: "create", operationId: "op_attempted_create", relativePath: "Gone.md" }]);
-    expect(h.deletes).toEqual(["Gone.md"]);
+    expect(resolveCreate).toHaveBeenCalledWith("room_1", "Gone.md", "op_attempted_create", undefined);
+    // Opened, the note would move a file that has its old name by now.
+    expect(h.sends).toEqual([]);
+    expect(h.deletes).toEqual(["Gone 1.md"]);
     expect(attemptedRoom.pendingCrdtOperations).toEqual([]);
   });
 
@@ -658,6 +661,235 @@ describe("CrdtOperationJournal", () => {
     ]);
   });
 
+  it.each([true, false])("trusts a rename made while connected only when this device has the note (has it: %s)", async (known) => {
+    const state = room();
+    const rename = vi.fn(async (_roomId: string, _oldRelativePath: string, relativePath: string) => ({ relativePath }));
+    const onRenameHeld = vi.fn();
+    const h = harness(state, { rename, onRenameHeld, isRenameChecked: () => false, isNameShared: () => true, isNoteKnown: () => known });
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    h.existingPaths.add("New.md");
+    await h.journal.recordRename("room_1", "Old.md", "New.md");
+    await h.journal.drain("room_1");
+    // Otherwise a teammate's rename took the note away first, and the old name may be another note's.
+    expect(rename).toHaveBeenCalledTimes(known ? 1 : 0);
+    expect(onRenameHeld).toHaveBeenCalledTimes(known ? 0 : 1);
+  });
+
+  it("holds only a note that can be the one it asked the relay to create", async () => {
+    const state = room();
+    state.pendingCrdtOperations = [{ operationId: "c1", kind: "create", relativePath: "Note.md", queuedAt: "t", attemptedAt: "t" }];
+    const known = new Set(["Note (Ann).md"]);
+    const { journal } = harness(state, { isNoteKnown: (_roomId, relativePath) => known.has(relativePath) });
+    const held = (relativePath: string) => journal.isPathProtected("room_1", relativePath);
+    expect(["Note.md", "Note (Bob).md", "note (Bob) 2.md"].map(held)).toEqual([true, true, true]);
+    expect(["Note (Ann).md", "Notes.md", "Other (Bob).md", "Note (Bob).canvas"].map(held)).toEqual([false, false, false, false]);
+    state.pendingCrdtOperations[0]!.acknowledgedFor = "Note.md";
+    expect(held("Note (Bob).md")).toBe(false);
+  });
+
+  describe("a rename to a name that another note has", () => {
+    const taken = () => new CrdtRejectedError("FILE_EXISTS", "A file already exists at the new path.");
+    const rename = (oldRelativePath: string, relativePath: string, operationId: string, queuedAt: string, more = {}) =>
+      ({ operationId, kind: "rename" as const, oldRelativePath, relativePath, queuedAt, ...more });
+
+    /** The relay has another note at each name in `names`. */
+    function relayWith(names: string[], operations: MountedRoomState["pendingCrdtOperations"], overrides: Partial<CrdtOperationJournalDeps> = {}) {
+      const state = room();
+      state.pendingCrdtOperations = operations;
+      const sent: string[] = [];
+      const errors: string[] = [];
+      const onNameReleased = vi.fn();
+      const h = harness(state, {
+        rename: async (_roomId, oldRelativePath, relativePath) => {
+          sent.push(`${oldRelativePath} > ${relativePath}`);
+          if (names.includes(relativePath)) throw taken();
+          return { relativePath };
+        },
+        onReplayError: (_roomId, operation) => { errors.push(operation.relativePath); },
+        onNameReleased,
+        ...overrides
+      });
+      for (const operation of operations ?? []) h.existingPaths.add(operation.relativePath);
+      const connect = async () => {
+        h.journal.markSnapshotReady("room_1", true);
+        await h.journal.drain("room_1");
+      };
+      return { ...h, state, sent, errors, onNameReleased, connect };
+    }
+
+    it("waits alone, says so once per snapshot, and goes on when the name is free", async () => {
+      const names = ["Taken.md"];
+      const h = relayWith(names, [
+        rename("Old.md", "Taken.md", "r1", "t"),
+        { operationId: "c1", kind: "create", relativePath: "Free.md", queuedAt: "t" }
+      ]);
+      await h.connect();
+      h.existingPaths.add("Later.md");
+      await h.journal.recordCreate("room_1", "Later.md");
+      await h.journal.drain("room_1");
+      expect(h.sends.map((send) => send.relativePath)).toEqual(["Free.md", "Later.md"]);
+      expect(h.errors).toEqual(["Taken.md"]);
+      expect(h.state.pendingCrdtOperations).toEqual([expect.objectContaining({ oldRelativePath: "Old.md", relativePath: "Taken.md" })]);
+      await h.connect();
+      expect(h.errors).toEqual(["Taken.md", "Taken.md"]);
+      expect(h.onNameReleased).not.toHaveBeenCalled();
+
+      names.length = 0;
+      h.journal.noteRemoteDelete("room_1", "Taken.md");
+      await h.journal.drain("room_1");
+      expect(h.state.pendingCrdtOperations).toEqual([]);
+      // What happened under the name meanwhile was skipped here.
+      expect(h.onNameReleased).toHaveBeenCalledOnce();
+    });
+
+    it("waits until this device's delete of the note with that name reached the relay", async () => {
+      const names = ["Taken.md"];
+      const h = relayWith(names, [
+        rename("Old.md", "Taken.md", "r1", "t"),
+        rename("Third.md", "Old.md", "r2", "t"),
+        { operationId: "c1", kind: "create", relativePath: "Free.md", queuedAt: "t" }
+      ]);
+      h.state.files["Taken.md"] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false, localDeleted: true };
+      await h.connect();
+      // Not even tried, so the user is not told that the name is taken. A note that wants the old name waits with it.
+      expect(h.sent).toEqual([]);
+      expect(h.errors).toEqual([]);
+      expect(h.sends.map((send) => send.relativePath)).toEqual(["Free.md"]);
+
+      names.length = 0;
+      delete h.state.files["Taken.md"];
+      h.journal.noteRemoteDelete("room_1", "Unrelated.md");
+      await h.journal.drain("room_1");
+      h.journal.noteRemoteDelete("room_1", "Taken.md");
+      await h.journal.drain("room_1");
+      expect(h.sent).toEqual(["Old.md > Taken.md", "Third.md > Old.md"]);
+      expect(h.state.pendingCrdtOperations).toEqual([]);
+    });
+
+    it("asks the relay when that delete was given up", async () => {
+      const h = relayWith(["Taken.md"], [rename("Old.md", "Taken.md", "r1", "t")]);
+      h.state.files["Taken.md"] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false, localDeleted: true, syncError: "refused" };
+      await h.connect();
+      expect(h.errors).toEqual(["Taken.md"]);
+    });
+
+    it("takes the name the file was given after the rename was sent", async () => {
+      const h = relayWith(["Taken.md"], [
+        rename("Old.md", "Taken.md", "r1", "2026-08-03T00:00:00.000Z", { attemptedAt: "2026-08-03T00:00:01.000Z" }),
+        rename("Taken.md", "Final.md", "r2", "2026-08-03T00:00:02.000Z")
+      ]);
+      await h.connect();
+      expect(h.sent).toEqual(["Old.md > Taken.md", "Old.md > Final.md"]);
+      expect(h.state.pendingCrdtOperations).toEqual([]);
+      expect(h.errors).toEqual([]);
+    });
+
+    it.each([false, true])("takes the name the file was given since, after the note that has to leave it first (refused before: %s)", async (refusedBefore) => {
+      let seconds = 0;
+      const names = ["Taken.md"];
+      const sent: string[] = [];
+      let leaves: () => void = () => undefined;
+      const h = relayWith(names, [], {
+        now: () => new Date(Date.UTC(2026, 7, 3, 0, 0, seconds++)).toISOString(),
+        rename: async (_roomId, oldRelativePath, relativePath) => {
+          if (names.includes(relativePath)) throw taken();
+          if (refusedBefore && relativePath === "Else.md") await new Promise<void>((resolve) => { leaves = resolve; });
+          sent.push(`${oldRelativePath} > ${relativePath}`);
+          return { relativePath };
+        }
+      });
+      const move = async (oldRelativePath: string, relativePath: string) => {
+        h.existingPaths.delete(oldRelativePath);
+        h.existingPaths.add(relativePath);
+        await h.journal.recordRename("room_1", oldRelativePath, relativePath);
+      };
+      if (refusedBefore) await h.connect();
+      await move("Old.md", "Taken.md");
+      if (refusedBefore) await vi.waitFor(() => expect(h.errors).toEqual(["Taken.md"]));
+      await move("Next.md", "Else.md");
+      if (refusedBefore) await vi.waitFor(() => expect(h.state.pendingCrdtOperations?.[0]?.attemptedAt).toBeDefined());
+      await move("Taken.md", "Next.md");
+      leaves();
+      if (!refusedBefore) await h.connect();
+      await h.journal.drain("room_1");
+      expect(sent).toEqual(["Next.md > Else.md", "Old.md > Next.md"]);
+      expect(h.state.pendingCrdtOperations).toEqual([]);
+    });
+
+    it("keeps two notes apart that take each other's names while the name in between is taken", async () => {
+      let seconds = 0;
+      const h = relayWith(["Taken.md"], [], { now: () => new Date(Date.UTC(2026, 7, 3, 0, 0, seconds++)).toISOString() });
+      const move = async (oldRelativePath: string, relativePath: string) => {
+        h.existingPaths.delete(oldRelativePath);
+        h.existingPaths.add(relativePath);
+        await h.journal.recordRename("room_1", oldRelativePath, relativePath);
+        await h.journal.drain("room_1");
+      };
+      await h.connect();
+      await move("One.md", "Taken.md");
+      await move("Two.md", "One.md");
+      await move("Taken.md", "Two.md");
+      await h.connect();
+      expect(new Set(h.sent)).toEqual(new Set(["One.md > Taken.md"]));
+      expect(h.state.pendingCrdtOperations?.map((operation) => operation.relativePath)).toEqual(["Taken.md", "One.md", "Two.md"]);
+
+      // The user picks a free name.
+      await move("Two.md", "Free.md");
+      expect(h.sent.slice(-2)).toEqual(["One.md > Free.md", "Two.md > One.md"]);
+      expect(h.state.pendingCrdtOperations).toEqual([]);
+    });
+
+    it("does not take the name of another note that had left the wanted one before", async () => {
+      const operations = [
+        rename("Old.md", "Taken.md", "r1", "2026-08-02T00:00:00.000Z"),
+        rename("Taken.md", "Other.md", "r2", "2026-08-02T00:00:01.000Z")
+      ];
+      const h = relayWith(["Taken.md"], operations);
+      await h.connect();
+      expect(h.sent).toEqual(["Old.md > Taken.md"]);
+      expect(h.state.pendingCrdtOperations?.map((operation) => operation.relativePath)).toEqual(["Taken.md", "Other.md"]);
+    });
+
+    it("sends the name the user picks while the refusal is saved", async () => {
+      let pick = false;
+      const h = relayWith(["Taken.md"], [rename("Old.md", "Taken.md", "r1", "t")], {
+        persist: async () => {
+          const operation = h.state.pendingCrdtOperations?.[0];
+          if (!pick || operation?.attemptedAt) return;
+          pick = false;
+          operation!.relativePath = "Picked.md";
+        }
+      });
+      h.existingPaths.add("Picked.md");
+      pick = true;
+      await h.connect();
+      expect(h.sent).toEqual(["Old.md > Taken.md", "Old.md > Picked.md"]);
+      expect(h.state.pendingCrdtOperations).toEqual([]);
+      expect(h.errors).toEqual([]);
+    });
+
+    it("deletes the note under its old name when its file was deleted after the rename was sent", async () => {
+      const convertToCas = vi.fn().mockResolvedValue(undefined);
+      const h = relayWith(["Taken.md"], [
+        rename("Old.md", "Taken.md", "r1", "t", { attemptedAt: "t", deleteAfterAck: true }),
+        { operationId: "c1", kind: "create", relativePath: "Free.md", queuedAt: "t" }
+      ], { convertToCas });
+      await h.connect();
+      expect(convertToCas).toHaveBeenCalledExactlyOnceWith("room_1", expect.objectContaining({ oldRelativePath: "Old.md", deleteAfterAck: true }), { committed: false, relativePath: "Taken.md" });
+      expect(h.sends.map((send) => send.relativePath)).toEqual(["Free.md"]);
+      expect(h.state.pendingCrdtOperations).toEqual([]);
+      expect(h.onNameReleased).toHaveBeenCalledOnce();
+    });
+
+    it("tells the caller that the name is free when the user deletes the waiting file", async () => {
+      const h = relayWith(["Taken.md"], [rename("Old.md", "Taken.md", "r1", "t")]);
+      await h.connect();
+      expect(await h.journal.recordDelete("room_1", "Taken.md")).toEqual({ handled: false, relativePath: "Old.md", nameReleased: true });
+      expect(h.state.pendingCrdtOperations).toEqual([]);
+    });
+  });
+
   it("quarantines a receipt owned by another device without changing its operation ID", async () => {
     const pendingRoom = room();
     pendingRoom.pendingCrdtOperations = [
@@ -743,7 +975,7 @@ describe("CrdtOperationJournal", () => {
     );
   });
 
-  it("does not rebase a follower before the acknowledged local follow-up succeeds", async () => {
+  it("keeps the assigned name of an acknowledged create when the local follow-up fails", async () => {
     const followUpError = Object.assign(new Error("Disk temporarily unavailable."), { code: "EIO" });
     let deleteAttempts = 0;
     const pendingRoom = room();
@@ -766,7 +998,7 @@ describe("CrdtOperationJournal", () => {
     ];
     const onReplayError = vi.fn();
     const h = harness(pendingRoom, {
-      create: async () => ({ relativePath: "Draft 1.md" }),
+      resolveCreate: async () => ({ relativePath: "Draft 1.md" }),
       queueDelete: async () => {
         deleteAttempts += 1;
         if (deleteAttempts === 1) throw followUpError;
@@ -781,13 +1013,14 @@ describe("CrdtOperationJournal", () => {
     expect(pendingRoom.pendingCrdtOperations).toEqual([
       expect.objectContaining({
         operationId: "op_create",
-        relativePath: "Draft.md",
+        relativePath: "Draft 1.md",
+        acknowledgedFor: "Draft.md",
         attemptedAt: "2026-08-03T00:00:01.000Z",
         deleteAfterAck: true
       }),
       expect.objectContaining({
         operationId: "op_rename",
-        oldRelativePath: "Draft.md",
+        oldRelativePath: "Draft 1.md",
         relativePath: "Final.md"
       })
     ]);

@@ -241,6 +241,11 @@ function sanitizedHeldDelete(value: Record<string, unknown>): { heldDelete?: Hel
   return relativePath ? { heldDelete: { reason: held.reason, relativePath } } : {};
 }
 
+function sanitizedAcknowledgement(value: Record<string, unknown>): { acknowledgedFor?: string } {
+  const acknowledgedFor = typeof value.attemptedAt === "string" ? sanitizedJournalPath(value.acknowledgedFor) : null;
+  return acknowledgedFor ? { acknowledgedFor } : {};
+}
+
 function sanitizePendingCrdtOperation(value: unknown): PendingCrdtOperation | null {
   if (!isRecord(value)) return null;
   if (
@@ -261,6 +266,7 @@ function sanitizePendingCrdtOperation(value: unknown): PendingCrdtOperation | nu
     relativePath,
     queuedAt: value.queuedAt,
     ...(typeof value.attemptedAt === "string" ? { attemptedAt: value.attemptedAt } : {}),
+    ...sanitizedAcknowledgement(value),
     ...(value.deleteAfterAck === true ? { deleteAfterAck: true as const } : {}),
     ...sanitizedHeldDelete(value)
   };

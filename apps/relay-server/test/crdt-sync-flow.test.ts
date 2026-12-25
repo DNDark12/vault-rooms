@@ -1150,6 +1150,37 @@ describe("CRDT sync flow (Phase 4)", () => {
       expect(messageQueues.get(peer)?.filter((message) => (message as { type?: string }).type === "remote_crdt_rename")).toHaveLength(0);
     });
 
+    it("refuses a rename when another note has the old name by now, but still answers a repeated one", async () => {
+      const { app, owner, room } = await setupCrdtRoom();
+      const socket = await connect(app);
+      await helloAndSubscribe(socket, owner.deviceToken, room.id);
+      const create = async (relativePath: string) => {
+        socket.sendJson({ type: "crdt_create", requestId: `create-${relativePath}`, roomId: room.id, relativePath });
+        const created = await nextMessage(socket, "crdt_created");
+        return { fileId: created.documentId, epoch: created.epoch };
+      };
+      const rename = async (oldRelativePath: string, relativePath: string, operationId: string, fileIdentity: unknown) => {
+        socket.sendJson({ type: "crdt_rename", requestId: operationId, operationId, roomId: room.id, oldRelativePath, relativePath, fileIdentity });
+        const answer = () => messageQueues.get(socket)!.findIndex((message) => (message as { requestId?: string }).requestId === operationId);
+        await vi.waitFor(() => expect(answer()).not.toBe(-1), { timeout: 2_000 });
+        return messageQueues.get(socket)!.splice(answer(), 1)[0];
+      };
+      const first = await create("note.md");
+      expect(await rename("note.md", "moved.md", "op-1", first)).toMatchObject({ type: "crdt_renamed", relativePath: "moved.md" });
+      const second = await create("note.md");
+      // Same name and same epoch: only the file ID tells the two notes apart.
+      expect(second.epoch).toBe(first.epoch);
+
+      expect(await rename("note.md", "mine.md", "op-2", first)).toMatchObject({ type: "crdt_rejected", code: "NOT_FOUND" });
+      expect(await rename("note.md", "mine.md", "op-3", { ...second, epoch: second.epoch + 1 })).toMatchObject({ type: "crdt_rejected", code: "NOT_FOUND" });
+      expect(await rename("note.md", "moved.md", "op-1", first)).toMatchObject({ type: "crdt_renamed", oldRelativePath: "note.md", relativePath: "moved.md" });
+      const files = (await app.inject({ method: "GET", url: `/api/rooms/${room.id}/files`, headers: { authorization: `Bearer ${owner.deviceToken}` } })).json().files as
+        Array<{ relativePath: string; deleted: boolean; fileIdentity: unknown }>;
+      expect(files.filter((file) => !file.deleted).map((file) => [file.relativePath, file.fileIdentity]).sort()).toEqual([["moved.md", first], ["note.md", second]]);
+
+      expect(await rename("note.md", "mine.md", "op-2b", second)).toMatchObject({ type: "crdt_renamed", relativePath: "mine.md" });
+    });
+
     it("renames in place, preserving the file's epoch/identity and content (no re-seed, no data loss)", async () => {
       const { app, owner, room } = await setupCrdtRoom();
       const socket = await connect(app);

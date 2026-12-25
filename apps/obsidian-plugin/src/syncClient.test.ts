@@ -2,7 +2,7 @@ import { canonicalBase64Sha256 } from "@vault-rooms/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { isTerminalSyncError, RoomPushCoordinator } from "./pushCoordinator.js";
 import { FakeBinaryRelay } from "../test/fakeBinaryRelay.js";
-import { canonicalPathForConflictCopy, createConflictCopyPath, documentFollowsFile, isRoomBlockedFileType, isRoomListedFileType, markDocumentSaved, mountPathForRoom, pullRemoteFile, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type RemoteFileContent, type VaultAdapter } from "./syncClient.js";
+import { canonicalPathForConflictCopy, createConflictCopyPath, documentFollowsFile, isNewLocalNote, isRoomBlockedFileType, isRoomListedFileType, markDocumentSaved, mountPathForRoom, pullRemoteFile, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type RemoteFileContent, type VaultAdapter } from "./syncClient.js";
 
 class FakeVaultAdapter implements VaultAdapter {
   files = new Map<string, string>();
@@ -837,6 +837,50 @@ describe("local files a remote change cannot overwrite", () => {
   });
 });
 
+describe("isNewLocalNote", () => {
+  const shared = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false };
+  it.each([
+    ["nothing is shared there", undefined, true],
+    ["a shared note is there", shared, false],
+    // Before the delete is sent, the file coming back is an edit of the same note.
+    ["its delete was not sent", { ...shared, localDeleted: true }, false],
+    ["its delete was sent and not answered", { ...shared, localDeleted: true, deleteSent: true as const }, true]
+  ])("tells a new file from an edit of the note when %s", (_when, tracked, isNew) => {
+    const room: MountedRoomState = { roomId: "room_1", mountPath: "Notes", crdtEnabled: true, files: tracked ? { "note.md": tracked } : {} };
+    expect(isNewLocalNote(room, "note.md", false)).toBe(isNew);
+  });
+});
+
+describe("a name whose note was deleted", () => {
+  const TOMBSTONE = { serverVersion: 2, serverSha256: null, localSha256: null, dirty: false };
+
+  function withTombstone() {
+    const vault = new FakeVaultAdapter();
+    const retireReplacedDocument = vi.fn(async () => undefined);
+    const engine = new VaultSyncEngine(vault, new FakeApi(), undefined, undefined, { matchesBaseline: async () => true, retireReplacedDocument });
+    const room: MountedRoomState = { roomId: "room_1", mountPath: "Notes", crdtEnabled: true, canPushLocalEdits: true, files: { "note.md": { ...TOMBSTONE } } };
+    return { vault, engine, room, retireReplacedDocument };
+  }
+
+  // Its saved document would open as the next note's, whose epoch can be the same.
+  it("loses the deleted note's document before the next note is written there", async () => {
+    const { vault, engine, room, retireReplacedDocument } = withTombstone();
+    await engine.applyRemoteChange(room, {
+      relativePath: "note.md", version: 3, sha256: "s3", content: "next", fileIdentity: { fileId: "file_2", epoch: 0 }
+    } as Parameters<VaultSyncEngine["applyRemoteChange"]>[1], "Mac");
+    expect(vault.files.get("Notes/note.md")).toBe("next");
+    expect(retireReplacedDocument).toHaveBeenCalledExactlyOnceWith("room_1", "note.md", 0);
+  });
+
+  it("loses the deleted note's document before another note is renamed to it", async () => {
+    const { vault, engine, room, retireReplacedDocument } = withTombstone();
+    vault.files.set("Notes/other.md", "other");
+    room.files["other.md"] = { serverVersion: 1, serverSha256: "s1", localSha256: "s1", dirty: false, fileIdentity: { fileId: "file_2", epoch: 4 } };
+    expect(await engine.prepareRemoteRename(room, "other.md", "note.md", "Mac", 4)).toEqual({ applies: true });
+    expect(retireReplacedDocument).toHaveBeenCalledExactlyOnceWith("room_1", "note.md", undefined, 4);
+  });
+});
+
 describe("ordinary Markdown deletes", () => {
   it.each([true, false])("keeps the delete tied to the original baseline after a remote change (identity: %s)", async (hasIdentity) => {
     const vault = new FakeVaultAdapter();
@@ -859,6 +903,32 @@ describe("ordinary Markdown deletes", () => {
     expect(await vault.exists("Shared/Note.md")).toBe(false);
     await engine.pushLocalDelete(room, "Note.md");
     expect(remove.mock.calls[0]).toEqual(["room", "Note.md", 4, { identity: hasIdentity ? identity : undefined }]);
+  });
+
+  it.each([
+    ["a queued rename put another note's file there", true, "Other.md", true],
+    ["the note was created again", true, undefined, false],
+    ["only the spelling of the name changed", true, "note.md", false],
+    ["the room has no live editing", false, "Other.md", false]
+  ])("with a file at the deleted path because %s", async (_why, crdtEnabled, renamedFrom, sent) => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const remove = vi.spyOn(api, "deleteFile");
+    const engine = new VaultSyncEngine(vault, api);
+    const identity = { fileId: "original", epoch: 2 };
+    const room: MountedRoomState = {
+      roomId: "room", mountPath: "Shared", crdtEnabled,
+      files: { "Note.md": { serverVersion: 4, serverSha256: "sha", localSha256: "sha", dirty: false, localDeleted: true, fileIdentity: identity } },
+      ...(renamedFrom && { pendingCrdtOperations: [
+        { operationId: "r1", kind: "rename", oldRelativePath: renamedFrom, relativePath: "Note.md", queuedAt: "t" }
+      ] })
+    };
+    await vault.write("Shared/Note.md", "other text");
+    await engine.pushLocalDelete(room, "Note.md");
+    expect(remove.mock.calls).toEqual(sent ? [["room", "Note.md", 4, { identity }]] : []);
+    if (sent) expect(room.files["Note.md"]).toBeUndefined();
+    else expect(room.files["Note.md"]).toMatchObject({ localDeleted: false });
+    expect(await vault.read("Shared/Note.md")).toBe("other text");
   });
 
   function preIdentityDelete(crdtEnabled: boolean | undefined, ...results: Array<Error | "ok">) {

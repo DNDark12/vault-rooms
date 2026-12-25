@@ -170,6 +170,7 @@ function helloOkCapabilities(maxFileBytes: number) {
     portablePaths: true,
     guardedJournalDeletes: true,
     guardedMarkdownDeletes: true,
+    guardedRenames: true,
     rawBinarySyncV1: true,
     maxFileBytes
   };
@@ -709,7 +710,8 @@ async function handleMessage(
         oldRelativePath: normalizedOldPath,
         relativePath: normalizedNewPath,
         actorUserId: connection.principal.userId,
-        actorDisplayName: connection.principal.userDisplayName
+        actorDisplayName: connection.principal.userDisplayName,
+        fileIdentity: message.fileIdentity
       };
       const targetBeforeRename = repo.getFile(room.id, normalizedNewPath);
       const targetBlobKeys = targetBeforeRename?.deleted_at ? repo.listBlobKeysForFile(targetBeforeRename.id) : [];
@@ -725,7 +727,8 @@ async function handleMessage(
             return applied.result;
           })
         : repo.renameFile(renameInput);
-      await options.contentWriteService.collectOrphanedBlobKeys(targetBlobKeys);
+      // Nothing may be awaited from here until the rename is broadcast: a teammate's update handled in between
+      // would be refused under the old name before that teammate could know the new one.
       // A rename is path-only and deliberately leaves crdt_epoch untouched, so presence keyed by
       // (roomId, relativePath, epoch) does *not* follow the document - it would orphan at the old
       // path and render a second caret for the same person. Clear the old path before either side
@@ -809,6 +812,12 @@ async function handleMessage(
           // subscribers pick the note up from their next room_snapshot instead.
           console.error(`Vault Rooms relay: could not read "${result.relativePath}" to announce its rename`, error);
         }
+      }
+      try {
+        await options.contentWriteService.collectOrphanedBlobKeys(targetBlobKeys);
+      } catch (error) {
+        // Already acknowledged as well; the storage maintenance sweep collects what is left.
+        console.error("Vault Rooms relay: could not collect the content a rename replaced", error);
       }
     } catch (error) {
       sendCrdtRejection(connection.socket, message.requestId, roomId, relativePath, error);

@@ -234,7 +234,7 @@ describe("unwatched live Markdown", () => {
     expect([...files]).toContainEqual([expect.stringContaining("(conflict "), "unwatched edit"]);
     expect(room.pendingCrdtTextPaths).toEqual([]);
     if (deleted) {
-      expect(retireReplacedDocument).toHaveBeenCalledExactlyOnceWith(room.roomId, "Note.md");
+      expect(retireReplacedDocument).toHaveBeenCalledExactlyOnceWith(room.roomId, "Note.md", undefined, 0);
     } else {
       expect(retireReplacedDocument).toHaveBeenCalledExactlyOnceWith(room.roomId, "Note.md", 0);
       expect(retireReplacedDocument.mock.invocationCallOrder[0]!).toBeLessThan(vault.create.mock.invocationCallOrder[0]!);

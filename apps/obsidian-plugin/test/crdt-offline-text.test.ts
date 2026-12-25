@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { BASE, MOUNT, NOTE, settle, sharedNote, typeOffline, vaultPath, waitFor } from "./crdtTwoClientWorld.js";
+import { BASE, MOUNT, NOTE, settle, sharedNote, typeOffline, vaultPath, waitFor, withoutFileIdentities } from "./crdtTwoClientWorld.js";
 
 describe("CRDT two-client: text typed while disconnected", () => {
   it.each(["restart", "remount"])("shares text typed while disconnected after a %s", { timeout: 30_000 }, async (how) => {
@@ -61,15 +61,31 @@ describe("CRDT two-client: text typed while disconnected", () => {
     expect(await a.serverPaths()).toEqual([]);
   });
 
-  it("keeps text typed while disconnected when a teammate moved the note", { timeout: 30_000 }, async () => {
+  it("sends text typed while disconnected to the note under the name a teammate gave it", { timeout: 30_000 }, async () => {
     const { a, b } = await sharedNote();
     await typeOffline(b);
     await a.renameNote("moved.md");
     b.socket.connect();
-    await waitFor(() => b.vault.files.has(`${MOUNT}/moved.md`), "B to receive the moved note");
+    await waitFor(async () => (await a.serverTextAt("moved.md")) === `${BASE}B offline\n`, "relay to receive the offline text");
     await settle(2_000);
-    expect(b.conflictCopies()).toEqual([`${BASE}B offline\n`]);
+    for (const device of [a, b]) expect(Object.fromEntries(device.vault.files)).toEqual({ [`${MOUNT}/moved.md`]: `${BASE}B offline\n` });
     expect(await a.serverPaths()).toEqual(["moved.md"]);
-    expect(await a.serverTextAt("moved.md")).toBe(BASE);
+  });
+
+  it("keeps text typed while disconnected as a copy when an older relay cannot tell that a teammate moved the note", { timeout: 30_000 }, async () => {
+    const restoreIdentities = withoutFileIdentities();
+    try {
+      const { a, b } = await sharedNote();
+      await typeOffline(b);
+      await a.renameNote("moved.md");
+      b.socket.connect();
+      await waitFor(() => b.vault.files.has(`${MOUNT}/moved.md`), "B to receive the moved note");
+      await settle(2_000);
+      expect(b.conflictCopies()).toEqual([`${BASE}B offline\n`]);
+      expect(await a.serverPaths()).toEqual(["moved.md"]);
+      expect(await a.serverTextAt("moved.md")).toBe(BASE);
+    } finally {
+      restoreIdentities();
+    }
   });
 });

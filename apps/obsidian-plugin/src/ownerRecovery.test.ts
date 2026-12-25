@@ -77,11 +77,22 @@ describe("embedded owner receipt recovery", () => {
   it("keeps the exact create payload through settings reload", () => {
     const room = mounted("notes", "dev_old");
     room.pendingCrdtOperations = [
-      { kind: "create", relativePath: "A.md", operationId: "op_a", queuedAt: "t0", attemptedAt: "t1", adoptIfExists: true }
+      { kind: "create", relativePath: "A.md", operationId: "op_a", queuedAt: "t0", attemptedAt: "t1", adoptIfExists: true },
+      { kind: "rename", oldRelativePath: "B.md", relativePath: "D.md", operationId: "op_b", queuedAt: "t0", attemptedAt: "t1", acknowledgedFor: "C.md" }
     ];
     const settings = settingsWith([connection("dev_old")], { notes: room });
     const loaded = migrateVaultRoomsSettings(JSON.parse(JSON.stringify(settings))).settings;
     expect(loaded.mountedRooms.notes?.pendingCrdtOperations).toEqual(room.pendingCrdtOperations);
+  });
+
+  it("asks for the receipt of the name that the relay carried out, not of the one the file has by now", () => {
+    const room = mounted("notes", "dev_old");
+    room.pendingCrdtOperations = [
+      { kind: "rename", oldRelativePath: "B.md", relativePath: "D.md", operationId: "op_b", queuedAt: "t0", attemptedAt: "t1", acknowledgedFor: "C.md" },
+      { kind: "rename", oldRelativePath: "E.md", relativePath: "F.md", operationId: "op_e", queuedAt: "t0", attemptedAt: "t1" }
+    ];
+    const settings = settingsWith([connection("dev_old")], { notes: room });
+    expect(ownerRecoveryOperations(settings).map(({ operationId, relativePath }) => [operationId, relativePath])).toEqual([["op_b", "C.md"], ["op_e", "F.md"]]);
   });
 
   it("retains the original payload and ID when the relay never committed an attempted create", () => {
@@ -155,7 +166,7 @@ describe("embedded owner receipt recovery", () => {
           repo.deleteFile({ roomId, relativePath: path, baseVersion: target.version, actorUserId: owner.user.id, receipt: { operationId: operationId!, deviceId: recovered.id } });
         },
         reconcilePath: async () => undefined,
-        resolveCreate: async () => { throw new Error("unexpected CAS"); },
+        resolveCreate: async (_, relativePath, operationId) => repo.createCrdtFileIdempotent({ ...newActor, relativePath, operationId }).result,
         resolveRename: async () => { throw new Error("unexpected CAS"); },
         convertToCas: async () => { throw new Error("unexpected CAS"); },
         onUnsupported: () => { throw new Error("missing receipts"); },

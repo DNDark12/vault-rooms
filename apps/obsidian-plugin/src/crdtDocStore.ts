@@ -151,7 +151,8 @@ export class CrdtDocStore {
   }
 
   /** Moves persisted state to a renamed path without changing its epoch. A document left there belongs to a note
-   *  that gave the name up, and Obsidian's adapter refuses to replace a file. */
+   *  that gave the name up, and Obsidian's adapter refuses to replace a file. A file that cannot be moved, as when
+   *  an antivirus holds it, is written again under the new path. */
   async rename(roomId: string, oldRelativePath: string, newRelativePath: string, epoch: number): Promise<void> {
     const { path: oldPath } = await this.keyFor(roomId, oldRelativePath, epoch);
     if (!(await this.adapter.exists(oldPath))) {
@@ -160,7 +161,14 @@ export class CrdtDocStore {
     const { dir, path: newPath } = await this.keyFor(roomId, newRelativePath, epoch);
     await this.ensureDir(dir);
     if (newPath !== oldPath) await this.deleteEpoch(roomId, newRelativePath, epoch);
-    await this.adapter.rename(oldPath, newPath);
+    try {
+      await this.adapter.rename(oldPath, newPath);
+    } catch (error) {
+      if (newPath === oldPath || await this.adapter.exists(newPath)) throw error;
+      await this.save(roomId, newRelativePath, epoch, new Uint8Array(await this.adapter.readBinary(oldPath)), true);
+      // Left behind, the next note to take the old name at this epoch would open with it.
+      await this.deleteEpoch(roomId, oldRelativePath, epoch);
+    }
   }
 
   /** Cleanup on epoch bump (contract 1.12): removes the specific stale entry for a superseded

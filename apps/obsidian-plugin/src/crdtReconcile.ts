@@ -157,3 +157,52 @@ export function reconcileYTextWithDiskText(ytext: Y.Text, diskText: string, orig
   }
   return true;
 }
+
+/**
+ * True when `text` has nothing `newer` lacks: every line of it is in `newer`, in order. A line cut short, as in a
+ * file saved in the middle of typing, counts as there. With `base`, the text both started from, it is false as well
+ * when `text` dropped a line of `base`, or the end of one, that `newer` still has: that was a deletion.
+ */
+export function addsNothingTo(newer: string, text: string, base?: string): boolean {
+  if (text === "" && !base) return true;
+  const newerLines = newer.split("\n");
+  const textLines = text.split("\n");
+  const baseLines = base?.split("\n") ?? [];
+  const unchanged = matchLines(baseLines, textLines, (line, other) => line === other);
+  if (!unchanged) return false;
+  const changed = baseLines.filter((_line, index) => !unchanged.indexes.has(index));
+  // `line` goes on after `other` the way a line of `base` did, so the file lost that end and `newer` did not.
+  const lostEnd = (line: string, other: string) => changed.some((from) => from.startsWith(other) && from[other.length] === line[other.length]);
+  const kept = matchLines(newerLines, textLines, (line, other) => line === other || (other !== "" && line.startsWith(other) && !lostEnd(line, other)));
+  if (!kept || kept.matched !== kept.total) return false;
+  if (base === undefined) return true;
+  const fromBase = matchLines(newerLines, baseLines, (line, other) => line === other);
+  return fromBase !== undefined && [...fromBase.indexes].every((index) => kept.indexes.has(index));
+}
+
+/** The longest run of lines of `b` found in `a` in order, as indexes into `a`. Undefined when the texts are too large to compare. */
+function matchLines(a: string[], b: string[], same: (a: string, b: string) => boolean): { indexes: Set<number>; matched: number; total: number } | undefined {
+  const indexes = new Set<number>();
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) indexes.add(start++);
+  let end = 0;
+  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) indexes.add(a.length - 1 - end++);
+  const n = a.length - start - end;
+  const m = b.length - start - end;
+  if (n * m > MAX_DIFF_CELLS) return undefined;
+  const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      const skip = Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+      dp[i]![j] = same(a[start + i]!, b[start + j]!) ? Math.max(skip, dp[i + 1]![j + 1]! + 1) : skip;
+    }
+  }
+  for (let i = 0, j = 0; i < n && j < m;) {
+    if (same(a[start + i]!, b[start + j]!) && dp[i]![j] === dp[i + 1]![j + 1]! + 1) {
+      indexes.add(start + i++);
+      j++;
+    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) i++;
+    else j++;
+  }
+  return { indexes, matched: indexes.size, total: b.length };
+}

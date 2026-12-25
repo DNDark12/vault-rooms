@@ -20,6 +20,8 @@ export type RoomPushCoordinatorDeps = {
   /** Persists settings so pending state (dirty/localDeleted) survives a mid-debounce restart. */
   onPersist: () => void;
   onError: (relativePath: string, error: unknown) => void;
+  /** A local delete is settled: the relay has that note no more, or the user created it again. */
+  onDeleted?: (relativePath: string) => void;
   debounceMs: number;
   /** Checked before scheduling/running any push - lets the caller bail out if the room was
    *  unmounted or replaced while a debounce timer or retry was pending. */
@@ -168,7 +170,7 @@ export class RoomPushCoordinator {
       if (state.renamedToRelativePath) {
         this.enqueue(relativePath, () => this.pushPendingRename(relativePath, state.renamedToRelativePath!));
       } else if (state.localDeleted) {
-        this.enqueue(relativePath, () => this.deps.syncEngine.pushLocalDelete(this.deps.room, relativePath));
+        this.enqueue(relativePath, () => this.pushDelete(relativePath));
       } else if (state.dirty) {
         this.enqueue(relativePath, () => this.deps.syncEngine.pushLocalChange(this.deps.room, relativePath, this.deps.deviceName));
       }
@@ -222,8 +224,10 @@ export class RoomPushCoordinator {
       return;
     }
     room.files[trackedPath] = { ...current, localDeleted: true, syncError: undefined };
+    // An earlier delete that was given up says nothing about this one.
+    if (!current.localDeleted) delete room.files[trackedPath].deleteSent;
     this.deps.onPersist();
-    this.debounce(relativePath, () => this.enqueue(relativePath, () => this.deps.syncEngine.pushLocalDelete(room, relativePath)));
+    this.debounce(relativePath, () => this.enqueue(relativePath, () => this.pushDelete(relativePath)));
   }
 
   private isValidNewName(relativePath: string): boolean {
@@ -235,6 +239,13 @@ export class RoomPushCoordinator {
       this.deps.onError(relativePath, error);
     }
     return false;
+  }
+
+  private async pushDelete(relativePath: string): Promise<void> {
+    // The file came back meanwhile.
+    if (getMountedFileEntry(this.deps.room, relativePath)?.[1].localDeleted === false) return;
+    await this.deps.syncEngine.pushLocalDelete(this.deps.room, relativePath);
+    this.deps.onDeleted?.(relativePath);
   }
 
   private async pushPendingRename(oldRelativePath: string, relativePath: string): Promise<void> {

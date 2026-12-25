@@ -552,6 +552,33 @@ describe("RoomPushCoordinator", () => {
     coordinator.dispose();
   });
 
+  it("reports a delete that got through, sent at once or after a reconnect, but not a failed one", async () => {
+    const vault = new FakeVaultAdapter();
+    const engine = new VaultSyncEngine(vault, new FakeApi());
+    const room = createRoom();
+    const tracked = () => ({ serverVersion: 2, serverSha256: "server-2", localSha256: "server-2", dirty: false });
+    room.files["Now.md"] = tracked();
+    const onDeleted = vi.fn();
+    const onError = vi.fn();
+    const coordinator = new RoomPushCoordinator({
+      room, syncEngine: engine, deviceName: "B laptop", onPersist: () => undefined, onError, onDeleted, debounceMs: 0, isStillMounted: () => true
+    });
+
+    coordinator.handleLocalChange("delete", "Now.md");
+    expect(onDeleted).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(onDeleted.mock.calls).toEqual([["Now.md"]]));
+
+    room.files["Later.md"] = { ...tracked(), localDeleted: true };
+    vi.spyOn(engine, "pushLocalDelete").mockRejectedValueOnce(new Error("offline"));
+    coordinator.retryPending();
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledOnce());
+    expect(onDeleted).toHaveBeenCalledOnce();
+    coordinator.retryPending();
+    await vi.waitFor(() => expect(onDeleted.mock.calls).toEqual([["Now.md"], ["Later.md"]]));
+
+    coordinator.dispose();
+  });
+
   it("drops local tracking with no server call when deleting a file that was never pushed", async () => {
     const vault = new FakeVaultAdapter();
     const api = new FakeApi();

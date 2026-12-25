@@ -230,9 +230,10 @@ describe("owner portable name repair", () => {
         return result;
       });
       expect((await rename(fileId, "New.md")).statusCode).toBe(200);
-      expect(peer.messages.map(message => message.type)).toEqual(["remote_file_delete", "remote_file_change", "room_snapshot"]);
+      // The room was still live when the rename was saved, and live clients hear of that at once.
+      expect(peer.messages.map(message => message.type)).toEqual(["remote_crdt_rename", "remote_file_delete", "remote_file_change", "room_snapshot"]);
       expect(peer.messages.filter(message => "crdtEpoch" in message)).toEqual([]);
-      const snapshot = peer.messages[2] as Extract<SyncServerMessage, {
+      const snapshot = peer.messages[3] as Extract<SyncServerMessage, {
         type: "room_snapshot";
       }>;
       expect(snapshot.files.some(file => file.crdtEpoch !== undefined)).toBe(false);
