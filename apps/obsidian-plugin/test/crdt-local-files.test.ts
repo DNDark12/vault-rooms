@@ -356,8 +356,9 @@ describe("CRDT two-client: the file and the document of a note are not at the sa
     await settle(500);
     b.connect();
     await settle(3_000);
-    expect(await everything(a, b, NOTE)).toContain("B external");
-    expect(await a.serverText()).toBe(`${BASE}typed\n`);
+    expect(b.conflictCopies()).toEqual([`${BASE}B external\n`]);
+    // The editor took the edit over from the file, so it is part of the note as well.
+    expect(await a.serverText()).toBe(`${BASE}B external\ntyped\n`);
   });
 
   it.each(["", "first\n"])("does not delete a new note's text that arrived just before the connection and the plugin stopped (file: %j)", { timeout: 30_000 }, async (onDisk) => {

@@ -5,6 +5,7 @@ import * as Y from "yjs";
 import type { SyncClientMessage, SyncServerMessage } from "@vault-rooms/protocol";
 import { CRDT_TEXT_KEY } from "vault-rooms-relay/embedded-core";
 import { CrdtDocStore } from "./crdtDocStore.js";
+import { reconcileYTextWithDiskText } from "./crdtReconcile.js";
 import { CrdtRejectedError, CrdtSessionManager, type CrdtSession, type CrdtSessionManagerDeps } from "./crdtSession.js";
 
 (globalThis as unknown as { window: typeof globalThis }).window ??= globalThis;
@@ -2013,29 +2014,192 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
     expect(harness.manager.missingDocuments("room_1")).toEqual([]);
   });
 
-  it("takes typed text only from an editor that has all of a note created here", async () => {
-    const harness = createHarness();
-    harness.disk.set("room_1/new.md", "one");
-    const created = await openFreshlyCreatedSession(harness, "room_1", "new.md");
-    // An editor that still shows older text says nothing about what was deleted.
-    harness.manager.takeTypedText(created, "on");
-    expect(created.ytext.toJSON()).toBe("one");
-    harness.manager.takeTypedText(created, "one two");
-    expect(created.ytext.toJSON()).toBe("one two");
+  describe("a rename that the relay does not check", () => {
+    const encode = (doc: Y.Doc) => Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64");
+    const written = (text: string) => {
+      const doc = new Y.Doc();
+      doc.getText("content").insert(0, text);
+      return doc;
+    };
+    type Sent<T extends SyncClientMessage["type"]> = Extract<SyncClientMessage, { type: T }>;
 
-    harness.disk.set("room_1/empty.md", "");
-    harness.sent.length = 0;
-    const empty = await openFreshlyCreatedSession(harness, "room_1", "empty.md");
-    harness.manager.takeTypedText(empty, "typed");
-    expect(empty.ytext.toJSON()).toBe("typed");
+    /** Renames old.md to new.md up to the request for the note that the relay has moved. */
+    async function renamed({ sendText, ...options }: { resent?: boolean; sendText?: boolean } = {}) {
+      const preserveRecoveredText = vi.fn(async () => undefined);
+      const harness = createHarness({ renamesAreChecked: () => false, preserveRecoveredText });
+      const last = <T extends SyncClientMessage["type"]>(type: T) => harness.sent.filter((message) => message.type === type).at(-1) as Sent<T> | undefined;
+      harness.disk.set("room_1/old.md", "mine\n");
+      const session = await openFreshlyCreatedSession(harness, "room_1", "old.md");
+      await finishHandshake(harness, session);
+      if (sendText) session.ytext.insert(0, "typed\n");
+      harness.sent.length = 0;
+      const renaming = harness.manager.renameSession("room_1", "old.md", "new.md", options);
+      renaming.catch(() => undefined);
+      await vi.waitFor(() => expect(last("crdt_rename")).toBeDefined());
+      const acknowledge = () => ack(harness, {
+        type: "crdt_renamed", requestId: last("crdt_rename")!.requestId, roomId: "room_1",
+        oldRelativePath: last("crdt_rename")!.oldRelativePath, relativePath: last("crdt_rename")!.relativePath, epoch: 0
+      } as SyncServerMessage);
+      await acknowledge();
+      const answer = (doc: Y.Doc) => ack(harness, {
+        type: "crdt_sync_step2", requestId: last("crdt_sync_step1")!.requestId, roomId: "room_1", relativePath: "new.md", epoch: 0, update: encode(doc)
+      } as SyncServerMessage);
+      return { harness, session, renaming, last, acknowledge, answer, preserveRecoveredText };
+    }
 
-    await harness.manager.handleRoomSnapshot("room_1", [{ relativePath: "shared.md", crdtEpoch: 0 }]);
-    const shared = await harness.manager.ensureSession("room_1", "shared.md");
-    const relay = new Y.Doc();
-    relay.getText("content").insert(0, "one");
-    Y.applyUpdate(shared.doc, Y.encodeStateAsUpdate(relay));
-    harness.manager.takeTypedText(shared, "one two");
-    expect(shared.ytext.toJSON()).toBe("one");
+    it("moves the document once the relay's note turns out to be the same", async () => {
+      const { harness, session, renaming, last, answer } = await renamed();
+      await vi.waitFor(() => expect(last("crdt_sync_step1")).toBeDefined());
+      expect(session.relativePath).toBe("old.md");
+      await answer(session.doc);
+      await expect(renaming).resolves.toEqual({ relativePath: "new.md" });
+      expect(session.relativePath).toBe("new.md");
+      expect(harness.sent.filter((message) => message.type === "crdt_rename")).toHaveLength(1);
+    });
+
+    it("gives another note its name back, also when an update of this note has reached it", async () => {
+      const { harness, session, renaming, last, acknowledge, answer } = await renamed();
+      await vi.waitFor(() => expect(last("crdt_sync_step1")).toBeDefined());
+      const other = written("theirs\n");
+      // Typed after what the other note lacks, so it waits there without becoming text.
+      const before = Y.encodeStateVector(session.doc);
+      session.ytext.insert(session.ytext.length, "typed\n");
+      Y.applyUpdate(other, Y.encodeStateAsUpdate(session.doc, before));
+      expect(other.getText("content").toJSON()).toBe("theirs\n");
+      await answer(other);
+      await vi.waitFor(() => expect(last("crdt_rename")).toMatchObject({ oldRelativePath: "new.md", relativePath: "old.md" }));
+      await acknowledge();
+      await expect(renaming).rejects.toMatchObject({ code: "NOT_FOUND" });
+      expect(session.ytext.toJSON()).toBe("mine\ntyped\n");
+      expect(harness.sent.some((message) => message.type === "crdt_update" && message.relativePath === "new.md")).toBe(false);
+    });
+
+    it("takes an empty note for its own only while its first text may not have arrived", async () => {
+      const unsent = await renamed();
+      await vi.waitFor(() => expect(unsent.last("crdt_sync_step1")).toBeDefined());
+      await unsent.answer(new Y.Doc());
+      await expect(unsent.renaming).resolves.toEqual({ relativePath: "new.md" });
+
+      const sent = await renamed({ sendText: true });
+      await vi.waitFor(() => expect(sent.last("crdt_sync_step1")).toBeDefined());
+      await sent.answer(new Y.Doc());
+      await vi.waitFor(() => expect(sent.last("crdt_rename")).toMatchObject({ oldRelativePath: "new.md", relativePath: "old.md" }));
+      await sent.acknowledge();
+      await expect(sent.renaming).rejects.toMatchObject({ code: "NOT_FOUND" });
+    });
+
+    it("does not take a lost connection for a refusal", async () => {
+      const { harness, session, renaming, last } = await renamed();
+      await vi.waitFor(() => expect(last("crdt_sync_step1")).toBeDefined());
+      harness.manager.onDisconnected();
+      const error = await renaming.then(() => undefined, (reason: Error) => reason);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(CrdtRejectedError);
+      expect(session.relativePath).toBe("old.md");
+    });
+
+    it.each(["sent again", "without an answer"])("compares the note under the new name before they join (%s)", async (how) => {
+      const { harness, session, renaming, last, answer, preserveRecoveredText } = await renamed({ resent: how === "sent again" });
+      if (how === "without an answer") {
+        await vi.waitFor(() => expect(last("crdt_sync_step1")).toBeDefined());
+        await ack(harness, { type: "crdt_rejected", requestId: last("crdt_sync_step1")!.requestId, roomId: "room_1", relativePath: "new.md", code: "NOT_FOUND", message: "none" } as SyncServerMessage);
+        harness.sent.length = 0;
+      }
+      await renaming;
+      expect(session.unproven).toBe(true);
+      harness.disk.set("room_1/new.md", "mine\n");
+      await vi.waitFor(() => expect(last("crdt_sync_step1")).toBeDefined());
+      await answer(written("theirs\n"));
+      await vi.waitFor(() => expect(harness.disk.get("room_1/new.md")).toBe("theirs\n"));
+      expect(preserveRecoveredText).toHaveBeenCalledWith("room_1", "new.md", "mine\n", null);
+      expect(harness.sent.some((message) => message.type === "crdt_sync_step2" || message.type === "crdt_update")).toBe(false);
+    });
+  });
+
+  describe("text typed before the editor is attached", () => {
+    const openNote = async (file: string, relayText = file) => {
+      const harness = createHarness();
+      harness.disk.set("room_1/note.md", file);
+      const session = await openFreshlyCreatedSession(harness, "room_1", "note.md");
+      if (relayText !== file) {
+        const teammate = new Y.Doc();
+        Y.applyUpdate(teammate, Y.encodeStateAsUpdate(session.doc));
+        reconcileYTextWithDiskText(teammate.getText("content"), relayText, undefined);
+        Y.applyUpdate(session.doc, Y.encodeStateAsUpdate(teammate));
+      }
+      return { harness, session, take: (text: string, ...earlier: string[]) => harness.manager.takeTypedText(session, text, earlier) };
+    };
+
+    it.each([
+      ["at the start", "hello", "EXTRAhello"], ["inside a line", "hello", "helEXTRAlo"], ["at the end", "hello", "helloEXTRA"],
+      ["in an empty note", "", "typed"], ["over old text", "one two", "one 2"], ["as a deletion", "one\ntwo\n", "two\n"]
+    ])("takes it in %s", async (_where, file, typed) => {
+      const { session, take } = await openNote(file);
+      expect(take(typed, file)).toBe(true);
+      expect(session.ytext.toJSON()).toBe(typed);
+    });
+
+    it("keeps what a teammate wrote in the meantime", async () => {
+      const { session, take } = await openNote("one\ntwo\n", "zero\none\ntwo\n");
+      expect(take("one\n2\n", "one\ntwo\n", "one\n\n")).toBe(true);
+      expect(session.ytext.toJSON()).toBe("zero\none\n2\n");
+    });
+
+    it("counts only what was typed after the text that the document already has", async () => {
+      const { harness, session, take } = await openNote("a\n");
+      harness.disk.set("room_1/note.md", "a\nb\n");
+      await harness.manager.ensureSession("room_1", "note.md");
+      session.ytext.insert(0, "A's\n");
+      expect(take("a\nb\nc\n", "a\n", "a\nb\n")).toBe(true);
+      expect(session.ytext.toJSON()).toBe("A's\na\nb\nc\n");
+      // Taken back since it was saved.
+      const undone = await openNote("a\n");
+      undone.harness.disk.set("room_1/note.md", "a\nb\n");
+      await undone.harness.manager.ensureSession("room_1", "note.md");
+      expect(undone.take("a\n", "a\n", "a\nb\n")).toBe(true);
+      expect(undone.session.ytext.toJSON()).toBe("a\n");
+    });
+
+    it("does not take text in again that the document got from the file", async () => {
+      const { harness, session, take } = await openNote("a\n");
+      harness.disk.set("room_1/note.md", "a\nb\n");
+      await harness.manager.ensureSession("room_1", "note.md");
+      // A teammate's text goes to the file, and the editor has not loaded it yet.
+      const teammate = new Y.Doc();
+      Y.applyUpdate(teammate, Y.encodeStateAsUpdate(session.doc));
+      teammate.getText("content").insert(0, "A's\n");
+      await harness.manager.handleServerMessage({
+        type: "remote_crdt_update", roomId: "room_1", relativePath: "note.md", epoch: session.epoch,
+        update: Buffer.from(Y.encodeStateAsUpdate(teammate)).toString("base64"), updatedBy: { userId: "a", displayName: "A" }
+      } as SyncServerMessage);
+      await vi.waitFor(() => expect(harness.disk.get("room_1/note.md")).toBe("A's\na\nb\n"), { timeout: 3_000 });
+      await vi.waitFor(() => expect(session.baseText).toBe("A's\na\nb\n"));
+      expect(take("a\nb\n", "a\n")).toBe(true);
+      expect(session.ytext.toJSON()).toBe("A's\na\nb\n");
+      expect(take("a\nb\nc\n", "a\n", "a\nb\n")).toBe(true);
+      expect(session.ytext.toJSON()).toBe("A's\na\nb\nc\n");
+    });
+
+    it("does not merge what was typed in a file that is kept as a copy", async () => {
+      const { session, take } = await openNote("relay\n");
+      session.baseText = session.copiedText = "own\n";
+      expect(take("own\n", "own\n")).toBe(true);
+      expect(take("own\ntyped\n", "own\n")).toBe(false);
+      expect(session.ytext.toJSON()).toBe("relay\n");
+    });
+
+    it("does not take an editor that only shows older text for a deletion", async () => {
+      const { session, take } = await openNote("one\n", "one\ntwo\n");
+      expect(take("one\n", "")).toBe(true);
+      expect(session.ytext.toJSON()).toBe("one\ntwo\n");
+    });
+
+    it("leaves it to the caller when nothing shows which text it was typed in", async () => {
+      const { session, take } = await openNote("one\n");
+      expect(take("other\n", "oth\n")).toBe(false);
+      expect(session.ytext.toJSON()).toBe("one\n");
+      expect(take("on", "o")).toBe(true);
+    });
   });
 
   it.each(["the caller", "the tracking"])("deletes the saved document of a note that was not opened, at the epoch known to %s", async (source) => {

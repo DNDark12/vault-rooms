@@ -59,6 +59,15 @@ type UnblockEditorDraft = {
   pendingCopies: Set<string>;
 };
 
+/** What a view has shown since it was last attached to a document, before each change, and what it shows now. */
+type DetachedEdits = { earlier: Text[]; current: Text };
+
+/** Obsidian saves a note two seconds after an edit, so the text that the document has is among the last ones. */
+const MAX_EARLIER_TEXTS = 200;
+
+/** The compartment's content while its view is not attached to a document. */
+const DETACHED: Extension = [];
+
 function sameTarget(a: CrdtEditorTarget | undefined, b: CrdtEditorTarget | undefined): boolean {
   return a !== undefined && b !== undefined && a.roomId === b.roomId && a.relativePath === b.relativePath;
 }
@@ -76,13 +85,22 @@ export class CrdtEditorController {
   readonly compartment = new Compartment();
   private readonly bound = new Map<EditorView, ViewBinding>();
   private readonly unblockDrafts = new WeakMap<EditorView, UnblockEditorDraft>();
+  private readonly detachedEdits = new WeakMap<EditorView, DetachedEdits>();
 
   constructor(private readonly deps: CrdtEditorControllerDeps) {}
 
   /** The extension to pass to `Plugin#registerEditorExtension` - starts empty in every CM6
    *  instance; reconfigured per-view by `syncOpenViews`. */
   extension(): Extension {
-    return [this.compartment.of([]), EditorView.updateListener.of((update) => {
+    return [this.compartment.of(DETACHED), EditorView.updateListener.of((update) => {
+      if (update.docChanged && this.compartment.get(update.state) === DETACHED) {
+        const edits = this.detachedEdits.get(update.view);
+        // A view can also get another text, or another note, without a document update.
+        const earlier = edits?.current === update.startState.doc ? edits.earlier : [];
+        earlier.push(update.startState.doc);
+        if (earlier.length > MAX_EARLIER_TEXTS) earlier.shift();
+        this.detachedEdits.set(update.view, { earlier, current: update.state.doc });
+      }
       const draft = this.unblockDrafts.get(update.view);
       if (!draft || !update.docChanged) return;
       const text = update.state.doc.toString();
@@ -243,6 +261,7 @@ export class CrdtEditorController {
       }
       return;
     }
+    if (!draft) await this.takeTypedText(view, target, sessionManager, session);
     const current = this.bound.get(view);
     // Superseded while awaiting: the view was closed, or a later syncOpenViews call already
     // unbound/rebound it onto a different target. Reference equality against the exact target this
@@ -252,7 +271,6 @@ export class CrdtEditorController {
       return;
     }
     sessionManager.bindToEditor(target.roomId, target.relativePath);
-    sessionManager.takeTypedText(session, view.state.doc.toString());
     const undoManager = new Y.UndoManager(session.ytext);
     const presence = session.presence.attachView(view);
     current.presence = presence;
@@ -265,6 +283,7 @@ export class CrdtEditorController {
           : { changes: { from: 0, to: editorText.length, insert: sessionText } }),
         effects: this.compartment.reconfigure(buildCrdtEditorExtension(session.ytext, undoManager, presence))
       });
+      this.detachedEdits.delete(view);
     } catch (error) {
       // `boundToEditor` is what tells the rest of the engine "an editor owns this document, never
       // reconcile the (older) disk copy into it". A dispatch that throws - e.g. onto a view Obsidian
@@ -282,6 +301,25 @@ export class CrdtEditorController {
     }
   }
 
+  /** The document's text is about to replace the editor's. Hands over what was typed before, or keeps it as a copy when
+   *  it is not known which text it was typed in. */
+  private async takeTypedText(view: EditorView, target: CrdtEditorTarget, sessionManager: CrdtSessionManager, session: CrdtSession): Promise<void> {
+    while (this.bound.get(view)?.target === target) {
+      const edits = this.detachedEdits.get(view);
+      if (edits?.current !== view.state.doc) return;
+      const text = edits.current.toString();
+      if (!sessionManager.takeTypedText(session, text, edits.earlier)) {
+        await sessionManager.preserveUnblockEditorDraft(target.roomId, target.relativePath, text);
+        this.deps.onDraftPreserved?.(target.relativePath);
+        // More can have been typed meanwhile.
+        if (this.detachedEdits.get(view) !== edits) continue;
+      }
+      // Taken in twice, it would be in the document twice.
+      this.detachedEdits.delete(view);
+      return;
+    }
+  }
+
   private unbindView(view: EditorView): void {
     const existing = this.bound.get(view);
     this.bound.delete(view);
@@ -292,7 +330,7 @@ export class CrdtEditorController {
       existing.presence?.destroy();
       this.releaseEditorBinding(view, existing.target);
     }
-    view.dispatch({ effects: this.compartment.reconfigure([]) });
+    view.dispatch({ effects: this.compartment.reconfigure(DETACHED) });
   }
 
   /**

@@ -90,7 +90,10 @@ async function startStandaloneRelay(): Promise<TestRelay> {
   };
 }
 
-export async function waitFor(check: () => boolean | Promise<boolean>, description: string, timeoutMs = 5_000): Promise<void> {
+/** The hosted runners are several times slower than a desktop. */
+const WAIT_MS = process.env.CI ? 15_000 : 5_000;
+
+export async function waitFor(check: () => boolean | Promise<boolean>, description: string, timeoutMs = WAIT_MS): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     if (await check()) return;

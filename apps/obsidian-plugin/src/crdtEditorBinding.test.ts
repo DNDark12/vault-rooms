@@ -93,7 +93,7 @@ function makeManager(
     preserveRecoveredText,
     isRoomCrdtEnabled: () => true,
     readDiskText: async () => diskText,
-    writeDiskText: async () => undefined,
+    writeDiskText: async (_roomId, _relativePath, text) => { diskText = text; },
     renameDiskFile: async () => undefined
   });
   return manager;
@@ -672,6 +672,81 @@ describe("CrdtEditorController.syncOpenViews", () => {
     expect(secondResolved).toBe(true);
     expect(controller.isBound(view)).toBe(true);
     view.destroy();
+  });
+
+  describe("text typed before the editor is attached", () => {
+    const open = [{ vaultPath: "Rooms/Demo/Board.md" }];
+    const setUp = async (diskText: string) => {
+      const copies: string[] = [];
+      let duringCopy = (): void => undefined;
+      const manager = makeManager(diskText, [], true, async (_roomId, _path, text) => { copies.push(text); duringCopy(); });
+      manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
+      const notices: string[] = [];
+      const controller = new CrdtEditorController({
+        getSessionManager: () => manager,
+        resolveCrdtTarget: () => ({ roomId: "room_1", relativePath: "Board.md" }),
+        onDraftPreserved: (relativePath) => notices.push(relativePath)
+      });
+      const show = (text: string) => EditorState.create({ doc: text, extensions: [controller.extension()] });
+      const view = new EditorView({ state: show(diskText) });
+      const type = (at: number, text: string) => view.dispatch({ changes: { from: at, insert: text } });
+      const attach = () => controller.syncOpenViews(open.map((entry) => ({ ...entry, view })));
+      const session = await manager.ensureSession("room_1", "Board.md");
+      return { copies, notices, controller, view, show, type, attach, session, onCopy: (run: () => void) => { duringCopy = run; } };
+    };
+
+    it("enters the document once, however often the editor is attached again", async () => {
+      const { copies, controller, view, type, attach, session } = await setUp("hello");
+      type(0, "E");
+      type(3, "X");
+      await attach();
+      expect([view.state.doc.toString(), session.ytext.toJSON()]).toEqual(["EheXllo", "EheXllo"]);
+      controller.unbindAll();
+      session.ytext.insert(0, "A's ");
+      await attach();
+      expect([view.state.doc.toString(), session.ytext.toJSON()]).toEqual(["A's EheXllo", "A's EheXllo"]);
+      controller.unbindAll();
+      type(0, "again ");
+      session.ytext.insert(session.ytext.length, " A's");
+      await attach();
+      expect(session.ytext.toJSON()).toBe("again A's EheXllo A's");
+      expect(copies).toEqual([]);
+      view.destroy();
+    });
+
+    it("enters the document once when the editor could not be attached at first", async () => {
+      const { copies, view, type, attach, session } = await setUp("hello");
+      type(0, "E");
+      const dispatch = vi.spyOn(view, "dispatch").mockImplementationOnce(() => { throw new Error("not attached"); });
+      await expect(attach()).rejects.toThrow("not attached");
+      dispatch.mockRestore();
+      session.ytext.insert(0, "A's ");
+      await attach();
+      expect([view.state.doc.toString(), session.ytext.toJSON(), copies]).toEqual(["A's Ehello", "A's Ehello", []]);
+      view.destroy();
+    });
+
+    it("is kept as a copy, with what is typed meanwhile, when the text it was typed in is unknown", async () => {
+      const { copies, notices, view, show, type, attach, session, onCopy } = await setUp("hello");
+      type(0, "in an earlier text ");
+      view.setState(show("unknown"));
+      type(0, "typed ");
+      onCopy(() => { if (copies.length === 1) type(0, "more "); });
+      await attach();
+      expect(copies).toEqual(["typed unknown", "more typed unknown"]);
+      expect(notices).toEqual(["Board.md", "Board.md"]);
+      expect([view.state.doc.toString(), session.ytext.toJSON()]).toEqual(["hello", "hello"]);
+      view.destroy();
+    });
+
+    it("belongs to the note that the editor showed then", async () => {
+      const { copies, view, show, type, attach, session } = await setUp("hello");
+      type(0, "of another note ");
+      view.setState(show("hello"));
+      await attach();
+      expect([view.state.doc.toString(), session.ytext.toJSON(), copies]).toEqual(["hello", "hello", []]);
+      view.destroy();
+    });
   });
 
   it("retries the same target after an earlier binding attempt rejects", async () => {

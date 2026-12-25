@@ -561,7 +561,7 @@ describe("CRDT two-client: a rename while text is on its way", () => {
     await waitFor(async () => (await a.serverTextAt("taken.md")) === BASE, "relay to hold the note under its new name");
     if (change === "renames") await waitFor(() => b.vault.files.get(`${MOUNT}/theirs.md`) === "theirs\n", "B to receive the other note");
     expect(b.vault.files.get(`${MOUNT}/taken.md`)).toBe(BASE);
-    expect(b.pendingOperationIds()).toEqual([]);
+    await waitFor(() => b.pendingOperationIds().length === 0, "B's queue to empty");
     expect(b.conflictCopies()).toEqual([]);
   });
 

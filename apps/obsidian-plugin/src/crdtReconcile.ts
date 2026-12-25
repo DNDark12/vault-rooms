@@ -1,4 +1,4 @@
-import type * as Y from "yjs";
+import * as Y from "yjs";
 
 /**
  * Text reconciliation (contract 1.12, blocker 2). Productionizes the Phase 0.3 spike
@@ -156,6 +156,24 @@ export function reconcileYTextWithDiskText(ytext: Y.Text, diskText: string, orig
     apply();
   }
   return true;
+}
+
+/** Joins two texts that were both edited from `base`. What either of them added stays, and what either deleted is gone. */
+export function mergeTexts(base: string, one: string, other: string): string {
+  if (one === base) return other;
+  const merged = new Y.Doc();
+  merged.getText("text").insert(0, base);
+  const start = Y.encodeStateAsUpdate(merged);
+  for (const text of [one, other]) {
+    const edited = new Y.Doc();
+    Y.applyUpdate(edited, start);
+    reconcileYTextWithDiskText(edited.getText("text"), text, undefined);
+    Y.applyUpdate(merged, Y.encodeStateAsUpdate(edited));
+    edited.destroy();
+  }
+  const result = merged.getText("text").toJSON();
+  merged.destroy();
+  return result;
 }
 
 /**
