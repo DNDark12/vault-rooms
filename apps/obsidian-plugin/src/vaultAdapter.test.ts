@@ -144,3 +144,24 @@ describe("scoped local folder collision discovery", () => {
     expect(first.path).toBe("Room/Secret");
   });
 });
+
+describe("folder renames", () => {
+  it.each([false, true])("names everything inside a renamed folder by its old path (contents already updated: %s)", (updated) => {
+    const prefix = updated ? "New" : "Old";
+    const folder = { path: "New", children: [
+      { path: `${prefix}/a.md`, extension: "md" },
+      { path: `${prefix}/sub`, children: [{ path: `${prefix}/sub/b.png`, extension: "png" }] }
+    ] };
+    const handlers = new Map<string, (...args: unknown[]) => void>();
+    const vault = { on: (name: string, handler: (...args: unknown[]) => void) => { handlers.set(name, handler); return {}; }, offref: vi.fn() };
+    const adapter = new ObsidianVaultAdapter({ app: { vault }, registerEvent: vi.fn() } as unknown as Plugin);
+    const events: unknown[] = [];
+    adapter.onChange((event) => events.push(event));
+    handlers.get("rename")!(folder, "Old");
+    handlers.get("rename")!({ path: "New/a.md", extension: "md" }, "Old/a.md");
+    expect(events).toEqual([
+      { type: "rename", path: "New", oldPath: "Old", contents: ["Old/a.md", "Old/sub", "Old/sub/b.png"] },
+      { type: "rename", path: "New/a.md", oldPath: "Old/a.md" }
+    ]);
+  });
+});

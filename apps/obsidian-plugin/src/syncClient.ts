@@ -6,7 +6,9 @@ import type { RawRevisionRead } from "./apiClient.js";
 import { isTransportFailure } from "./errorMessages.js";
 import type { RawBinaryCapability } from "./rawBinaryCapability.js";
 
-export type VaultChangeEvent = { type: "create" | "modify" | "delete"; path: string } | { type: "rename"; path: string; oldPath: string };
+export type VaultChangeEvent = { type: "create" | "modify" | "delete"; path: string } |
+  /** `contents`: for a folder, the old paths of everything inside it. Each of those is reported too, after the folder. */
+  { type: "rename"; path: string; oldPath: string; contents?: string[] };
 
 /** A file's content in the form the vault stores it: a string for text, the original bytes for binary. */
 export type FileContent = { text: string } | { bytes: Uint8Array };
@@ -31,6 +33,8 @@ export interface VaultAdapter {
   trashRecoveredFile?(path: string): Promise<void>;
   /** Explicit local repair bypasses portable alias lookup only for the selected exact file. */
   renameExact?(oldPath: string, newPath: string): Promise<void>;
+  /** Overwrites a file in place, unless it no longer holds `expected`. */
+  writeBinaryIfUnchanged?(path: string, expected: Uint8Array, replacement: Uint8Array): Promise<boolean>;
   /** Scoped synchronous tree discovery, including empty aliased folders. */
   pathCollisions?(prefix: string): Array<{ key: string; paths: string[] }>;
   isFolderExact?(path: string): boolean;
@@ -81,6 +85,8 @@ export type MountedFileState = {
   /** Hash of the last file text that the saved document is known to include. A file that still matches it holds no
    *  edit, even when the document has moved on since. A whole-file write starts the tracking anew without it. */
   documentFileSha256?: string;
+  /** The Yjs client id that this device last typed in the note as. Text of it on the relay was typed here. */
+  typedAs?: number;
   dirty: boolean;
   /** True while a local delete of this path is pushed/retried but hasn't yet been confirmed by
    *  the server - the discriminator that lets the retry driver (see pushCoordinator.ts) tell "this
@@ -134,6 +140,9 @@ export type PendingCrdtOperation =
       acknowledgedFor?: string;
       deleteAfterAck?: true;
       heldDelete?: HeldJournalDelete;
+      /** The free name that the plugin picked for a new note, whose assigned name another file has here. The relay's note
+       *  is still without any text then: all of it is in the file. */
+      generatedName?: string;
     };
 
 /** Backfill an older client's tracking only when the relay confirms the exact synced version. */
@@ -144,6 +153,13 @@ export function rememberSyncedFileIdentity(
   if (!state || state.localDeleted || state.fileIdentity || state.serverSha256 === null ||
       state.serverVersion !== remote.version || state.serverSha256 !== remote.sha256 || !remote.fileIdentity) return false;
   state.fileIdentity = remote.fileIdentity;
+  return true;
+}
+
+/** Records the Yjs client id that this device types in the note as. Returns false for a note without tracking. */
+export function markTyped(state: MountedFileState | undefined, clientId: number): boolean {
+  if (!state) return false;
+  state.typedAs = clientId;
   return true;
 }
 
@@ -328,6 +344,8 @@ export type MountedRoomState = {
    *  "belongs to a different server" (paused until re-mounted) rather than assumed to be current. */
   serverId?: string;
   mountPath: string;
+  /** The folder this room would have by its settings, when the user has moved that folder to `mountPath` in the vault. */
+  movedFromMountPath?: string;
   files: Record<string, MountedFileState>;
   /** True once the room has been non-destructively unmounted (see main.ts's unmountRoom) - local
    *  files and tracking are left in place, only the watcher/live-sync subscription stop. Optional/
@@ -506,7 +524,9 @@ export async function createConflictCopyPath(vault: VaultAdapter, path: string, 
   const basename = dot > 0 ? filename.slice(0, dot) : filename;
   const extension = dot > 0 ? filename.slice(dot) : "";
   const timestamp = formatConflictTimestamp(now);
-  const base = `${directory}${basename} (conflict ${conflictCopyLabel(deviceName)} ${timestamp})`;
+  const label = ` (conflict ${conflictCopyLabel(deviceName)} ${timestamp})`;
+  // Room for a number behind the label as well.
+  const base = `${directory}${shortenTo(MAX_FILE_NAME_BYTES - Buffer.byteLength(`${label} 999${extension}`), basename)}${label}`;
   let candidate = `${base}${extension}`;
   let suffix = 2;
   while (await vault.exists(candidate)) {
@@ -514,6 +534,17 @@ export async function createConflictCopyPath(vault: VaultAdapter, path: string, 
     suffix += 1;
   }
   return candidate;
+}
+
+/** What file systems allow for one name. A Vietnamese letter takes two or three bytes. */
+const MAX_FILE_NAME_BYTES = 255;
+const SHORTENED = "\u2026";
+
+function shortenTo(bytes: number, name: string): string {
+  if (Buffer.byteLength(name) <= bytes) return name;
+  const letters = [...name];
+  while (letters.length > 0 && Buffer.byteLength(letters.join("") + SHORTENED) > bytes) letters.pop();
+  return letters.join("").trimEnd() + SHORTENED;
 }
 
 // The trailing `(?:\.[^/]+)?` is optional (2026-08-03 sync-widening fix): createConflictCopyPath
@@ -538,6 +569,18 @@ export function canonicalPathForConflictCopy(path: string): string | null {
     return null;
   }
   return path.replace(CONFLICT_SUFFIX, "");
+}
+
+/** The file that a conflict copy was made of, also when its name had to be shortened. `paths`: the files there are. */
+export function originalOfConflictCopy(path: string, paths: readonly string[]): string | null {
+  const original = canonicalPathForConflictCopy(path);
+  const cut = original?.lastIndexOf(SHORTENED) ?? -1;
+  if (original === null || cut < 0 || paths.includes(original)) return original;
+  const start = portablePathKey(original.slice(0, cut));
+  const extension = original.slice(cut + SHORTENED.length);
+  const isOriginal = (candidate: string) => !isConflictCopyPath(candidate) && candidate.endsWith(extension) &&
+    portablePathKey(candidate).startsWith(start) && !portablePathKey(candidate).slice(start.length).includes("/");
+  return paths.find(isOriginal) ?? original;
 }
 
 export type RelayDeleteSupport = {
@@ -635,8 +678,9 @@ export class VaultSyncEngine {
   /** True when an earlier attempt already kept this content next to the file. */
   private async hasRecoveredCopy(room: MountedRoomState, relativePath: string, sha256: string): Promise<boolean> {
     const key = portablePathKey(mountedPath(room, relativePath));
-    for (const path of await this.vault.list(room.mountPath)) {
-      const original = canonicalPathForConflictCopy(path);
+    const paths = await this.vault.list(room.mountPath);
+    for (const path of paths) {
+      const original = originalOfConflictCopy(path, [...paths, mountedPath(room, relativePath)]);
       if (original === null || portablePathKey(original) !== key) continue;
       if ((await this.localFingerprint(path, relativePath)).sha256 === sha256) return true;
     }
@@ -913,17 +957,21 @@ export class VaultSyncEngine {
       } else if (local && replacement && "text" in local && "text" in replacement && this.vault.writeTextIfUnchanged) {
         if (await this.vault.writeTextIfUnchanged(path, local.text, replacement.text)) return;
         return this.replaceRecoveredFile(path, deviceName, replacement);
-      } else if (local && (replacement ? "bytes" in local : liveMarkdown) && this.vault.recoverFile && this.vault.trashRecoveredFile) {
-        // Binary writes and deletions have no conditional vault API. Compare the actual file after
+      } else if (local && replacement && "bytes" in local && "bytes" in replacement && this.vault.writeBinaryIfUnchanged) {
+        // Moved away instead, the old file would take the tab that shows it along.
+        if (await this.vault.writeBinaryIfUnchanged(path, local.bytes, replacement.bytes)) return;
+        return this.replaceRecoveredFile(path, deviceName, replacement);
+      } else if (local && !replacement && liveMarkdown && this.vault.recoverFile && this.vault.trashRecoveredFile) {
+        // Deletions have no conditional vault API. Compare the actual file after
         // moving it so a save immediately before the move still becomes a visible conflict copy.
         const copy = await createConflictCopyPath(this.vault, path, deviceName, this.now());
-        await this.vault.recoverFile(path, copy, replacement);
+        await this.vault.recoverFile(path, copy);
         try {
           if (await this.vault.exists(copy) && sameContent(local, await this.readContent(copy, relativePath))) {
             await this.vault.trashRecoveredFile(copy);
           }
         } catch (error) {
-          // The replacement is already on disk. Keep the preserved file if cleanup fails.
+          // The note is gone from its name already. Keep the preserved file if cleanup fails.
           console.warn(`Vault Rooms: could not remove the temporary copy of "${relativePath}"`, error);
         }
         return;
@@ -1146,6 +1194,13 @@ export class VaultSyncEngine {
         : await this.api.writeFile(room.roomId, trackedPath, baseVersion, "bytes" in local ? bytesToBase64(local.bytes) : local.text);
       const latest = room.files[trackedPath];
       if (room.unmounted || (!latest && current) || (latest && latest.serverVersion >= result.version)) return;
+      if (latest && (latest.serverVersion !== current?.serverVersion || latest.serverSha256 !== current.serverSha256)) {
+        // A teammate's version arrived meanwhile and took the file, and the relay then put this one in its place: the
+        // owner's always wins. Left as it is, the file would be sent as the owner's next edit.
+        await this.applyRemoteChange(room, { relativePath: trackedPath, version: result.version, sha256: result.sha256,
+          ...(latest.fileIdentity && { fileIdentity: latest.fileIdentity }), ...("bytes" in local ? { bytes: local.bytes } : { content: local.text, contentEncoding: "utf8" as const }) }, deviceName);
+        return;
+      }
       const pending = latest !== current ? latest : undefined;
       room.files[trackedPath] = {
         ...pending,
@@ -1161,11 +1216,14 @@ export class VaultSyncEngine {
         await this.keepBothAfterPushConflict(path, trackedPath, room, local, { relativePath, version, sha256, content }, deviceName);
         return;
       }
+      const isNameTaken = baseVersion === 0 && (error as { code?: unknown } | null)?.code === "FILE_EXISTS";
       // A raw conflict names the server copy without carrying it. Without that metadata the writer may not
       // read the file, so the push fails as a base64 conflict without `serverContent` does.
-      if (!raw || !isRawVersionConflict(error)) throw error;
+      if (!isNameTaken && (!raw || !isRawVersionConflict(error))) throw error;
       const { canPushLocalEdits } = room;
-      const server = await readConflictingRevision(raw, room.roomId, trackedPath, generation, error);
+      const server = isNameTaken
+        ? await this.readFileOfTakenName(room, trackedPath, generation, error)
+        : await readConflictingRevision(raw!, room.roomId, trackedPath, generation, error as Parameters<typeof readConflictingRevision>[4]);
       if (!server) return;
       // Reading took another request. Unless everything the push started from still holds, leave the file and
       // its dirty flag alone; the coordinator's normal triggers push it again.
@@ -1173,9 +1231,26 @@ export class VaultSyncEngine {
       if (
         room.unmounted || room.canPushLocalEdits !== canPushLocalEdits || mountedPath(room, relativePath) !== path ||
         isMountedPathBlocked(room, relativePath) || isRoomBlockedFileType(room, relativePath) ||
-        getMountedFileEntry(room, relativePath)?.[1] !== current || raw.capability.generation() !== generation
+        getMountedFileEntry(room, relativePath)?.[1] !== current || (raw && raw.capability.generation() !== generation)
       ) return;
       await this.keepBothAfterPushConflict(path, trackedPath, room, local, server, deviceName);
+    }
+  }
+
+  /** Somebody else created a file of this name first. Undefined when it is gone again or has changed since. */
+  private async readFileOfTakenName(room: MountedRoomState, relativePath: string, generation: number, taken: unknown): Promise<RemoteFileContent | undefined> {
+    const { serverVersion } = taken as { serverVersion?: unknown };
+    try {
+      const server = typeof serverVersion === "number"
+        ? await pullRemoteFile(this.api, room, { relativePath, version: serverVersion, sha256: null }, generation)
+        : await this.api.readFile(room.roomId, relativePath);
+      if (server === "check_failed") throw Object.assign(new Error("The download did not match the server's file. It will be tried again."), { cause: taken });
+      return server === "retry_later" ? undefined : server;
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === "PERMISSION_DENIED") throw taken;
+      if (code === "NOT_FOUND" || code === "FILE_DELETED") return undefined;
+      throw error;
     }
   }
 
@@ -1188,7 +1263,9 @@ export class VaultSyncEngine {
     deviceName: string
   ): Promise<void> {
     const replacement = incomingContent(server);
-    if (this.vault.recoverFile) {
+    if (sameContent(local, replacement)) {
+      // This device's own upload, whose answer got lost, or the same file from somebody else.
+    } else if (this.vault.recoverFile) {
       await this.replaceRecoveredFile(path, deviceName, replacement);
     } else {
       await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), local);

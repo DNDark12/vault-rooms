@@ -2,121 +2,8 @@
 import { isDeepStrictEqual } from "node:util";
 import { describe, expect, it } from "vitest";
 import { keepRecreatedNote } from "../src/syncClient.js";
-import { MOUNT, NOTE, settle, setupCrdtRoomWithTwoDevices, waitFor, withoutFileIdentities, withoutRenameChecks, type Device } from "./crdtTwoClientWorld.js";
-
-type Message = { type: string; relativePath?: string; oldRelativePath?: string };
-const depsOf = (device: Device) => (device.crdt as unknown as { deps: { send: (message: Message) => boolean | void } }).deps;
-
-/** Calls `before` ahead of the first message that matches, and sends the message when it is done. Later messages wait
- *  too, so the order stays. */
-function beforeSending(device: Device, matches: (message: Message) => boolean, before: () => Promise<unknown>): () => boolean {
-  const deps = depsOf(device);
-  const send = deps.send;
-  let waiting: Promise<unknown> | undefined;
-  deps.send = (message) => {
-    if (!waiting && matches(message)) waiting = before();
-    if (!waiting) return send(message);
-    waiting = waiting.then(() => { send(message); });
-    return true;
-  };
-  return () => waiting !== undefined;
-}
-
-/** Loses the connection right after the first message that matches, so the relay's answer never arrives. */
-function loseAnswerTo(device: Device, matches: (message: Message) => boolean): () => boolean {
-  const deps = depsOf(device);
-  const send = deps.send;
-  let lost = false;
-  deps.send = (message) => {
-    const sent = send(message);
-    if (!lost && matches(message)) {
-      lost = true;
-      device.socket.disconnect();
-    }
-    return sent;
-  };
-  return () => lost;
-}
-
-/** Calls `before` right when the plugin starts to move the first file, once it has decided to. */
-function beforeMoving(device: Device, before: () => Promise<unknown>): () => boolean {
-  const { deps } = device.crdt as unknown as { deps: { renameDiskFile: (...args: unknown[]) => Promise<boolean> } };
-  const move = deps.renameDiskFile;
-  let started = false;
-  deps.renameDiskFile = async (...args) => {
-    deps.renameDiskFile = move;
-    started = true;
-    await before();
-    return move(...args);
-  };
-  return () => started;
-}
-
-const filesOf = (device: Device) =>
-  Object.fromEntries([...device.vault.files].map(([path, text]) => [path.slice(MOUNT.length + 1), text]));
-
-/** Both devices hold these notes, all closed, and nothing waits to be saved. */
-async function withNotes(notes: Record<string, string>): Promise<{ a: Device; b: Device }> {
-  const { a, b } = await setupCrdtRoomWithTwoDevices();
-  for (const [path, text] of Object.entries(notes)) await a.createNote(path, text);
-  await waitFor(() => JSON.stringify(filesOf(b)) === JSON.stringify(notes), "B to have every note");
-  await settle(2_500);
-  return { a, b };
-}
-
-/** A rename that has reached the relay by the time this resolves. */
-async function renameOnline(device: Device, oldPath: string, path: string): Promise<void> {
-  await device.recordOfflineRename(oldPath, path);
-  await waitFor(() => device.pendingOperationIds().length === 0, `the rename to ${path}`);
-}
-
-async function edit(device: Device, path: string, text: string): Promise<void> {
-  device.vault.files.set(`${MOUNT}/${path}`, text);
-  await device.crdt.ensureSession(device.room.roomId, path);
-}
-
-/** Keeps the first text of a new note on its way until it is released. */
-function holdText(device: Device, path: string): { isHeld: () => boolean; release: () => void } {
-  const deps = (device.crdt as unknown as { deps: { send: (message: { type: string; relativePath?: string }) => boolean | void } }).deps;
-  const send = deps.send;
-  const underWay: (() => void)[] = [];
-  deps.send = (message) => {
-    if (message.type !== "crdt_sync_step2" || message.relativePath !== path) return send(message);
-    underWay.push(() => send(message));
-    return true;
-  };
-  return { isHeld: () => underWay.length > 0, release: () => { deps.send = send; for (const arrive of underWay) arrive(); } };
-}
-
-async function goOffline(device: Device): Promise<void> {
-  device.socket.disconnect();
-  await settle(100);
-}
-
-/** Runs `before` just ahead of the device's rename. One that waits for the identity of its note is not sent by itself, so
- *  `before` runs while it waits. */
-async function renameAfter(device: Device, oldPath: string, path: string, before: () => Promise<unknown>): Promise<void> {
-  const delayed = beforeSending(device, (message) => message.type === "crdt_rename", before);
-  await device.recordOfflineRename(oldPath, path);
-  await waitFor(() => delayed() || device.heldRenames.length > 0, "the rename to be sent or to wait");
-  if (!delayed()) await before();
-}
-
-/** The relay and both devices hold exactly these notes, and nothing is left to send. */
-async function expectEverywhere(a: Device, b: Device, notes: Record<string, string>): Promise<void> {
-  await waitFor(() => [a, b].every((device) => device.pendingOperationIds().length === 0), "the queues to empty");
-  const everything = async () => {
-    const relay: Record<string, string> = {};
-    // A note can leave its name between the two requests.
-    for (const path of await a.serverPaths()) relay[path] = await a.serverTextAt(path).catch(() => "gone");
-    return { relay, a: filesOf(a), b: filesOf(b) };
-  };
-  const expected = { relay: notes, a: notes, b: notes };
-  await waitFor(async () => isDeepStrictEqual(await everything(), expected), "every place to hold the notes").catch(() => undefined);
-  await settle(1_000);
-  expect(await everything()).toEqual(expected);
-  expect([a.room.pendingCrdtTextPaths ?? [], b.room.pendingCrdtTextPaths ?? []]).toEqual([[], []]);
-}
+import { depsOf, beforeSending, loseAnswerTo, beforeMoving, filesOf, withNotes, renameOnline, edit, holdText, goOffline, renameAfter, expectEverywhere } from "./crdtNotes.js";
+import { MOUNT, NOTE, settle, waitFor, withoutFileIdentities, withoutRenameChecks } from "./crdtTwoClientWorld.js";
 
 describe("CRDT two-client: a name that goes from one note to another", () => {
   it("goes on with the queue when the connection is lost right after a rename was accepted", { timeout: 30_000 }, async () => {
@@ -906,6 +793,105 @@ describe("CRDT two-client: a name that goes from one note to another", () => {
     await a.createNote("new.md", "theirs\n");
     b.connect();
     await expectEverywhere(a, b, { "one.md": "one\n", "new.md": "theirs\n", "new (B) 3.md": "mine\n", "new (B).md": "other\n", "new (B) 2.md": "another\n" });
+  });
+
+  it.each(["a relay that checks renames", "relay 0.3.0", "relay 0.2.9"].flatMap((relay) => ["before it is renamed", "before the answer", "after its text is sent"].flatMap((lost) =>
+    [true, false].map((restarted) => ({ relay, lost, restarted })))))(
+    "shares a new note that got a free name here when the connection is lost $lost ($relay, restarted: $restarted)", { timeout: 40_000 }, async ({ relay, lost, restarted }) => {
+      const restore = withRelay(relay);
+      try {
+        const { a, b: first } = await withNotes({ "one.md": "one\n" });
+        let b = first;
+        await goOffline(b);
+        await b.recordOfflineCreate("new.md", "mine\n");
+        await b.recordOfflineCreate("new (B).md", "other\n");
+        await a.createNote("new.md", "theirs\n");
+        const deps = depsOf(b);
+        const send = deps.send;
+        let isLost = false;
+        deps.send = (message) => {
+          const isNext = lost === "after its text is sent" ? message.type === "crdt_update" && message.relativePath === "new (B) 2.md" : message.type === "crdt_rename";
+          if (isLost || !isNext) return send(message);
+          isLost = true;
+          const sent = lost === "before it is renamed" ? false : send(message);
+          b.socket.disconnect();
+          return sent;
+        };
+        b.connect();
+        await waitFor(() => isLost, "the connection to be lost");
+        await settle(500);
+        expect(filesOf(b)).toMatchObject({ "new (B) 2.md": "mine\n", "new (B).md": "other\n" });
+        if (restarted) {
+          b = await b.restart();
+          await b.scanLocalEdits();
+        }
+        b.connect();
+        const shared = { "one.md": "one\n", "new.md": "theirs\n" };
+        // Without a check, nothing tells whether the note has its new name. It is shared again, and the one without text stays.
+        await expectEverywhere(a, b, relay === "a relay that checks renames" || lost === "after its text is sent"
+          ? { ...shared, "new (B) 2.md": "mine\n", "new (B).md": "other\n" }
+          : lost === "before it is renamed"
+          ? { ...shared, "new (B).md": "", "new (B) 2.md": "mine\n", "new (B) (B).md": "other\n" }
+          : { ...shared, "new (B) 2.md": "", "new (B) 2 (B).md": "mine\n", "new (B).md": "other\n" });
+        expect(b.heldRenames).toEqual([]);
+      } finally {
+        restore();
+      }
+    });
+
+  it.each(["a relay that checks renames", "relay 0.3.0", "relay 0.2.9"].flatMap((relay) => ["created", "renamed"].map((other) => ({ relay, other }))))(
+    "keeps a new note renamed before the relay answered apart from the file with the name it was given ($relay, $other)", { timeout: 40_000 }, async ({ relay, other }) => {
+      const restore = withRelay(relay);
+      try {
+        const { a, b } = await withNotes({ "one.md": "one\n", "two.md": "two\n" });
+        await goOffline(b);
+        await b.recordOfflineCreate("new.md", "mine\n");
+        if (other === "created") await b.recordOfflineCreate("new (B).md", "other\n");
+        await a.createNote("new.md", "theirs\n");
+        const lost = loseAnswerTo(b, (message) => message.type === "crdt_create");
+        b.connect();
+        await waitFor(lost, "the new note to be sent");
+        await settle(300);
+        if (other === "renamed") await b.recordOfflineRename("one.md", "new (B).md");
+        // Its new name is free only once another note has left it.
+        await b.recordOfflineRename("two.md", "three.md");
+        await b.recordOfflineRename("new.md", "two.md");
+        b.connect();
+        if (relay !== "a relay that checks renames") {
+          // Renames made offline wait on these relays, and so does a name that they free. Nothing else waits. The note is
+          // shared again as a new one after a lost answer, and the first one stays behind without any text.
+          const shared = { "new.md": "theirs\n", ...(other === "created" && { "one.md": "one\n", "new (B).md": "", "new (B) (B).md": "other\n" }) };
+          await waitFor(() => isDeepStrictEqual(filesOf(a), { "one.md": "one\n", "two.md": "two\n", ...shared, ...(other === "renamed" && { "new (B).md": "" }) }), "A to have what does not wait").catch(() => undefined);
+          expect(filesOf(a)).toEqual({ "one.md": "one\n", "two.md": "two\n", ...shared, ...(other === "renamed" && { "new (B).md": "" }) });
+          await waitFor(() => Object.keys(shared).every((path) => path in filesOf(b)), "B to have the teammate's note");
+          expect(filesOf(b)).toEqual({ ...shared, "three.md": "two\n", "two.md": "mine\n", ...(other === "renamed" && { "new (B).md": "one\n" }) });
+          expect(b.pushErrors).toEqual([]);
+          return;
+        }
+        await expectEverywhere(a, b, { "new.md": "theirs\n", "two.md": "mine\n", "three.md": "two\n", ...(other === "created" ? { "one.md": "one\n", "new (B).md": "other\n" } : { "new (B).md": "one\n" }) });
+      } finally {
+        restore();
+      }
+    });
+
+  it.each(["a relay that checks renames", "relay 0.3.0", "relay 0.2.9"])("gives a new note the next name when a teammate takes the free one first (%s)", { timeout: 40_000 }, async (relay) => {
+    const restore = withRelay(relay);
+    try {
+      const { a, b } = await withNotes({ "one.md": "one\n" });
+      await goOffline(b);
+      await b.recordOfflineCreate("new.md", "mine\n");
+      await b.recordOfflineCreate("new (B).md", "other\n");
+      await a.createNote("new.md", "theirs\n");
+      const delayed = beforeSending(b, (message) => message.type === "crdt_rename", async () => {
+        await a.createNote("new (B) 2.md", "taken\n");
+      });
+      b.connect();
+      await waitFor(delayed, "the rename to be sent");
+      await expectEverywhere(a, b, { "one.md": "one\n", "new.md": "theirs\n", "new (B) 2.md": "taken\n", "new (B) 3.md": "mine\n", "new (B).md": "other\n" });
+      expect(b.refusedNames).toEqual([]);
+    } finally {
+      restore();
+    }
   });
 
   it("does not move the file that takes the name of a new note just as its own one is moved", { timeout: 40_000 }, async () => {

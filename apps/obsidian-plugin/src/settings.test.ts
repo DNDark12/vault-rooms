@@ -108,6 +108,8 @@ describe("v0.1 plugin settings migration", () => {
               attemptedAt: "2026-08-03T00:00:01.000Z",
               deleteAfterAck: true
             },
+            { operationId: "op_generated", kind: "rename", oldRelativePath: "A (B).md", relativePath: "A (B) 2.md", queuedAt: "today", generatedName: "A (B) 2.md" },
+            { operationId: "op_bad_name", kind: "rename", oldRelativePath: "B.md", relativePath: "C.md", queuedAt: "today", generatedName: "../escape.md" },
             { operationId: "", kind: "create", relativePath: "Bad.md", queuedAt: "today" },
             { operationId: "op_bad_path", kind: "rename", oldRelativePath: "../escape.md", relativePath: "New.md", queuedAt: "today" },
             null
@@ -126,7 +128,9 @@ describe("v0.1 plugin settings migration", () => {
         queuedAt: "2026-08-03T00:00:00.000Z",
         attemptedAt: "2026-08-03T00:00:01.000Z",
         deleteAfterAck: true
-      }
+      },
+      { operationId: "op_generated", kind: "rename", oldRelativePath: "A (B).md", relativePath: "A (B) 2.md", queuedAt: "today", generatedName: "A (B) 2.md" },
+      { operationId: "op_bad_name", kind: "rename", oldRelativePath: "B.md", relativePath: "C.md", queuedAt: "today" }
     ]);
   });
 

@@ -99,6 +99,7 @@ export class FakeBinaryRelay implements RelayFileApi {
     await this.request(`PUT ${encoding} ${relativePath}@${baseVersion}`);
     const file = this.files.get(relativePath);
     if (file?.deleted && baseVersion !== 0) throw relayError("FILE_DELETED");
+    if (file && !file.deleted && baseVersion === 0) throw relayError("FILE_EXISTS", { serverVersion: file.version });
     if (file && !file.deleted && file.version !== baseVersion) {
       const { sha256 } = this.entry(relativePath);
       if (encoding === "raw") {

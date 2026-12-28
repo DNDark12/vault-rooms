@@ -2,7 +2,7 @@ import { canonicalBase64Sha256 } from "@vault-rooms/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { isTerminalSyncError, RoomPushCoordinator } from "./pushCoordinator.js";
 import { FakeBinaryRelay } from "../test/fakeBinaryRelay.js";
-import { canonicalPathForConflictCopy, createConflictCopyPath, documentFollowsFile, isNewLocalNote, isRoomBlockedFileType, isRoomListedFileType, markDocumentSaved, mountPathForRoom, pullRemoteFile, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type RemoteFileContent, type VaultAdapter } from "./syncClient.js";
+import { canonicalPathForConflictCopy, createConflictCopyPath, documentFollowsFile, isConflictCopyPath, isNewLocalNote, isRoomBlockedFileType, isRoomListedFileType, markDocumentSaved, mountPathForRoom, originalOfConflictCopy, pullRemoteFile, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type RemoteFileContent, type VaultAdapter } from "./syncClient.js";
 
 class FakeVaultAdapter implements VaultAdapter {
   files = new Map<string, string>();
@@ -1513,5 +1513,111 @@ describe("binary content carried as bytes", () => {
         expect(relay.calls).toEqual(["GET raw photo.png@3"]);
       });
     });
+  });
+});
+
+describe("an upload that meets somebody else's version", () => {
+  const local = Uint8Array.from([1, 2, 3]);
+  const theirs = Uint8Array.from([7, 8]);
+
+  async function setup(relayKind: "raw" | "base64") {
+    const relay = new FakeBinaryRelay();
+    if (relayKind === "raw") relay.enableRaw();
+    const vault = new FakeVaultAdapter();
+    const engine = new VaultSyncEngine(vault, relay, () => new Date("2026-07-06T12:00:00Z"));
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, files: {} };
+    return { relay, vault, engine, room, disk: () => Object.fromEntries(vault.files) };
+  }
+  const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
+
+  it.each(["raw", "base64"] as const)("keeps both files when a teammate has created one of the same name (%s)", async (kind) => {
+    const { relay, vault, engine, room, disk } = await setup(kind);
+    await vault.writeBinary("Room/new.png", Uint8Array.from(local).buffer);
+    relay.put("new.png", 1, theirs);
+    await engine.pushLocalChange(room, "new.png", "B");
+    expect(disk()["Room/new.png"]).toBe(base64(theirs));
+    expect(Object.keys(disk()).filter((path) => path.includes("(conflict "))).toHaveLength(1);
+    expect(Object.values(disk())).toContain(base64(local));
+    expect(room.files["new.png"]).toMatchObject({ serverVersion: 1, dirty: false });
+  });
+
+  it.each(["raw", "base64"] as const)("makes no copy when the file on the server is this one (%s)", async (kind) => {
+    const { relay, vault, engine, room, disk } = await setup(kind);
+    await vault.writeBinary("Room/new.png", Uint8Array.from(local).buffer);
+    relay.put("new.png", 1, local);
+    await engine.pushLocalChange(room, "new.png", "B");
+    expect(disk()).toEqual({ "Room/new.png": base64(local) });
+    expect(room.files["new.png"]).toMatchObject({ serverVersion: 1, dirty: false });
+  });
+
+  it("leaves the file alone when the taken name may not be read", async () => {
+    const { relay, vault, engine, room, disk } = await setup("base64");
+    await vault.writeBinary("Room/new.png", Uint8Array.from(local).buffer);
+    relay.put("new.png", 1, theirs);
+    relay.canRead = false;
+    await expect(engine.pushLocalChange(room, "new.png", "B")).rejects.toMatchObject({ code: "FILE_EXISTS" });
+    expect(disk()).toEqual({ "Room/new.png": base64(local) });
+  });
+
+  it("makes no copy of an upload whose answer was lost", async () => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const engine = new VaultSyncEngine(vault, api);
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, files: {
+      "plan.txt": { serverVersion: 1, serverSha256: "server-1", localSha256: "server-1", dirty: true }
+    } };
+    vault.files.set("Room/plan.txt", "edited");
+    api.nextWrite = { ok: false, code: "VERSION_CONFLICT", serverVersion: 2, serverSha256: "server-2", serverContent: "edited" };
+    await engine.pushLocalChange(room, "plan.txt", "B");
+    expect(Object.fromEntries(vault.files)).toEqual({ "Room/plan.txt": "edited" });
+    expect(room.files["plan.txt"]).toMatchObject({ serverVersion: 2, dirty: false });
+  });
+
+  it("ends with the owner's text when a member's version came while it was being sent", async () => {
+    const { relay, vault, engine, room, disk } = await setup("base64");
+    await vault.writeBinary("Room/a.png", Uint8Array.from(local).buffer);
+    room.files["a.png"] = { serverVersion: 1, serverSha256: "server-1", localSha256: "old", dirty: true };
+    relay.writeFile = vi.fn(async (_room: string, relativePath: string) => {
+      await engine.applyRemoteChange(room, { relativePath, version: 2, sha256: "server-2", content: base64(theirs), contentEncoding: "base64" }, "A");
+      // The relay puts the owner's file on top of version 2.
+      return { ok: true as const, relativePath, version: 3, sha256: canonicalBase64Sha256(local) };
+    }) as never;
+    await engine.pushLocalChange(room, "a.png", "A");
+    expect(disk()["Room/a.png"]).toBe(base64(local));
+    expect(room.files["a.png"]).toMatchObject({ serverVersion: 3, dirty: false });
+  });
+});
+
+describe("names of conflict copies", () => {
+  const now = () => new Date("2026-07-06T12:00:00Z");
+  const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+
+  it.each([
+    ["Latin letters", `${"a".repeat(251)}.png`],
+    ["Vietnamese letters", `${"ế".repeat(83)}.png`],
+    ["emoji", `${"😀".repeat(62)}.png`]
+  ])("fit the 255 bytes a file name may have (%s)", async (_kind, name) => {
+    const vault = new FakeVaultAdapter();
+    const original = `Room/Ảnh/${name}`;
+    vault.files.set(original, "1");
+    const copies: string[] = [];
+    for (let number = 0; number < 3; number += 1) {
+      const copy = await createConflictCopyPath(vault, original, "a device with quite a long name", now());
+      vault.files.set(copy, "1");
+      copies.push(copy);
+    }
+    expect(new Set(copies).size).toBe(3);
+    for (const copy of copies) {
+      expect(Buffer.byteLength(nameOf(copy))).toBeLessThanOrEqual(255);
+      expect(Buffer.from(copy).toString()).toBe(copy);
+      expect(isConflictCopyPath(copy)).toBe(true);
+      expect(originalOfConflictCopy(copy, [...vault.files.keys()])).toBe(original);
+    }
+  });
+
+  it("are left whole when they fit", async () => {
+    const copy = await createConflictCopyPath(new FakeVaultAdapter(), "Room/photo.png", "B", now());
+    expect(copy.startsWith("Room/photo (conflict B ")).toBe(true);
+    expect(originalOfConflictCopy(copy, [])).toBe("Room/photo.png");
   });
 });

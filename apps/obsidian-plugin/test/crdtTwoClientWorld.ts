@@ -30,7 +30,7 @@ import { CrdtOperationJournal } from "../src/crdtOperationJournal.js";
 import { CrdtSessionManager } from "../src/crdtSession.js";
 import { migrateVaultRoomsSettings, type ServerConnection } from "../src/settings.js";
 import { RoomPushCoordinator } from "../src/pushCoordinator.js";
-import { VaultSyncEngine, documentFollowsFile, forgetNote, getMountedFileEntry, isNoteFileAway, markDocumentSaved, moveNoteTracking, sharedNoteIdentity, isConflictCopyPath, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
+import { VaultSyncEngine, documentFollowsFile, forgetNote, getMountedFileEntry, isNoteFileAway, markDocumentSaved, markTyped, moveNoteTracking, sharedNoteIdentity, isConflictCopyPath, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
 import { RoomSyncSocket } from "../src/syncWsClient.js";
 
 // RoomSyncSocket's reconnect backoff uses window.setTimeout; jsdom provides window, but the relay side
@@ -238,6 +238,10 @@ export type Device = {
   /** Deletes a file the way a user does, also while connected; main.ts's vault watcher then reports it. */
   recordOfflineDelete: (relativePath: string) => Promise<void>;
   recordOfflineModify: (relativePath: string) => void;
+  /** Saves a file that is not a live note. The watcher reports it. */
+  saveFile: (relativePath: string, text: string) => void;
+  /** Tells this device that it owns the room and that the owner's version of a file always wins. */
+  winConflicts: () => void;
   scanLocalEdits: () => Promise<boolean>;
   connect: () => void;
   restart: () => Promise<Device>;
@@ -245,6 +249,8 @@ export type Device = {
   pendingOperationIds: () => string[];
   /** Names that a queued rename asked for and another note has. Any other replay error while connected fails the test. */
   refusedNames: string[];
+  /** Collects what the user would be told about operations that fail, instead of failing the test. */
+  expectReplayErrors: () => string[];
   /** New names of the queued renames that wait because the relay cannot check which note they move. */
   heldRenames: string[];
   /** Notes of someone else that a rename of this device moved, as "old -> new". */
@@ -314,6 +320,8 @@ export function buildDevice(input: {
   const docAdapter = input.docAdapter ?? new FakeDataAdapter();
   const docStore = new CrdtDocStore(docAdapter as unknown as DataAdapter, `crdt-${input.name}`);
   const refusedNames: string[] = [];
+  let expectedReplayErrors: string[] | undefined;
+  let isOwnVersionKept = false;
   const heldRenames: string[] = [];
   const misplacedNotes: string[] = [];
   let journal: CrdtOperationJournal;
@@ -334,6 +342,7 @@ export function buildDevice(input: {
       if (isCurrent?.() === false) return false;
       if (replaces && portablePathKey(oldRelativePath) !== portablePathKey(newRelativePath) &&
           await vault.exists(`${MOUNT}/${oldRelativePath}`) && await vault.exists(`${MOUNT}/${newRelativePath}`)) {
+        if (isCurrent?.() === false) return false;
         await syncEngine.keepFileInTheWay(room, newRelativePath, server.deviceName);
       }
       return vault.rename(`${MOUNT}/${oldRelativePath}`, `${MOUNT}/${newRelativePath}`, isCurrent);
@@ -350,6 +359,9 @@ export function buildDevice(input: {
     documentFollowsFile: (_roomId, relativePath) => documentFollowsFile(getMountedFileEntry(room, relativePath)?.[1]),
     onDocumentSaved: (_roomId, relativePath, fileSha256) => { markDocumentSaved(getMountedFileEntry(room, relativePath)?.[1], fileSha256); },
     documentFileHash: (_roomId, relativePath) => getMountedFileEntry(room, relativePath)?.[1]?.documentFileSha256,
+    isReadOnly: () => !room.canPushLocalEdits,
+    typedAs: (_roomId, relativePath) => getMountedFileEntry(room, relativePath)?.[1].typedAs,
+    onTyped: (_roomId, relativePath, clientId) => markTyped(getMountedFileEntry(room, relativePath)?.[1], clientId),
     noteIdentity: (_roomId, relativePath) => sharedNoteIdentity(room, relativePath),
     renamesAreChecked: () => socket.supportsGuardedRenames(),
     onAnotherNoteRenamed: (_roomId, oldRelativePath, relativePath) => { misplacedNotes.push(`${oldRelativePath} -> ${relativePath}`); },
@@ -397,6 +409,7 @@ export function buildDevice(input: {
       vault.rename(`${MOUNT}/${relativePath}`, `${MOUNT}/${newRelativePath}`, isCurrent),
     rename: (roomId, oldRelativePath, relativePath, operationId, options) =>
       crdt.renameSession(roomId, oldRelativePath, relativePath, { operationId, ...options }),
+    onNoteRenamed: () => undefined,
     resolveCreate: (roomId, relativePath, operationId) =>
       crdt.resolveCreateOperation(roomId, relativePath, operationId),
     resolveRename: (roomId, oldRelativePath, relativePath, operationId) =>
@@ -453,6 +466,7 @@ export function buildDevice(input: {
       }
       // The operation is sent again on the next connection.
       if (socket.getState() !== "connected") return;
+      if (expectedReplayErrors) return void expectedReplayErrors.push(error.message);
       throw new Error(`Failed to replay ${operation.operationId}: ${error.message}`);
     }
   });
@@ -503,6 +517,7 @@ export function buildDevice(input: {
     getMountedRoom: (roomId) => (roomId === room.roomId && !room.unmounted ? room : undefined),
     getApi: () => api,
     syncEngine,
+    isOwnVersionKept: () => isOwnVersionKept,
     onApplied: () => undefined,
     onRevoked: () => undefined,
     onRoomDeleted: () => undefined,
@@ -763,6 +778,14 @@ export function buildDevice(input: {
     },
     pendingOperationIds: () => (room.pendingCrdtOperations ?? []).map((operation) => operation.operationId),
     refusedNames,
+    expectReplayErrors: () => (expectedReplayErrors = []),
+    saveFile: (relativePath, text) => {
+      const path = `${MOUNT}/${relativePath}`;
+      const type = vault.files.has(path) ? "modify" : "create";
+      vault.files.set(path, text);
+      coordinator.handleLocalChange(type, relativePath);
+    },
+    winConflicts: () => { isOwnVersionKept = true; },
     heldRenames,
     misplacedNotes,
     pushErrors,

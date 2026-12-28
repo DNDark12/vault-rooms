@@ -6,6 +6,8 @@ import { RoomSyncSocket } from "./syncWsClient.js";
 import { VaultSyncEngine, type MountedRoomState } from "./syncClient.js";
 import { ObsidianVaultAdapter } from "./vaultAdapter.js";
 
+(globalThis as unknown as { window: typeof globalThis }).window ??= globalThis;
+
 function fixture(extension = "md") {
   const file = { path: `Room/Note.${extension}`, extension };
   const folder = { path: "Room", children: [file] };
@@ -51,8 +53,8 @@ describe("live whole-file replacement", () => {
     await vault.rename(file, "Room/user-choice.md");
     expect(changes).toHaveBeenCalledWith({ type: "create", path: "Room/user-choice.md" }, "user-choice.md");
   });
-  it("trashes the unchanged binary backup without leaving a conflict file", async () => {
-    const { files, trashFile, adapter, room } = fixture("png");
+  it("overwrites an unchanged binary in place, so that its open tab stays with it", async () => {
+    const { files, vault, trashFile, adapter, room } = fixture("png");
     const path = "Room/Note.png";
     const baseline = "AQID";
     const remote = "BAUG";
@@ -65,7 +67,8 @@ describe("live whole-file replacement", () => {
     }, "device");
 
     expect([...files]).toEqual([[path, remote]]);
-    expect(trashFile).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: expect.stringContaining("(conflict ") }));
+    expect(vault.rename).not.toHaveBeenCalled();
+    expect(trashFile).not.toHaveBeenCalled();
   });
 
   it.each(["png", "txt"])("puts a %s file back when its replacement cannot be created", async (extension) => {
@@ -94,15 +97,10 @@ describe("live whole-file replacement", () => {
       room, syncEngine: engine, deviceName: "device", onPersist: () => undefined, onError: () => undefined, debounceMs: 1,
       isStillMounted: () => true, schedule: (fn) => { timers.set(timers.size, fn); return timers.size - 1; }, cancel: (id) => timers.delete(id)
     });
-    // Obsidian reports both the move to the copy and the move back.
-    const rename = vault.rename.getMockImplementation()!;
-    vault.rename.mockImplementation(async (moved, target) => {
-      const from = moved.path;
-      await rename(moved, target);
-      if (from === path) coordinator.handleLocalChange("delete", "Note.png");
-      if (target === path) coordinator.handleLocalChange("create", "Note.png");
-    });
-    vault.create.mockRejectedValueOnce(new Error("ENOSPC"));
+    vault.modifyBinary = async () => {
+      coordinator.handleLocalChange("modify", "Note.png");
+      throw new Error("ENOSPC");
+    };
 
     await expect(engine.applyRemoteChange(room, {
       relativePath: "Note.png", version: 2, sha256: await VaultSyncEngine.sha256("BAUG"), content: "BAUG"
@@ -157,7 +155,7 @@ describe("live whole-file replacement", () => {
   it.each([
     { extension: "txt", baseline: "last synced", local: "latest save", remote: "shared update" },
     { extension: "png", baseline: "AQID", local: "BAUG", remote: "CAkK" }
-  ])("preserves a $extension edit made at the final vault write", async ({ extension, baseline, local, remote }) => {
+  ])("preserves a $extension edit made just before the final vault write", async ({ extension, baseline, local, remote }) => {
     const { files, vault, adapter, room } = fixture(extension);
     const path = `Room/Note.${extension}`;
     files.set(path, baseline);
@@ -173,8 +171,9 @@ describe("live whole-file replacement", () => {
     };
     const processFile = vault.process;
     vault.process = async (file, transform) => { editBeforeWrite(file); await processFile(file, transform); };
-    const modifyBinary = vault.modifyBinary;
-    vault.modifyBinary = async (file, data) => { editBeforeWrite(file); await modifyBinary(file, data); };
+    const readBinary = vault.readBinary;
+    let reads = 0;
+    vault.readBinary = async (file) => { if (++reads === 2) editBeforeWrite(file); return readBinary(file); };
     const move = vault.rename.getMockImplementation()!;
     vault.rename.mockImplementation(async (file, target) => { editBeforeWrite(file); await move(file, target); });
     await new VaultSyncEngine(adapter, {} as never).applyRemoteChange(room, {

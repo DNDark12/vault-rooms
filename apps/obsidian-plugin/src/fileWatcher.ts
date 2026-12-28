@@ -79,6 +79,13 @@ export function classifyRenameEvent(oldPath: string, newPath: string, room: Moun
   return { kind: "ignore" };
 }
 
+/** The room's new folder, when the user renames or moves it, or a folder that it is in. */
+export function movedMountPath(event: VaultChangeEvent, mountPath: string): string | undefined {
+  if (event.type !== "rename" || !event.contents) return undefined;
+  const inside = relativePathWithinMount(mountPath.replace(/^\/+|\/+$/g, ""), event.oldPath);
+  return inside === null ? undefined : [event.path, inside].filter(Boolean).join("/");
+}
+
 /** Correlates the synthetic delete/create events emitted for one rename. */
 export type RenameHint = { renamedToRelativePath: string } | { renamedFromRelativePath: string };
 
@@ -90,14 +97,27 @@ export type RenameHint = { renamedToRelativePath: string } | { renamedFromRelati
  *  so callers only ever need to handle the same "create" | "modify" | "delete" shape they already
  *  do for plain vault events - there is no separate "move" concept in the sync protocol. A rename
  *  fully inside the room additionally carries a RenameHint on each of the two calls (see its doc
- *  comment) for callers that want to recognize and specially handle that case. */
+ *  comment) for callers that want to recognize and specially handle that case.
+ *
+ *  A move of the room's own folder changes no file of the room. `onMountMoved` gets the new folder and has to set the
+ *  room's mountPath to it; the events of the files inside, which moved along, are dropped. */
 export function registerMountedRoomWatcher(
   vault: VaultAdapter,
   room: MountedRoomState,
   cb: (event: VaultChangeEvent, relativePath: string, renameHint?: RenameHint) => void,
-  configDir: string
+  configDir: string,
+  onMountMoved?: (mountPath: string) => void
 ): () => void {
+  const movedAlong = new Set<string>();
   return vault.onChange((event) => {
+    const mountPath = onMountMoved && movedMountPath(event, room.mountPath);
+    if (mountPath !== undefined && event.type === "rename") {
+      movedAlong.clear();
+      for (const path of event.contents ?? []) movedAlong.add(path);
+      onMountMoved?.(mountPath);
+      return;
+    }
+    if (event.type === "rename" && movedAlong.delete(event.oldPath)) return;
     if (event.type === "rename") {
       const classification = classifyRenameEvent(event.oldPath, event.path, room, configDir);
       if (classification.kind === "rename") {

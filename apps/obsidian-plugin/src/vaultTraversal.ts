@@ -24,6 +24,11 @@ export function listFiles(root: TAbstractFile): TFile[] {
   return files;
 }
 
+/** Everything under the folder, files and folders. */
+export function listContents(folder: TFolder): TAbstractFile[] {
+  return folder.children.flatMap((child) => isFolder(child) ? [child, ...listContents(child)] : [child]);
+}
+
 /** Recursively collects folder itself plus every folder nested under it. */
 export function listFolders(folder: TFolder): TFolder[] {
   const folders: TFolder[] = [folder];

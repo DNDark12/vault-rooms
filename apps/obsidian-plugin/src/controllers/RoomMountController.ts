@@ -15,7 +15,7 @@ import {
   updatePathCollisionKeys,
   localPortablePathError,
   pullRemoteFile,
-  canonicalPathForConflictCopy,
+  originalOfConflictCopy,
   isConflictCopyPath,
   resolveRoomMountPath,
   type MountedRoomState,
@@ -101,6 +101,7 @@ export class RoomMountController {
       files: {},
       unmounted: true
     });
+    if (portablePathKey(mountPath) !== portablePathKey(state.mountPath)) delete state.movedFromMountPath;
     state.mountPath = mountPath;
     state.serverId = server.id;
     // An unfinished attempt may already have marked the room mounted, but it stops here without a watcher.
@@ -125,7 +126,6 @@ export class RoomMountController {
     state: MountedRoomState,
     attempt: MountAttempt
   ): Promise<void> {
-    const { mountPath } = state;
     // Persist current write access before reconciling local files.
     const canPushLocalEdits = room.permissions.includes("sync:push");
     state.canPushLocalEdits = canPushLocalEdits;
@@ -234,11 +234,11 @@ export class RoomMountController {
     //
     // Never push existing local files into a read-only room.
     if (canPushLocalEdits) {
-      const localPaths = await this.deps.vaultAdapter.list(mountPath);
+      const localPaths = await this.deps.vaultAdapter.list(state.mountPath);
       const configDir = this.deps.app.vault.configDir.replace(/\/+$/, "");
       const pushablePaths: string[] = [];
       for (const localPath of localPaths) {
-        const relativePath = relativePathWithinMount(localPath, mountPath);
+        const relativePath = relativePathWithinMount(localPath, state.mountPath);
         if (relativePath === null || !isSyncableRelativePath(relativePath, configDir) || knownRelativePaths.has(portablePathKey(relativePath)) ||
           pendingText.has(portablePathKey(relativePath)) || isJournalPathProtected(state, relativePath) || isMountedPathBlocked(state, relativePath)) {
           continue;
@@ -425,15 +425,15 @@ export class RoomMountController {
     const prefix = mountPath.replace(/\/+$/, "");
     const conflicts: Array<{ relativePath: string; conflictRelativePath: string }> = [];
     const mountedRoot = this.deps.app.vault.getAbstractFileByPath(prefix);
-    for (const file of mountedRoot ? listFiles(mountedRoot) : []) {
-      const path = file.path;
+    const paths = mountedRoot ? listFiles(mountedRoot).map((file) => file.path) : [];
+    for (const path of paths) {
       if (path !== prefix && !path.startsWith(`${prefix}/`)) {
         continue;
       }
       if (!isConflictCopyPath(path)) {
         continue;
       }
-      const canonical = canonicalPathForConflictCopy(path);
+      const canonical = originalOfConflictCopy(path, paths);
       if (!canonical) {
         continue;
       }
@@ -466,13 +466,30 @@ export class RoomMountController {
   roomMountPathFor(room: RoomSummary): string {
     const server = this.deps.requireActiveServer();
     const isOwner = room.ownerUserId === server.userId;
-    return resolveRoomMountPath({
+    const configured = resolveRoomMountPath({
       owner: isOwner,
       configuredOverride: this.deps.settings.roomMountPaths[room.id],
       mountRoot: this.deps.settings.mountRoot,
       mountName: room.mountName,
       sourcePath: room.sourcePath
     });
+    const state = this.deps.settings.mountedRooms[room.id];
+    // Mounted where the folder was, the room would be downloaded again next to the one the user has moved.
+    return state?.movedFromMountPath === configured ? state.mountPath : configured;
+  }
+
+  /** The user has moved the room's folder, with its files, inside the vault. */
+  followMovedFolder(roomId: string, mountPath: string): void {
+    const state = this.deps.settings.mountedRooms[roomId];
+    if (!state) return;
+    const configured = state.movedFromMountPath ?? state.mountPath;
+    state.mountPath = mountPath;
+    if (configured === mountPath) delete state.movedFromMountPath;
+    else state.movedFromMountPath = configured;
+    const name = this.deps.visibleRooms.find((room) => room.id === roomId)?.name;
+    new Notice(`Vault Rooms: ${name ? `room "${name}"` : "a room"} now syncs with "${mountPath}". Nothing changed for the other members.`);
+    void this.deps.saveSettings();
+    this.deps.renderOpenRoomsViews();
   }
 }
 

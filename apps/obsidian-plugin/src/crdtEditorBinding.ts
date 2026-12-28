@@ -1,9 +1,10 @@
-import { Compartment, type Extension, type Text } from "@codemirror/state";
+import { Compartment, EditorState, Text, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import * as Y from "yjs";
 import { yCollab } from "y-codemirror.next";
 import type { CrdtSession, CrdtSessionManager } from "./crdtSession.js";
 import type { CrdtPresenceAdapter } from "./crdtPresence.js";
+import { textEdits } from "./crdtReconcile.js";
 
 /**
  * Productionized form of the Phase 0.2 spike (crdtEditorBindingSpike.test.ts): binds a Y.Text to a
@@ -17,13 +18,15 @@ import type { CrdtPresenceAdapter } from "./crdtPresence.js";
  * both the theme and the selection ViewPlugin out entirely. Note yCollab captures `ytext` and the
  * adapter *together* into one immutable facet, which is why the adapter must belong to the same
  * session/Y.Doc as `ytext` and the whole extension is rebuilt when that doc is replaced.
+ *
+ * Positions in the editor and in `ytext` have to match, so a carriage return stays a character of its own here.
  */
 export function buildCrdtEditorExtension(
   ytext: Y.Text,
   undoManager: Y.UndoManager,
   presence: CrdtPresenceAdapter
 ): Extension {
-  return yCollab(ytext, presence, { undoManager });
+  return [EditorState.lineSeparator.of("\n"), yCollab(ytext, presence, { undoManager })];
 }
 
 export type CrdtEditorTarget = { roomId: string; relativePath: string };
@@ -261,6 +264,7 @@ export class CrdtEditorController {
       }
       return;
     }
+    await sessionManager.useEditorLineBreaks(session);
     if (!draft) await this.takeTypedText(view, target, sessionManager, session);
     const current = this.bound.get(view);
     // Superseded while awaiting: the view was closed, or a later syncOpenViews call already
@@ -275,12 +279,10 @@ export class CrdtEditorController {
     const presence = session.presence.attachView(view);
     current.presence = presence;
     try {
-      const editorText = view.state.doc.toString();
-      const sessionText = session.ytext.toJSON();
+      // Only what differs, so that the cursor stays where the user is typing.
+      const changes = textEdits(view.state.doc.toString(), session.ytext.toJSON());
       view.dispatch({
-        ...(editorText === sessionText
-          ? {}
-          : { changes: { from: 0, to: editorText.length, insert: sessionText } }),
+        changes: changes.map(({ from, to, insert }) => ({ from, to, insert: Text.of(insert.split("\n")) })),
         effects: this.compartment.reconfigure(buildCrdtEditorExtension(session.ytext, undoManager, presence))
       });
       this.detachedEdits.delete(view);

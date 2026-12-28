@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Notice } from "obsidian";
 import * as Y from "yjs";
 import { CRDT_TEXT_KEY } from "vault-rooms-relay/embedded-core";
+import { CrdtOperationJournal, type CrdtOperationJournalDeps } from "./crdtOperationJournal.js";
 import type { CrdtSessionManager } from "./crdtSession.js";
 import VaultRoomsPlugin from "./main.js";
 import type { EmbeddedServerStatus } from "./serverManager.js";
@@ -393,6 +394,69 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       expect.objectContaining({ serverVersion: 4, serverSha256: "server-sha" })
     );
     expect(saveSettings).toHaveBeenCalledOnce();
+  });
+
+  it.each(["before", "during"])("leaves the file alone that took the name of a new note deleted %s its conversion to CAS", async (when) => {
+    const active = server();
+    const plugin = Object.create(VaultRoomsPlugin.prototype) as VaultRoomsPlugin;
+    plugin.settings = settings(active);
+    const room = plugin.settings.mountedRooms.room_1 = {
+      roomId: "room_1", serverId: active.id, mountPath: "Shared", files: {}, crdtEnabled: true, canPushLocalEdits: true
+    } as MountedRoomState;
+    const files = new Map([["Shared/Note.md", "original"]]);
+    const replace = async () => {
+      files.delete("Shared/Note.md");
+      await journal.recordDelete("room_1", "Note.md");
+      files.set("Shared/Note.md", "replacement");
+      await journal.recordCreate("room_1", "Note.md");
+    };
+    const changes: unknown[][] = [];
+    const deleted: string[] = [];
+    Object.assign(plugin, {
+      selfInflictedRenames: new Set(),
+      crdtSessionManager: null,
+      syncSocket: { supportsGuardedJournalDeletes: () => true },
+      roomCoordinators: new Map([["room_1", { handleLocalChange: (...change: unknown[]) => changes.push(change) }]]),
+      getActiveServer: () => active,
+      saveSettings: async () => undefined,
+      apiFor: () => ({
+        readFile: async () => ({ version: 1, sha256: "empty" }),
+        deleteJournalFile: async (_roomId: string, relativePath: string) => { deleted.push(relativePath); }
+      }),
+      vaultAdapter: {
+        exists: async (path: string) => files.has(path),
+        rename: async (from: string, to: string, isCurrent?: () => boolean) => {
+          if (when === "during" && !deleted.length && files.get(from) === "original") await replace();
+          if (isCurrent?.() === false) return false;
+          files.set(to, files.get(from)!);
+          return files.delete(from);
+        }
+      }
+    });
+    const errors: string[] = [];
+    const internals = plugin as unknown as { convertJournalOperationToCas: CrdtOperationJournalDeps["convertToCas"]; queueJournalResolvedDelete: CrdtOperationJournalDeps["queueDelete"] };
+    const journal: CrdtOperationJournal = new CrdtOperationJournal({
+      getRoom: () => room, canReplay: () => true, persist: async () => undefined,
+      pathExists: async (_roomId, relativePath) => files.has(`Shared/${relativePath}`),
+      create: async () => { throw new Error("The connection was lost."); },
+      resolveCreate: async () => ({ relativePath: "Note (B).md" }),
+      convertToCas: (...args) => internals.convertJournalOperationToCas(...args),
+      onReplayError: (_roomId, _operation, error) => { errors.push(error.message); }
+    } as Partial<CrdtOperationJournalDeps> as CrdtOperationJournalDeps);
+    journal.markSnapshotReady("room_1", true);
+    await journal.recordCreate("room_1", "Note.md");
+    await journal.drain("room_1");
+    journal.markDisconnected();
+    if (when === "before") await replace();
+    errors.length = 0;
+    room.crdtEnabled = false;
+    journal.markSnapshotReady("room_1", true);
+    await journal.drain("room_1");
+    await journal.drain("room_1");
+    expect([...files]).toEqual([["Shared/Note.md", "replacement"]]);
+    expect(deleted).toEqual(["Note (B).md"]);
+    expect(changes).toEqual([["create", "Note.md", undefined]]);
+    expect([room.pendingCrdtOperations, errors]).toEqual([[], []]);
   });
 
   it("leaves no mark of its own rename when the file has moved already", async () => {

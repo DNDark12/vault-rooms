@@ -1,9 +1,15 @@
 import { normalizePath } from "obsidian";
 import { isValidUtf8, portablePathKey } from "@vault-rooms/protocol";
 import { bytesToArrayBuffer } from "./syncClient.js";
-import type { Plugin, TAbstractFile, TFile } from "obsidian";
+import type { Plugin, TAbstractFile, TFile, TFolder } from "obsidian";
 import type { FileContent, VaultAdapter, VaultChangeEvent } from "./syncClient.js";
-import { isFile, isFolder, listFiles } from "./vaultTraversal.js";
+import { isFile, isFolder, listContents, listFiles } from "./vaultTraversal.js";
+
+/** The paths that everything in a renamed folder had before, whether or not Obsidian has updated them yet. */
+function contentsBefore(folder: TFolder, oldPath: string): string[] {
+  return listContents(folder).map(({ path }) =>
+    !path.startsWith(`${oldPath}/`) && path.startsWith(`${folder.path}/`) ? `${oldPath}${path.slice(folder.path.length)}` : path);
+}
 
 export class ObsidianVaultAdapter implements VaultAdapter {
   private readonly recoveryRenames = new WeakMap<TFile, { from: string; to: string }>();
@@ -49,6 +55,14 @@ export class ObsidianVaultAdapter implements VaultAdapter {
       return applied ? replacement : current;
     });
     return applied;
+  }
+
+  async writeBinaryIfUnchanged(path: string, expected: Uint8Array, replacement: Uint8Array): Promise<boolean> {
+    const file = this.resolvePath(normalizePath(path));
+    // Binary files have no process(), so this looks at the file right before it is written.
+    if (!file || !isFile(file) || Buffer.compare(new Uint8Array(await this.app.vault.readBinary(file)), expected) !== 0) return false;
+    await this.app.vault.modifyBinary(file, bytesToArrayBuffer(replacement));
+    return true;
   }
 
   async trashRecoveredFile(path: string): Promise<void> {
@@ -209,15 +223,12 @@ export class ObsidianVaultAdapter implements VaultAdapter {
       vault.on("create", (file) => cb({ type: "create", path: file.path })),
       vault.on("modify", (file) => cb({ type: "modify", path: file.path })),
       vault.on("delete", (file) => cb({ type: "delete", path: file.path })),
-      // Obsidian fires exactly one "rename" event per moved/renamed file (folder renames are
-      // reported as one "rename" per file inside the folder, each with its own old/new path) -
-      // confirmed against Obsidian's own core "file explorer" rename handling, not directly
-      // tested here since it requires the real Obsidian runtime; see classifyRenameEvent for how
-      // this is turned into delete-old/create-new relative to a mounted room.
+      // A renamed folder is reported first, then everything inside it, each with its own old and new path. The
+      // contents still have their old paths when the folder is reported (Obsidian 1.15.1).
       vault.on("rename", (file, oldPath) => {
         const move = isFile(file) ? this.recoveryRenames.get(file) : undefined;
         if (move?.from === oldPath && move.to === file.path) return;
-        cb({ type: "rename", path: file.path, oldPath });
+        cb({ type: "rename", path: file.path, oldPath, ...(isFolder(file) && { contents: contentsBefore(file, oldPath) }) });
       })
     ];
     // registerEvent() is still the safety net for plugin unload; offref() below additionally lets

@@ -16,6 +16,7 @@ import type { SyncClientMessage } from "@vault-rooms/protocol";
 import { CrdtDocStore } from "./crdtDocStore.js";
 import { CrdtEditorController, buildCrdtEditorExtension } from "./crdtEditorBinding.js";
 import type { CrdtPresenceAdapter } from "./crdtPresence.js";
+import { reconcileYTextWithDiskText } from "./crdtReconcile.js";
 import { CrdtSessionManager } from "./crdtSession.js";
 
 /**
@@ -736,6 +737,33 @@ describe("CrdtEditorController.syncOpenViews", () => {
       expect(copies).toEqual(["typed unknown", "more typed unknown"]);
       expect(notices).toEqual(["Board.md", "Board.md"]);
       expect([view.state.doc.toString(), session.ytext.toJSON()]).toEqual(["hello", "hello"]);
+      view.destroy();
+    });
+
+    it("leaves the cursor where it is", async () => {
+      const { view, controller, type, attach, session } = await setUp("hello world");
+      await attach();
+      controller.unbindAll();
+      type(5, " typed");
+      view.dispatch({ selection: { anchor: 11 } });
+      session.ytext.insert(0, "A's ");
+      await attach();
+      expect([view.state.doc.toString(), view.state.selection.main.head]).toEqual(["A's hello typed world", 15]);
+      view.destroy();
+    });
+
+    it("lands where it was typed in a note with Windows line breaks", async () => {
+      const { view, type, attach, session } = await setUp("one\r\ntwo\r\nthree\r\n");
+      type(3, "!");
+      await attach();
+      const end = () => view.state.doc.toString().indexOf("three") + 5;
+      type(end(), "X");
+      expect(session.ytext.toJSON()).toBe("one!\ntwo\nthreeX\n");
+      // Another program, or an older version, puts them back.
+      reconcileYTextWithDiskText(session.ytext, "one!\r\ntwo\r\nthreeX\r\nfour\r", null);
+      type(end(), "Y");
+      await vi.waitFor(() => expect(session.ytext.toJSON()).toBe("one!\ntwo\nthreeYX\nfour\n"));
+      expect(view.state.doc.toString()).toBe(session.ytext.toJSON());
       view.destroy();
     });
 

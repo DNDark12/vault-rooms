@@ -275,7 +275,8 @@ function sanitizePendingCrdtOperation(value: unknown): PendingCrdtOperation | nu
   }
   if (value.kind === "rename") {
     const oldRelativePath = sanitizedJournalPath(value.oldRelativePath);
-    return oldRelativePath ? { ...common, kind: "rename", oldRelativePath } : null;
+    const generatedName = sanitizedJournalPath(value.generatedName);
+    return oldRelativePath ? { ...common, kind: "rename", oldRelativePath, ...(generatedName && { generatedName }) } : null;
   }
   return null;
 }

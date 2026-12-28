@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { addsNothingTo, computeTextDiff, reconcileYTextWithDiskText } from "./crdtReconcile.js";
+import { addsNothingTo, computeTextDiff, mergeTexts, reconcileYTextWithDiskText, textEdits } from "./crdtReconcile.js";
 
 /** Reconstructs the target text from a diff's ops, so tests can assert correctness without
  *  depending on any particular (equally-valid) minimal edit script - only that applying the script
@@ -167,6 +167,56 @@ describe("reconcileYTextWithDiskText", () => {
   });
 });
 
+describe("a long text", () => {
+  const lines = Array.from({ length: 400 }, (_, index) => `line ${index}: ${"some words ".repeat(5)}`);
+  const long = lines.join("\n");
+  const paragraph = Array.from({ length: 3_000 }, (_, index) => `word${index}`).join(" ");
+
+  it.each([["lines", long], ["one paragraph", paragraph]])("keeps what neither side changed when both edited its start and end (%s)", (_kind, base) => {
+    const merged = mergeTexts(base, `A ${base} A`, `B ${base} B`);
+    expect(merged.split(base)).toHaveLength(2);
+    expect([...merged].filter((letter) => letter === "A" || letter === "B").sort().join("")).toBe("AABB");
+  });
+
+  it("finds edits far apart as separate small ones", () => {
+    const edited = long.replace("line 3:", "row 3:").replace("line 200:", "line 200 and more:").replace(`${lines[390]!}\n`, "");
+    const edits = textEdits(long, edited);
+    expect(edits.reduce((total, { from, to, insert }) => total + (to - from) + insert.length, 0)).toBeLessThan(100);
+    let result = long;
+    for (const { from, to, insert } of [...edits].reverse()) result = result.slice(0, from) + insert + result.slice(to);
+    expect(result).toBe(edited);
+  });
+
+  it("is still replaced correctly when nothing is the same", () => {
+    const other = Array.from({ length: 3_000 }, (_, index) => `x${index}`).join("\n");
+    expect(applyDiff(computeTextDiff(long, other))).toBe(other);
+  });
+});
+
+it("never cuts an emoji in half", () => {
+  const doc = new Y.Doc();
+  const text = doc.getText("content");
+  text.insert(0, "a \u{1F600} b \u{1F600}");
+  reconcileYTextWithDiskText(text, "a \u{1F601} b \u{1FA00}!", null);
+  expect(text.toJSON()).toBe("a \u{1F601} b \u{1FA00}!");
+  reconcileYTextWithDiskText(text, "\u{1F601}", null);
+  expect(text.toJSON()).toBe("\u{1F601}");
+  for (const [from, to] of [["\u{1F600}", "\u{1FA00}"], ["\u{1F600}", "\u{1F601}"]] as const) {
+    expect(textEdits(from, to)).toEqual([{ from: 0, to: 2, insert: to }]);
+  }
+});
+
+describe("mergeTexts", () => {
+  it("makes a change that both texts have once", () => {
+    expect(mergeTexts("one\n", "A's\none\n", "A's\none\ntyped\n")).toBe("A's\none\ntyped\n");
+  });
+
+  it("keeps what each of them added at the same place", () => {
+    const merged = mergeTexts("- one\n- two\n", "- one\n- An\n- two\n", "- one\n- Anh\n- two\n");
+    expect(merged.split("\n").sort()).toEqual(["", "- An", "- Anh", "- one", "- two"].sort());
+  });
+});
+
 describe("addsNothingTo", () => {
   it.each([
     ["the same text", "a\nb", "a\nb", "a\nb", true],
@@ -180,20 +230,29 @@ describe("addsNothingTo", () => {
     ["the end of a base line next to a line that starts the same", "ab\nab c", "ab\nab", "ab\nab c", false],
     ["a whole base line", "a\nb", "a", "a\nb", false],
     ["one of two blank lines", "a\n\n\nb", "a\n\nb", "a\n\n\nb", false],
+    ["a new line that lacks a piece in the middle", "a\nshared XY baseline", "a\nshared X baseline", "a", true],
+    ["a base line that goes on in the middle", "shared XY baseline", "shared X baseline", "shared baseline", true],
+    ["a piece in the middle of a base line", "a b c", "a c", "a b c", false],
+    ["a line that lacks two pieces", "a\n1x2y3", "a\n123", "a", false],
     ["text the newer one lacks", "a", "a\nb", "a", false]
   ])("%s", (_case, newer, text, base, expected) => {
-    expect(addsNothingTo(newer, text, base)).toBe(expected);
+    expect(addsNothingTo(newer, text, { base, sameTyping: true })).toBe(expected);
   });
 
   it("takes a shorter line as cut short when the text both started from is unknown", () => {
-    expect(addsNothingTo("a b", "a")).toBe(true);
-    expect(addsNothingTo("a", "a b")).toBe(false);
+    expect(addsNothingTo("a b", "a", { sameTyping: true })).toBe(true);
+    expect(addsNothingTo("a", "a b", { sameTyping: true })).toBe(false);
+  });
+
+  it("does not take the line of somebody else as a longer version of this one", () => {
+    expect(addsNothingTo("- one\n- Anh\n- two", "- one\n- An\n- two", { base: "- one\n- two", sameTyping: false })).toBe(false);
+    expect(addsNothingTo("- one\n- Anh\n- An", "- one\n- An", { base: "- one", sameTyping: false })).toBe(true);
   });
 
   it("finds nothing in an empty text, unless the text both started from was deleted", () => {
-    expect(addsNothingTo("a", "")).toBe(true);
-    expect(addsNothingTo("a", "", "")).toBe(true);
-    expect(addsNothingTo("a", "", "a")).toBe(false);
-    expect(addsNothingTo("", "a")).toBe(false);
+    expect(addsNothingTo("a", "", { sameTyping: false })).toBe(true);
+    expect(addsNothingTo("a", "", { base: "", sameTyping: false })).toBe(true);
+    expect(addsNothingTo("a", "", { base: "a", sameTyping: false })).toBe(false);
+    expect(addsNothingTo("", "a", { sameTyping: false })).toBe(false);
   });
 });

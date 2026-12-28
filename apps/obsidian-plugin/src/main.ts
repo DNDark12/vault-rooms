@@ -20,7 +20,7 @@ import { CrdtDocStore } from "./crdtDocStore.js";
 import { CrdtSessionManager } from "./crdtSession.js";
 import { CrdtOperationJournal, JournalDeleteHeldError } from "./crdtOperationJournal.js";
 import { isTransportFailure, userFacingError } from "./errorMessages.js";
-import { isCrdtManagedLocalChange, registerMountedRoomWatcher, relativePathWithinMount } from "./fileWatcher.js";
+import { isCrdtManagedLocalChange, movedMountPath, registerMountedRoomWatcher, relativePathWithinMount } from "./fileWatcher.js";
 import { confirmModal } from "./modals/ConfirmModal.js";
 import { persistSettingsWithDeviceTokens, restoreDeviceTokens, secretStoreFrom } from "./deviceTokenStorage.js";
 import { moveRoomsToRecoveredOwner, ownerRecoveryOperations } from "./ownerRecovery.js";
@@ -41,7 +41,7 @@ import { InviteMemberModal } from "./modals/InviteMemberModal.js";
 import { JoinTeamModal } from "./modals/JoinTeamModal.js";
 import { RoomSettingsModal } from "./modals/RoomSettingsModal.js";
 import { SetupTeamModal } from "./modals/SetupTeamModal.js";
-import { collisionRecoveryPaths, documentFollowsFile, forgetNote, getMountedFileEntry, isMountedPathBlocked, isNewLocalNote, isNoteFileAway, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, keepRecreatedNote, markDocumentSaved, moveNoteTracking, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, sharedNoteIdentity, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation, type RelayDeleteSupport } from "./syncClient.js";
+import { collisionRecoveryPaths, documentFollowsFile, forgetNote, getMountedFileEntry, isMountedPathBlocked, isNewLocalNote, isNoteFileAway, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, keepRecreatedNote, markDocumentSaved, markTyped, moveNoteTracking, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, sharedNoteIdentity, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation, type RelayDeleteSupport } from "./syncClient.js";
 import { RoomPushCoordinator } from "./pushCoordinator.js";
 import { pausedPathModel, type PausedPathGroup } from "./views/pausedPathModel.js";
 import { RoomSyncSocket, type SyncConnectionState } from "./syncWsClient.js";
@@ -251,6 +251,9 @@ export default class VaultRoomsPlugin extends Plugin {
       },
       moveFile: (roomId, relativePath, newRelativePath, isCurrent) =>
         this.renameCrdtDiskFile(roomId, relativePath, newRelativePath, undefined, isCurrent),
+      onNoteRenamed: (_roomId, relativePath, newRelativePath) => {
+        new Notice(`Vault Rooms: "${relativePath}" already exists in this room - your note was saved as "${newRelativePath}".`);
+      },
       rename: async (roomId, oldRelativePath, relativePath, operationId, options) => {
         const manager = this.crdtSessionManager;
         if (!manager) throw new Error("The CRDT session manager is not available.");
@@ -300,7 +303,7 @@ export default class VaultRoomsPlugin extends Plugin {
         forgetNote(room, oldRelativePath);
       },
       onNameReleased: (roomId) => this.syncSocket?.requestSnapshot(roomId),
-      convertToCas: (roomId, operation, outcome) => this.convertJournalOperationToCas(roomId, operation, outcome),
+      convertToCas: (roomId, operation, outcome, isCurrent) => this.convertJournalOperationToCas(roomId, operation, outcome, isCurrent),
       onUnsupported: () => {
         new Notice("Vault Rooms: this server must be upgraded before offline Markdown creates or renames can replay safely.", 10000);
       },
@@ -342,6 +345,13 @@ export default class VaultRoomsPlugin extends Plugin {
     // Re-running the same reconcile used for the other three triggers immediately on rename closes
     // that gap by rebinding the pane onto its new target as soon as Obsidian reports the rename.
     this.registerEvent(this.app.vault.on("rename", () => this.handleActiveEditorChanged()));
+    // Rooms that sync have a watcher, which does the same for them.
+    this.vaultAdapter.onChange((event) => {
+      for (const [roomId, room] of Object.entries(this.settings.mountedRooms)) {
+        const mountPath = this.roomWatchers.has(roomId) ? undefined : movedMountPath(event, room.mountPath);
+        if (mountPath !== undefined) this.roomMountController.followMovedFolder(roomId, mountPath);
+      }
+    });
 
     this.addCommand({
       id: "start-server",
@@ -1204,6 +1214,8 @@ export default class VaultRoomsPlugin extends Plugin {
     } else {
       delete this.settings.roomMountPaths[roomId];
     }
+    // The modal showed the folder that the room has now, so what comes back is what the user wants.
+    if (!isOwner) delete this.settings.mountedRooms[roomId]?.movedFromMountPath;
     await this.saveSettings();
     await this.refreshRooms({ notify: false });
     new Notice(`Updated room ${input.name}`);
@@ -1930,7 +1942,7 @@ export default class VaultRoomsPlugin extends Plugin {
     const mountPath = roomState.mountPath.replace(/\/+$/, "");
     if (!await this.vaultAdapter.exists(`${mountPath}/${oldRelativePath}`) || isCurrent?.() === false) return false;
     if (portablePathKey(oldRelativePath) !== portablePathKey(newRelativePath) && await this.vaultAdapter.exists(`${mountPath}/${newRelativePath}`)) {
-      if (copyName === undefined) return false;
+      if (copyName === undefined || isCurrent?.() === false) return false;
       await this.syncEngine.keepFileInTheWay(roomState, newRelativePath, copyName);
     }
     // Mark this as the plugin's own move before performing it: Obsidian fires an ordinary vault
@@ -2016,8 +2028,9 @@ export default class VaultRoomsPlugin extends Plugin {
   private async convertJournalOperationToCas(
     roomId: string,
     operation: PendingCrdtOperation,
-    outcome: { committed: boolean; relativePath: string }
-  ): Promise<void> {
+    outcome: { committed: boolean; relativePath: string },
+    isCurrent?: () => boolean
+  ): Promise<boolean> {
     const room = this.settings.mountedRooms[roomId];
     const server = this.getActiveServer();
     const coordinator = this.roomCoordinators.get(roomId);
@@ -2043,12 +2056,15 @@ export default class VaultRoomsPlugin extends Plugin {
     };
 
     if (outcome.committed) {
-      if (outcome.relativePath !== operation.relativePath) {
-        if (await this.renameCrdtDiskFile(roomId, operation.relativePath, outcome.relativePath)) {
+      // The file of a deleted note is gone. One that has its name by now is another file, and stays.
+      if (!operation.deleteAfterAck && outcome.relativePath !== operation.relativePath) {
+        if (await this.renameCrdtDiskFile(roomId, operation.relativePath, outcome.relativePath, undefined, isCurrent)) {
           new Notice(
             `Vault Rooms: "${operation.relativePath}" already exists in this room - your note was saved as "${outcome.relativePath}".`
           );
-        } else if (!operation.deleteAfterAck && await this.vaultAdapter.exists(mountedPath(room, operation.relativePath))) {
+        } else if (isCurrent?.() === false) {
+          return false;
+        } else if (await this.vaultAdapter.exists(mountedPath(room, operation.relativePath))) {
           // Another file has that name here, and is sent under it below. The note's own one goes on as a new file.
           coordinator.handleLocalChange("create", operation.relativePath);
         }
@@ -2077,6 +2093,7 @@ export default class VaultRoomsPlugin extends Plugin {
       coordinator.handleLocalChange("create", outcome.relativePath, operation.kind === "rename" ? { renamedFromRelativePath: operation.oldRelativePath } : undefined);
     }
     await this.saveSettings();
+    return true;
   }
 
   private resetSessionState(): void {
@@ -2367,7 +2384,8 @@ export default class VaultRoomsPlugin extends Plugin {
         }
         coordinator.handleLocalChange(changeType, relativePath, renameHint);
       },
-      this.app.vault.configDir
+      this.app.vault.configDir,
+      (mountPath) => this.roomMountController.followMovedFolder(roomId, mountPath)
     );
     this.roomCoordinators.set(roomId, coordinator);
     this.roomWatchers.set(roomId, () => {
@@ -2495,6 +2513,20 @@ export default class VaultRoomsPlugin extends Plugin {
           const room = this.settings.mountedRooms[roomId];
           if (room && markDocumentSaved(getMountedFileEntry(room, relativePath)?.[1], fileSha256)) void this.saveSettings();
         },
+        isReadOnly: (roomId) => {
+          const room = this.settings.mountedRooms[roomId];
+          return room !== undefined && !resolveCanPushLocalEdits(this.visibleRooms.find((candidate) => candidate.id === roomId), room);
+        },
+        typedAs: (roomId, relativePath) => {
+          const room = this.settings.mountedRooms[roomId];
+          return room ? getMountedFileEntry(room, relativePath)?.[1].typedAs : undefined;
+        },
+        onTyped: (roomId, relativePath, clientId) => {
+          const room = this.settings.mountedRooms[roomId];
+          if (!room || !markTyped(getMountedFileEntry(room, relativePath)?.[1], clientId)) return false;
+          void this.saveSettings();
+          return true;
+        },
         noteIdentity: (roomId, relativePath) => {
           const room = this.settings.mountedRooms[roomId];
           return room ? sharedNoteIdentity(room, relativePath) : undefined;
@@ -2601,6 +2633,10 @@ export default class VaultRoomsPlugin extends Plugin {
       getApi: () => this.apiFor(server),
       rawBinaryCapability: this.serverConnectionManager.rawBinaryCapabilityFor(server),
       syncEngine: this.syncEngine,
+      isOwnVersionKept: (roomId) => {
+        const room = this.visibleRooms.find((candidate) => candidate.id === roomId);
+        return room?.conflictPolicy === "owner_wins" && room.ownerUserId === server.userId;
+      },
       isCrdtPathProtected: (roomId, relativePath) => this.crdtOperationJournal.isPathProtected(roomId, relativePath),
       onProtectedRemoteDelete: (roomId, relativePath, inSnapshot) => this.crdtOperationJournal.noteRemoteDelete(roomId, relativePath, inSnapshot),
       onRoomSnapshotApplied: (roomId, receiptsSupported, files) => {

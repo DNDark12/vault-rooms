@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { Notice } from "obsidian";
 import VaultRoomsPlugin from "./main.js";
+import { RoomMountController, type RoomMountControllerDeps } from "./controllers/RoomMountController.js";
 import { CrdtRejectedError, type CrdtSessionManager } from "./crdtSession.js";
 import type { ServerConnection, VaultRoomsSettings } from "./settings.js";
 import { VaultSyncEngine, type MountedRoomState, type RelayFileApi, type VaultAdapter, type VaultChangeEvent } from "./syncClient.js";
@@ -229,6 +230,38 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
 
     return { plugin, internals, roomState, vaultAdapter, ensureSession, forgetLocalDelete, renameSession, recordCreate, recordRename, knownDocuments };
   }
+
+  it.each([
+    { move: "renamed", folder: "Vault Rooms/demo/Projects Demo", to: "Vault Rooms/demo/Plans", mountPath: "Vault Rooms/demo/Plans" },
+    { move: "moved with its parent", folder: "Vault Rooms/demo", to: "Archive/demo", mountPath: "Archive/demo/Projects Demo" }
+  ])("follows its folder when that is $move, and shares no delete", async ({ folder, to, mountPath }) => {
+    const { plugin, internals, roomState, vaultAdapter, ensureSession, recordCreate, recordRename } = setUp({ persistedCrdtEnabled: true });
+    const controller = new RoomMountController({
+      settings: plugin.settings, visibleRooms: [], saveSettings: internals.saveSettings, renderOpenRoomsViews: vi.fn()
+    } as unknown as RoomMountControllerDeps);
+    Object.assign(internals, { roomMountController: controller });
+    const files = ["Board.md", "sub", "sub/plan.canvas"];
+    for (const path of files.filter((name) => name.includes("."))) {
+      roomState.files[path] = { serverVersion: 1, serverSha256: "a", localSha256: "a", dirty: false };
+    }
+    const tracked = structuredClone(roomState.files);
+    const contents = files.map((path) => `Vault Rooms/demo/Projects Demo/${path}`);
+    internals.watchMountedRoom("room_1");
+
+    vaultAdapter.emit({ type: "rename", oldPath: folder, path: to, contents });
+    for (const oldPath of contents) vaultAdapter.emit({ type: "rename", oldPath, path: `${to}${oldPath.slice(folder.length)}` });
+
+    expect(roomState).toMatchObject({ mountPath, movedFromMountPath: "Vault Rooms/demo/Projects Demo", files: tracked });
+    expect(internals.crdtOperationJournal.recordDelete).not.toHaveBeenCalled();
+    for (const lane of [recordCreate, recordRename, ensureSession]) expect(lane).not.toHaveBeenCalled();
+
+    // What the user does with the files from now on counts again.
+    vaultAdapter.emit({ type: "rename", oldPath: `${mountPath}/Board.md`, path: "Elsewhere/Board.md" });
+    expect(internals.crdtOperationJournal.recordDelete).toHaveBeenCalledWith("room_1", "Board.md");
+    vaultAdapter.emit({ type: "delete", path: `${mountPath}/sub/plan.canvas` });
+    expect(roomState.files["sub/plan.canvas"]?.localDeleted).toBe(true);
+    internals.roomWatchers.get("room_1")?.();
+  });
 
   it("adopts a teammate's note written to disk instead of journaling it as a new note", async () => {
     const { internals, roomState, vaultAdapter, ensureSession, recordCreate, knownDocuments } = setUp({ persistedCrdtEnabled: true });

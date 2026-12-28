@@ -2303,7 +2303,25 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
       const { session, take } = await openNote("one\n");
       expect(take("other\n", "oth\n")).toBe(false);
       expect(session.ytext.toJSON()).toBe("one\n");
-      expect(take("on", "o")).toBe(true);
+      expect(take("on", "o")).toBe(false);
+      expect(take("one\n", "on")).toBe(true);
+    });
+
+    it("takes typing in once when two panes of the note show parts of it", async () => {
+      const { session, take } = await openNote("one\n");
+      session.ytext.insert(0, "A's\n");
+      expect(take("one\ntyped\n", "one\n")).toBe(true);
+      expect(take("one\nty\n", "one\n")).toBe(true);
+      expect(session.ytext.toJSON()).toBe("A's\none\ntyped\n");
+      expect(take("one\ntyped more\n", "one\n", "one\nty\n")).toBe(true);
+      expect(session.ytext.toJSON()).toBe("A's\none\ntyped more\n");
+    });
+
+    it.each([["another line", "A's\none\n"], ["the same line", "A's one\n"]])("takes in once what Obsidian put into the editor from the file (%s)", async (_place, withTeammate) => {
+      const { session, take } = await openNote("one\n");
+      reconcileYTextWithDiskText(session.ytext, withTeammate, null);
+      expect(take(`${withTeammate}typed\n`, "one\n", "one\ntyped\n")).toBe(true);
+      expect(session.ytext.toJSON()).toBe(`${withTeammate}typed\n`);
     });
   });
 
@@ -2388,7 +2406,7 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
 
     it("stays the tracked note's while the relay has no text of it yet", async () => {
       const { harness, answer, preserveRecoveredText, isUnproven } = await withSavedNote();
-      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(false));
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(true));
       const session = await harness.manager.ensureSession("room_1", "note.md");
       await answer(stateOf(""));
       expect(isUnproven()).toBe(false);

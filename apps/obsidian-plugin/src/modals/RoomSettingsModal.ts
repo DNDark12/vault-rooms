@@ -81,7 +81,7 @@ export class RoomSettingsModal extends Modal {
     this.blockExecutables = room.blockExecutables;
     this.blockedFileExtensions = room.blockedFileExtensions ? [...room.blockedFileExtensions] : undefined;
     this.loadedPolicy = { blockExecutables: this.blockExecutables, blockedFileExtensions: this.blockedFileExtensions };
-    this.localMountPath = plugin.settings.roomMountPaths[room.id] ?? plugin.roomMountPathFor(room);
+    this.localMountPath = plugin.roomMountPathFor(room);
     this.capabilities = room.capabilities.map((capability) => ({
       pluginId: capability.pluginId,
       displayName: capability.displayName,
@@ -159,7 +159,7 @@ export class RoomSettingsModal extends Modal {
 
     const folder = new Setting(sharing)
       .setName(isOwner ? "In your vault at" : "Shared from the owner's vault at")
-      .setDesc(this.sourcePath || "No folder selected");
+      .setDesc((isOwner && this.sourcePath === this.room.sourcePath ? this.localMountPath : this.sourcePath) || "No folder selected");
     if (isOwner) {
       folder.addButton((button) =>
         button.setButtonText("Change").onClick(() => {

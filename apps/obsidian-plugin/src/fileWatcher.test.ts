@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyRenameEvent, isCrdtManagedLocalChange, isWatchableChange, registerMountedRoomWatcher } from "./fileWatcher.js";
+import { classifyRenameEvent, isCrdtManagedLocalChange, isWatchableChange, movedMountPath, registerMountedRoomWatcher } from "./fileWatcher.js";
 import type { MountedRoomState, VaultAdapter, VaultChangeEvent } from "./syncClient.js";
 
 const CONFIG_DIR = ".obsidian";
@@ -268,5 +268,19 @@ describe("isCrdtManagedLocalChange", () => {
   it("keeps .md files on the CAS lane unchanged in a room that has not enabled CRDT (non-CRDT regression)", () => {
     expect(isCrdtManagedLocalChange({ crdtEnabled: false }, "create", "Board.md")).toBe(false);
     expect(isCrdtManagedLocalChange({ crdtEnabled: false }, "modify", "Board.md")).toBe(false);
+  });
+});
+
+describe("movedMountPath", () => {
+  const moved = (oldPath: string, path: string, mountPath: string) => movedMountPath({ type: "rename", oldPath, path, contents: [] }, mountPath);
+
+  it("follows the room's folder and the folders around it, and nothing else", () => {
+    expect(moved("Team", "Projects/Team", "Team")).toBe("Projects/Team");
+    expect(moved("Work", "Old work", "/Work/Team/")).toBe("Old work/Team");
+    expect(moved("Work/Team/sub", "sub", "Work/Team")).toBeUndefined();
+    expect(moved("Team", "Team 2", "Team B")).toBeUndefined();
+    expect(moved("Work", "Old work", "")).toBeUndefined();
+    expect(movedMountPath({ type: "rename", oldPath: "Team", path: "Team 2" }, "Team")).toBeUndefined();
+    expect(movedMountPath({ type: "delete", path: "Team" }, "Team")).toBeUndefined();
   });
 });

@@ -1,6 +1,6 @@
 import { portablePathKey } from "@vault-rooms/protocol";
 import { getMountedFileEntry, isJournalPathProtected, isBehindDelete, isMountedPathBlocked, isRoomBlockedFileType, pendingDeleteKeys, type HeldJournalDelete, type MountedRoomState, type PendingCrdtOperation } from "./syncClient.js";
-import { CrdtRejectedError } from "./crdtSession.js";
+import { ConnectionLostError, CrdtRejectedError } from "./crdtSession.js";
 
 export type CrdtOperationJournalDeps = {
   getRoom: (roomId: string) => MountedRoomState | undefined;
@@ -19,6 +19,8 @@ export type CrdtOperationJournalDeps = {
   rename: (roomId: string, oldRelativePath: string, relativePath: string, operationId: string, options?: { resent?: boolean; isSourceKnown?: () => boolean }) => Promise<{ relativePath: string; movedOn?: boolean }>;
   /** Moves the file of a note to a free name. `isCurrent` is asked right before. Returns false when it was not moved. */
   moveFile?: (roomId: string, relativePath: string, newRelativePath: string, isCurrent: () => boolean) => Promise<boolean>;
+  /** A new note whose name was taken got yet another one. */
+  onNoteRenamed?: (roomId: string, relativePath: string, newRelativePath: string) => void;
   resolveCreate: (roomId: string, relativePath: string, operationId: string, adoptIfExists?: boolean) => Promise<{ relativePath: string }>;
   resolveRename: (roomId: string, oldRelativePath: string, relativePath: string, operationId: string) => Promise<{ relativePath: string }>;
   reconcilePath: (roomId: string, relativePath: string) => Promise<void>;
@@ -30,11 +32,14 @@ export type CrdtOperationJournalDeps = {
   /** Runs once the journal entry is gone: tell the user and fetch the source again. */
   onSharedPathKept: (roomId: string, relativePath: string, movedTo: string) => void;
   onDeleteHeld: (roomId: string, operation: PendingCrdtOperation, held: HeldJournalDelete) => void;
+  /** `isCurrent`: false once the user has renamed or deleted the note's file. Asked right before that file is moved, and
+   *  nothing is converted then: returns false. */
   convertToCas: (
     roomId: string,
     operation: PendingCrdtOperation,
-    outcome: { committed: boolean; relativePath: string }
-  ) => Promise<void>;
+    outcome: { committed: boolean; relativePath: string },
+    isCurrent?: () => boolean
+  ) => Promise<boolean | void>;
   /** After a reconnect: whether a teammate has renamed or replaced the note that an acknowledged operation left at this
    *  name. Its open document then waits for the next snapshot. */
   hasNoteMovedOn?: (roomId: string, relativePath: string) => boolean;
@@ -99,6 +104,8 @@ export class CrdtOperationJournal {
   private readonly awaitingIdentity = new WeakSet<PendingCrdtOperation>();
   /** The connection on which the relay acknowledged an operation that is still queued. */
   private readonly acknowledgedOn = new WeakMap<PendingCrdtOperation, object>();
+  /** The last error the user was told about, and the connection it happened on. */
+  private readonly reportedErrors = new WeakMap<PendingCrdtOperation, { connection: object; message: string }>();
   /** Replaced whenever the connection is lost. */
   private connection: object = {};
   private persistChain: Promise<void> = Promise.resolve();
@@ -274,19 +281,21 @@ export class CrdtOperationJournal {
    * note has waits the same way, until the user picks another name or that name is free. So does
    * one that gives a note deleted here a successor under its name, until that delete has reached the
    * relay, and an offline rename whose note cannot be told from one that took its name since.
+   * `stuck`: operations that failed in this replay.
    */
-  private selectReplayHead(room: MountedRoomState, operations: PendingCrdtOperation[]): boolean {
+  private selectReplayHead(room: MountedRoomState, operations: PendingCrdtOperation[], stuck: ReadonlySet<PendingCrdtOperation>): boolean {
     const held = new Set<string>();
     const deleted = pendingDeleteKeys(room);
     for (const [index, op] of operations.entries()) {
       const paths = pathsOf(op);
       const blockedAttempt = Boolean(op.attemptedAt) && paths.some((path) => isRoomBlockedFileType(room, path));
       const refused = room.crdtEnabled === true && this.refusedNames.get(op) === op.relativePath;
-      const waits = op.heldDelete || blockedAttempt || refused || isBehindDelete(op, deleted) || paths.some((path) => held.has(portablePathKey(path)));
+      const waits = stuck.has(op) || op.heldDelete || blockedAttempt || refused || isBehindDelete(op, deleted) || paths.some((path) => held.has(portablePathKey(path)));
       // The last snapshot can be older than a note that this device has followed since.
       const awaitsIdentity = op.kind === "rename" && this.isFollowed(op);
+      // A new note that the plugin renamed is shared again instead, see `isGivenUp`.
       const uncertain = !waits && op.kind === "rename" && this.isSourceUncertain(room, op) && (awaitsIdentity ||
-        (this.deps.isNameShared?.(room.roomId, op.oldRelativePath) !== false && !this.deps.isNoteReplaced?.(room.roomId, op.oldRelativePath, op.relativePath)));
+        (!this.isGivenUp(room, op) && this.deps.isNameShared?.(room.roomId, op.oldRelativePath) !== false && !this.deps.isNoteReplaced?.(room.roomId, op.oldRelativePath, op.relativePath)));
       if (uncertain && awaitsIdentity) {
         if (!this.awaitingIdentity.has(op)) {
           this.awaitingIdentity.add(op);
@@ -317,13 +326,21 @@ export class CrdtOperationJournal {
       (!this.isFollowed(operation) || this.deps.renamesAreChecked?.() === true) && this.deps.isRenameChecked?.(room.roomId, operation.oldRelativePath) === false;
   }
 
+  /** The plugin renamed a new note, and nothing tells any more whether that got through or which note has the old name.
+   *  The user never saw the relay's note, which has no text, so the file is shared as a new note and that one stays. */
+  private isGivenUp(room: MountedRoomState, operation: PendingCrdtOperation & { kind: "rename" }): boolean {
+    return operation.generatedName !== undefined && this.deps.releaseRenamedNote !== undefined && this.isSourceUncertain(room, operation);
+  }
+
   private isFollowed(operation: PendingCrdtOperation): boolean {
     return this.followedRenames.get(operation) === this.connection;
   }
 
   /** Only unsent operations may be reduced to their shareable half. */
-  private async prepareReplayHead(roomId: string, room: MountedRoomState, operations: PendingCrdtOperation[]): Promise<"stop" | "continue" | PendingCrdtOperation> {
-    if (!this.selectReplayHead(room, operations)) return "stop";
+  private async prepareReplayHead(
+    roomId: string, room: MountedRoomState, operations: PendingCrdtOperation[], stuck: Set<PendingCrdtOperation>
+  ): Promise<"stop" | "continue" | PendingCrdtOperation> {
+    if (!this.selectReplayHead(room, operations, stuck)) return "stop";
     const operation = operations[0]!;
     const blocked = (path: string) => isRoomBlockedFileType(room, path);
     if (operation.kind === "rename" && blocked(operation.oldRelativePath) && !blocked(operation.relativePath)) {
@@ -345,8 +362,9 @@ export class CrdtOperationJournal {
       try {
         await this.deps.keepSharedPath(roomId, operation.oldRelativePath);
       } catch (error) {
-        this.deps.onReplayError(roomId, operation, toError(error));
-        return "stop";
+        this.reportHeld(roomId, operation, toError(error));
+        stuck.add(operation);
+        return "continue";
       }
     }
     if (operations[0] === operation) operations.shift();
@@ -441,18 +459,24 @@ export class CrdtOperationJournal {
   private async moveToFreeName(
     room: MountedRoomState, operations: PendingCrdtOperation[], operation: PendingCrdtOperation, assignedPath: string, isCurrent: () => boolean
   ): Promise<string | undefined> {
-    const dot = assignedPath.lastIndexOf(".");
+    const relativePath = await this.moveFileToFreeName(room, operation.relativePath, assignedPath, isCurrent);
+    if (relativePath === undefined) return undefined;
+    operations.splice(operations.indexOf(operation) + 1, 0, {
+      operationId: this.createOperationId(), kind: "rename", oldRelativePath: operation.relativePath, relativePath, queuedAt: this.now(), generatedName: relativePath
+    });
+    await this.persist();
+    return relativePath;
+  }
+
+  /** Moves a file to the first free name after `takenPath`, and returns that name. */
+  private async moveFileToFreeName(room: MountedRoomState, from: string, takenPath: string, isCurrent: () => boolean): Promise<string | undefined> {
+    const dot = takenPath.lastIndexOf(".");
     for (let counter = 2; counter <= 50 && isCurrent(); counter += 1) {
-      const relativePath = `${assignedPath.slice(0, dot)} ${counter}${assignedPath.slice(dot)}`;
+      const relativePath = `${takenPath.slice(0, dot)} ${counter}${takenPath.slice(dot)}`;
       if (isJournalPathProtected(room, relativePath) || getMountedFileEntry(room, relativePath) ||
           this.deps.isNameShared?.(room.roomId, relativePath)) continue;
       // Not moved when a file has that name here.
-      if (!await this.deps.moveFile?.(room.roomId, operation.relativePath, relativePath, isCurrent)) continue;
-      operations.splice(operations.indexOf(operation) + 1, 0, {
-        operationId: this.createOperationId(), kind: "rename", oldRelativePath: operation.relativePath, relativePath, queuedAt: this.now()
-      });
-      await this.persist();
-      return relativePath;
+      if (await this.deps.moveFile?.(room.roomId, from, relativePath, isCurrent)) return relativePath;
     }
     return undefined;
   }
@@ -477,9 +501,22 @@ export class CrdtOperationJournal {
       this.deps.onNameReleased?.(roomId);
       return true;
     }
+    const requested = operation.relativePath;
+    if (operation.generatedName === requested) {
+      // Nobody asked for that name, so the note gets the next one.
+      const relativePath = await this.moveFileToFreeName(this.deps.getRoom(roomId)!, requested, operation.oldRelativePath,
+        () => operations.includes(operation) && operation.relativePath === requested && !operation.deleteAfterAck &&
+          !hasLineageFollower(operations, operation.operationId, requested));
+      if (relativePath !== undefined) {
+        operation.relativePath = operation.generatedName = relativePath;
+        await this.persist();
+        this.deps.onNoteRenamed?.(roomId, requested, relativePath);
+        this.deps.onNameReleased?.(roomId);
+        return true;
+      }
+    }
     // A rename queued before this one was sent can be of another note, which had the name on this computer. This one's
     // file still has it then.
-    const requested = operation.relativePath;
     const isFileThere = await this.deps.pathExists(roomId, requested);
     if (!operations.includes(operation) || operation.relativePath !== requested || operation.deleteAfterAck) return true;
     const later = operations.find((candidate) => candidate !== operation && candidate.kind === "rename" && !candidate.attemptedAt &&
@@ -515,28 +552,33 @@ export class CrdtOperationJournal {
     const room = this.deps.getRoom(roomId);
     if (!ready || !room || !this.deps.canReplay(room)) return;
     const operations = operationsFor(room);
+    // Operations that cannot go on now. Only what touches their names waits with them, until the next replay.
+    const held = new Set<PendingCrdtOperation>();
+    const hold = (operation: PendingCrdtOperation, error?: Error) => {
+      held.add(operation);
+      if (error) this.reportHeld(roomId, operation, error);
+    };
     if (ready.receiptsSupported) await this.retryHeldDeletes(roomId, operations);
     if (room.crdtEnabled !== true) {
       while (operations.length > 0 && this.readyRooms.get(roomId) === ready && this.deps.canReplay(room)) {
-        const operation = await this.prepareReplayHead(roomId, room, operations);
+        const operation = await this.prepareReplayHead(roomId, room, operations, held);
         if (operation === "stop") return;
         if (operation === "continue" || operations[0] !== operation) continue;
         const requestedPath = operation.relativePath;
         const finalIntent = finalIntentForHead(operations);
         if (isMountedPathBlocked(room, finalIntent.relativePath) || isMountedPathBlocked(room, operation.relativePath) ||
-          (operation.kind === "rename" && isMountedPathBlocked(room, operation.oldRelativePath))) return;
+          (operation.kind === "rename" && isMountedPathBlocked(room, operation.oldRelativePath))) {
+          hold(operation);
+          continue;
+        }
         const present = finalIntent.deleted || await this.deps.pathExists(roomId, finalIntent.relativePath);
         if (!isIntentCurrent(operations, operation, requestedPath, finalIntent)) continue;
         if (!present) {
-          this.deps.onReplayError(
-            roomId,
-            operation,
-            Object.assign(
-              new Error(`The local file "${finalIntent.relativePath}" no longer exists, so its offline operation was not converted.`),
-              { code: "LOCAL_PATH_MISSING" }
-            )
-          );
-          return;
+          hold(operation, Object.assign(
+            new Error(`The local file "${finalIntent.relativePath}" no longer exists, so its offline operation was not converted.`),
+            { code: "LOCAL_PATH_MISSING" }
+          ));
+          continue;
         }
 
         let committed = false;
@@ -565,8 +607,9 @@ export class CrdtOperationJournal {
             // A receipt-capable relay checks an existing receipt before the current room mode. This
             // rejection therefore proves the old attempt never committed and may move to CAS safely.
             if (!(replayError instanceof CrdtRejectedError) || replayError.code !== "CRDT_DISABLED") {
-              this.deps.onReplayError(roomId, operation, replayError);
-              return;
+              if (stopsReplay(replayError)) return this.deps.onReplayError(roomId, operation, replayError);
+              hold(operation, replayError);
+              continue;
             }
           }
         }
@@ -576,15 +619,11 @@ export class CrdtOperationJournal {
         );
         if (follower?.kind === "rename") {
           if (follower.attemptedAt) {
-            this.deps.onReplayError(
-              roomId,
-              operation,
-              new Error("An attempted follower cannot be rebased while converting CRDT operations to CAS.")
-            );
-            return;
+            hold(operation, new Error("An attempted follower cannot be rebased while converting CRDT operations to CAS."));
+            continue;
           }
           if (committed) {
-            follower.oldRelativePath = resolvedPath;
+            this.rebaseFollower(operations, operation, operation.relativePath, resolvedPath);
           } else if (operation.kind === "rename") {
             follower.oldRelativePath = operation.oldRelativePath;
           } else {
@@ -599,14 +638,17 @@ export class CrdtOperationJournal {
           }
         } else {
           try {
-            await this.deps.convertToCas(roomId, operation, { committed, relativePath: resolvedPath });
+            const isCurrent = () => !operation.deleteAfterAck && !hasLineageFollower(operations, operation.operationId, operation.relativePath);
+            if (await this.deps.convertToCas(roomId, operation, { committed, relativePath: resolvedPath }, isCurrent) === false) continue;
           } catch (error) {
             if (committed && operation.deleteAfterAck && error instanceof JournalDeleteHeldError) {
               await this.holdDelete(roomId, operation, resolvedPath, error);
               continue;
             }
-            this.deps.onReplayError(roomId, operation, toError(error));
-            return;
+            const conversionError = toError(error);
+            if (stopsReplay(conversionError)) return this.deps.onReplayError(roomId, operation, conversionError);
+            hold(operation, conversionError);
+            continue;
           }
         }
         const index = operations.indexOf(operation);
@@ -624,25 +666,24 @@ export class CrdtOperationJournal {
     }
 
     while (operations.length > 0 && this.readyRooms.get(roomId) === ready && this.deps.canReplay(room)) {
-      const operation = await this.prepareReplayHead(roomId, room, operations);
+      const operation = await this.prepareReplayHead(roomId, room, operations, held);
       if (operation === "stop") return;
       if (operation === "continue" || operations[0] !== operation) continue;
       const requestedPath = operation.relativePath;
       const finalIntent = finalIntentForHead(operations);
       if (isMountedPathBlocked(room, finalIntent.relativePath) || isMountedPathBlocked(room, operation.relativePath) ||
-        (operation.kind === "rename" && isMountedPathBlocked(room, operation.oldRelativePath))) return;
+        (operation.kind === "rename" && isMountedPathBlocked(room, operation.oldRelativePath))) {
+        hold(operation);
+        continue;
+      }
       const present = finalIntent.deleted || await this.deps.pathExists(roomId, finalIntent.relativePath);
       if (!isIntentCurrent(operations, operation, requestedPath, finalIntent)) continue;
       if (!present) {
-        this.deps.onReplayError(
-          roomId,
-          operation,
-          Object.assign(
-            new Error(`The local file "${finalIntent.relativePath}" no longer exists, so its CRDT operation was not replayed.`),
-            { code: "LOCAL_PATH_MISSING" }
-          )
-        );
-        return;
+        hold(operation, Object.assign(
+          new Error(`The local file "${finalIntent.relativePath}" no longer exists, so its CRDT operation was not replayed.`),
+          { code: "LOCAL_PATH_MISSING" }
+        ));
+        continue;
       }
 
       // What follows compares the operation with the last snapshot and the relay's abilities. Both end with the connection.
@@ -651,8 +692,8 @@ export class CrdtOperationJournal {
       // An earlier attempt has to be sent again, because only the relay knows whether it got through.
       const gone = releasable && !operation.attemptedAt && !this.isFollowed(operation) && this.isSourceUncertain(room, operation) &&
         this.deps.isNameShared?.(roomId, operation.oldRelativePath) === false;
-      if (gone || (releasable && this.deps.isNoteReplaced?.(roomId, operation.oldRelativePath, operation.relativePath))) {
-        if (!await this.releaseRename(roomId, operations, operation)) return;
+      if (gone || (releasable && this.isGivenUp(room, operation)) || (releasable && this.deps.isNoteReplaced?.(roomId, operation.oldRelativePath, operation.relativePath))) {
+        if (!await this.releaseRename(roomId, operations, operation)) hold(operation);
         continue;
       }
 
@@ -662,7 +703,7 @@ export class CrdtOperationJournal {
         const movedOn = !operation.deleteAfterAck && this.acknowledgedOn.get(operation) !== this.connection &&
           this.deps.hasNoteMovedOn?.(roomId, operation.relativePath) === true;
         if (movedOn && operation.kind === "create" && this.deps.releaseRenamedNote) {
-          if (!await this.releaseRename(roomId, operations, operation)) return;
+          if (!await this.releaseRename(roomId, operations, operation)) hold(operation);
           continue;
         }
         resolved = { relativePath: operation.relativePath, movedOn };
@@ -703,21 +744,24 @@ export class CrdtOperationJournal {
           const { attemptedAt, relativePath: requested } = operation;
           delete operation.attemptedAt;
           operation.operationId = this.createOperationId();
+          const isTaken = operation.kind === "rename" && replayError.code === "FILE_EXISTS";
+          // Before anything is awaited: the name can be free again by the time this is saved.
+          if (isTaken) this.refusedNames.set(operation, requested);
           await this.persist();
-          if (operation.kind === "rename" && replayError.code === "FILE_EXISTS") {
-            this.refusedNames.set(operation, requested);
+          if (operation.kind === "rename" && isTaken) {
             // The user can have renamed or deleted the file while this was saved.
-            if (operations.includes(operation) && operation.relativePath === requested &&
-                !await this.waitForAnotherName(roomId, operations, operation, attemptedAt!, replayError)) return;
+            if (operations.includes(operation) && operation.relativePath === requested && this.refusedNames.get(operation) === requested &&
+                !await this.waitForAnotherName(roomId, operations, operation, attemptedAt!, replayError)) hold(operation);
             continue;
           }
           if (replayError.code === "NOTE_MOVED_ON" || (releasable && (replayError.code === "NOT_FOUND" || replayError.code === "FILE_DELETED"))) {
-            if (!await this.releaseRename(roomId, operations, operation)) return;
+            if (!await this.releaseRename(roomId, operations, operation)) hold(operation);
             continue;
           }
         }
-        this.deps.onReplayError(roomId, operation, replayError);
-        return;
+        if (stopsReplay(replayError)) return this.deps.onReplayError(roomId, operation, replayError);
+        hold(operation, replayError);
+        continue;
       }
 
       const reassigned = !samePath(resolved.relativePath, operation.relativePath);
@@ -725,10 +769,11 @@ export class CrdtOperationJournal {
         if (operation.acknowledgedFor === undefined) {
           this.acknowledgedOn.set(operation, this.connection);
           operation.acknowledgedFor = operation.relativePath;
-          if (reassigned) rebaseUnattemptedFollowers(operations, operation.operationId, operation.relativePath, resolved.relativePath);
+          if (reassigned) this.rebaseFollower(operations, operation, operation.relativePath, resolved.relativePath);
           operation.relativePath = resolved.relativePath;
-          // The file has the new name by now. Looked for under the old one after a restart, it would be missing.
-          if (reassigned) await this.persist();
+          // The file has the new name by now. Looked for under the old one after a restart, it would be missing. And a
+          // new note that got its generated name must not be shared again once its text is.
+          if (reassigned || (operation.kind === "rename" && operation.generatedName !== undefined)) await this.persist();
         }
         if (!operation.deleteAfterAck && !resolved.movedOn && !hasLineageFollower(operations, operation.operationId, operation.relativePath)) {
           // A restart can leave no live session at the final local path. This is especially important
@@ -759,11 +804,53 @@ export class CrdtOperationJournal {
         // The relay ACK already proved the structural mutation committed. Keep the attempted
         // operation, so the next replay goes on with this local follow-up; assigning a new ID here
         // could create a duplicate document.
-        this.deps.onReplayError(roomId, operation, toError(error));
+        const followUpError = toError(error);
         await this.persist();
-        return;
+        if (stopsReplay(followUpError)) return this.deps.onReplayError(roomId, operation, followUpError);
+        hold(operation, followUpError);
       }
     }
+  }
+
+  /**
+   * The note of `operation` has the name `resolvedPath` on the relay instead of the one it asked for, so its next rename
+   * starts from there. What is queued before that rename and touches this name is about another file, which has it on this
+   * computer. That goes after the rename, with everything that depends on it: the rename would count as one of that file.
+   * When the rename also needs a name that these free, the note steps aside to a temporary one for that time.
+   */
+  private rebaseFollower(operations: PendingCrdtOperation[], operation: PendingCrdtOperation, requestedPath: string, resolvedPath: string): void {
+    const start = operations.indexOf(operation) + 1;
+    const index = operations.findIndex((candidate, at) => at >= start && !candidate.attemptedAt && candidate.kind === "rename" && samePath(candidate.oldRelativePath, requestedPath));
+    const follower = operations[index];
+    if (follower?.kind !== "rename") return;
+    follower.oldRelativePath = resolvedPath;
+    const others = new Set([portablePathKey(resolvedPath)]);
+    const later = operations.slice(start, index).filter((candidate) => {
+      const keys = pathsOf(candidate).map(portablePathKey);
+      if (!keys.some((key) => others.has(key))) return false;
+      for (const key of keys) others.add(key);
+      return true;
+    });
+    const sooner = operations.slice(start, index).filter((candidate) => !later.includes(candidate));
+    const moved: PendingCrdtOperation[] = [follower, ...later];
+    if (later.some((candidate) => pathsOf(candidate).some((path) => samePath(path, follower.relativePath)))) {
+      const operationId = this.createOperationId();
+      const relativePath = `${resolvedPath.slice(0, resolvedPath.lastIndexOf("/") + 1)}Renaming ${operationId.slice(0, 8)}.md`;
+      moved.unshift({ operationId, kind: "rename", oldRelativePath: resolvedPath, relativePath, queuedAt: follower.queuedAt });
+      follower.oldRelativePath = relativePath;
+      // An edit under one of these names has waited for them, and only a snapshot picks it up.
+      this.refusedNames.set(follower, undefined);
+      moved.push(...moved.splice(1, 1));
+    }
+    operations.splice(start, index + 1 - start, ...sooner, ...moved);
+  }
+
+  /** The user is told once per connection, however often the queue is replayed. */
+  private reportHeld(roomId: string, operation: PendingCrdtOperation, error: Error): void {
+    const reported = this.reportedErrors.get(operation);
+    if (reported?.connection === this.connection && reported.message === error.message) return;
+    this.reportedErrors.set(operation, { connection: this.connection, message: error.message });
+    this.deps.onReplayError(roomId, operation, error);
   }
 
   private persist(): Promise<void> {
@@ -817,21 +904,6 @@ function isIntentCurrent(
   return current.relativePath === intent.relativePath && current.deleted === intent.deleted;
 }
 
-function rebaseUnattemptedFollowers(
-  operations: PendingCrdtOperation[],
-  completedOperationId: string,
-  requestedPath: string,
-  resolvedPath: string
-): void {
-  const completedIndex = operations.findIndex((operation) => operation.operationId === completedOperationId);
-  for (let index = completedIndex + 1; index < operations.length; index += 1) {
-    const follower = operations[index]!;
-    if (follower.attemptedAt || follower.kind !== "rename" || !samePath(follower.oldRelativePath, requestedPath)) continue;
-    follower.oldRelativePath = resolvedPath;
-    return;
-  }
-}
-
 function hasLineageFollower(
   operations: PendingCrdtOperation[],
   completedOperationId: string,
@@ -841,6 +913,12 @@ function hasLineageFollower(
   return operations.slice(completedIndex + 1).some(
     (operation) => operation.kind === "rename" && samePath(operation.oldRelativePath, relativePath)
   );
+}
+
+/** True for an error that every other operation would run into as well. */
+function stopsReplay(error: Error): boolean {
+  return error instanceof ConnectionLostError ||
+    (error instanceof CrdtRejectedError && (error.code === "CRDT_DISABLED" || error.code === "SESSION_INVALIDATED"));
 }
 
 function toError(error: unknown): Error {

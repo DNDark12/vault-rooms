@@ -119,6 +119,11 @@ else as **Shared from the owner's vault at …**. Each device then keeps its own
 place (no second copy), while everyone else downloads the room into a folder under their root. Both the folder
 name teammates see and the folder used on this computer can be changed under **Manage → Advanced**.
 
+You can also rename or move a room's folder, or a folder it is in, inside Obsidian. The room follows it on this
+computer, with a notice, and nothing changes for your teammates. Move it in Obsidian, not in Finder or Explorer:
+to the plugin, a folder moved by another program looks like deleted files, and the deletion is shared. Do not move
+a room into another room's folder either: its files would then be shared in both.
+
 Access can be withdrawn at four granularities, all enforced by the relay:
 
 - **One rule in one room** - the person keeps whatever else they were granted.
@@ -145,11 +150,15 @@ reconciliation runs on first mount, re-mount, and reconnect.
 
 By default, concurrent edits to the same file are **first save wins**: the device that saves second keeps its
 version as a **local-only conflict copy** rather than losing it. The Rooms panel marks the room
-**Needs a choice** and offers **Keep mine** / **Keep teammate's version**.
+**Needs a choice** and offers **Keep mine** / **Keep teammate's version**. The copy has the file's name with a label
+behind it. A name that would become too long for the file system is shortened, with "…" before the label.
 
 Two things soften that for files which autosave constantly (a drawing plugin can save on every stroke): rapid
 edits to one file are coalesced into a single push, and a room can be set to **Owner's version always wins**
-instead of keeping both.
+instead of keeping both. The owner's edit then also wins over a teammate's version that arrives while it is being sent.
+
+A new version of a file that another program keeps locked is tried again after 1, 2, 4 seconds and so on, up to every
+17 minutes. A download that takes longer than ten seconds goes on by itself while the other files sync.
 
 Latency: after you stop typing your edit is pushed within a fraction of a second, and the relay broadcasts it to
 every mounted device immediately - there is no polling. A device that was offline reconnects on its own,
@@ -177,6 +186,10 @@ room. Two people typing in the same note merge deterministically instead of one 
   a notice explaining why. Their text is never merged together.
 - **A name you type is never rewritten.** Renaming onto a name a teammate already used is refused with a notice
   so you can choose another.
+- **One change that cannot go through does not hold up the others.** A note created in a folder you may not write to,
+  for example, waits and is tried again on the next connection. You are told once per connection.
+- **Windows line breaks become plain ones** (`CRLF` to `LF`) in a live note when someone who may write opens it in the
+  editor. Obsidian's editor counts a line break as one character, so typing would otherwise land in the wrong place.
 - **Per-keystroke merging needs the note open in your editor.** A device with the room merely mounted still
   receives every change, just on the ordinary latency budget above.
 - **Open notes show live cursors.** When authorized teammates have the same CRDT Markdown note open, each sees
@@ -217,10 +230,11 @@ Vault Rooms never grants permission to run someone else's plugin code.
   mount. If a different file arrives at the same path first, the plugin keeps the local file as a conflict copy.
 - Synced file types: every regular file in a room's folder, with one exception (below). Markdown, `.txt`,
   `.canvas`, `.json`, `.csv`, and `.excalidraw` sync as UTF-8 text; every other extension (images, PDFs, audio,
-  video, Office documents, anything unlisted) uses base64 on the current sync wire. The relay decodes it before
-  storage, so file and storage limits count real bytes and binary content no longer inflates `relay.sqlite`.
-  Base64 still adds about 33% to an in-flight frame and peak transport memory; optional raw sync framing remains
-  future work. A device predating this widening never sees a file outside the old whitelist at all.
+  video, Office documents, anything unlisted) syncs as binary. File and storage limits count real bytes. The bytes
+  travel as they are when both the plugin and the relay support that, and as base64, which adds about 33% in
+  transit, with an older one. A device predating this widening never sees a file outside the old whitelist at all.
+- A new version of a binary file is written over the old one, after a check that nothing changed it. A save by another
+  program in the instant between that check and the write is overwritten; Obsidian offers no way to rule it out.
 - File identity uses Unicode NFC and case-insensitive keys on every platform; original spelling is retained.
   New names reject Windows device names, reserved punctuation, and trailing spaces/dots in any segment.
   Legacy names remain readable and can be repaired by the room owner. Multiple live legacy aliases are

@@ -7,6 +7,8 @@ import { VaultSyncEngine, type MountedRoomState, type RelayFileApi, type VaultAd
 import { RoomSyncSocket } from "../syncWsClient.js";
 import { RoomMountController, type RoomMountControllerDeps } from "./RoomMountController.js";
 
+(globalThis as unknown as { window: typeof globalThis }).window ??= globalThis;
+
 const notices = vi.hoisted(() => [] as string[]);
 vi.mock("obsidian", () => ({
   Notice: class Notice {
@@ -76,6 +78,33 @@ class FakeVaultAdapter implements VaultAdapter {
 }
 
 describe("RoomMountController", () => {
+  it.each([true, false])("mounts a room again where the user has moved its folder, until its settings name another one (owner %s)", (isOwner) => {
+    const state: MountedRoomState = { roomId: "r", serverId: "s", mountPath: "Rooms/Team", files: {} };
+    const settings = { mountedRooms: { r: state }, roomMountPaths: {} as Record<string, string>, mountRoot: "Rooms" };
+    const room = { id: "r", name: "Team", type: "folder", sourcePath: "Rooms/Team", mountName: "Team", ownerUserId: "owner" } as RoomSummary;
+    const saveSettings = vi.fn();
+    const controller = new RoomMountController({
+      settings, visibleRooms: [room], saveSettings, renderOpenRoomsViews: vi.fn(),
+      requireActiveServer: () => ({ id: "s", userId: isOwner ? "owner" : "member" })
+    } as unknown as RoomMountControllerDeps);
+
+    controller.followMovedFolder("r", "Archive/Team");
+    controller.followMovedFolder("r", "Archive/2027/Team");
+    expect(controller.roomMountPathFor(room)).toBe("Archive/2027/Team");
+    expect(saveSettings).toHaveBeenCalled();
+    expect(notices.at(-1)).toContain("Archive/2027/Team");
+
+    if (isOwner) room.sourcePath = "Other";
+    else settings.roomMountPaths.r = "Other";
+    expect(controller.roomMountPathFor(room)).toBe("Other");
+
+    room.sourcePath = "Rooms/Team";
+    settings.roomMountPaths = {};
+    controller.followMovedFolder("r", "Rooms/Team");
+    expect(state).toEqual({ roomId: "r", serverId: "s", mountPath: "Rooms/Team", files: {} });
+    expect(controller.roomMountPathFor(room)).toBe("Rooms/Team");
+  });
+
   it.each([false, true])("preserves an edit made during the mount download (live editing %s)", async (crdtEnabled) => {
     const vault = new FakeVaultAdapter();
     const relativePath = crdtEnabled ? "draft.md" : "draft.txt";

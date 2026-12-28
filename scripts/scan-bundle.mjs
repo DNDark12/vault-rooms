@@ -3,6 +3,9 @@
 // Any increase requires source inspection before updating these numbers.
 // clearTimeout( 27 -> 28: CrdtDocManager.retireRoom cancels a room's pending materialize timers
 // through the injected SyncTimerHost (window timers when embedded), not a bare global.
+// setTimeout( 27 -> 29, window.setTimeout 15 -> 17, clearTimeout( 28 -> 30: two timers of RoomSyncSocket, both on
+// window and cleared on disconnect and unmount: the retry of a file that could not be written (retryLater), and the
+// limit on how long a snapshot waits for one download (resultOrSlow).
 // globalThis 12 -> 10: CrdtDocStore now anchors its volatile cache ownership/failed-save
 // registry to the public vault adapter, preserving reload/window handoff without a global.
 // Only the previously inspected dependency-owned references remain allowed.
@@ -14,13 +17,13 @@ import { fileURLToPath } from "node:url";
 export const TIER2_STRICT_ZERO = ["fastify", "Fastify", "ajv", "new Function", "eval(", "process.env", "node:fs", "node:os", "console.log(", "console.info(", "console.trace("];
 
 export const TIER3_APPROVED_BASELINE = {
-  "setTimeout(": 27,
+  "setTimeout(": 29,
   "setInterval(": 3,
-  "clearTimeout(": 28,
+  "clearTimeout(": 30,
   "clearInterval(": 3,
   "globalThis": 10,
   "fetch(": 2,
-  "window.setTimeout": 15
+  "window.setTimeout": 17
 };
 
 export const REQUIRED_PRESENT = ["noServer", "maxPayload"];
