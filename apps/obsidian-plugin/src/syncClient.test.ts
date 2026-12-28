@@ -1588,6 +1588,31 @@ describe("an upload that meets somebody else's version", () => {
   });
 });
 
+describe("a file left at a released CRDT name", () => {
+  it.each(["known text", "a later edit"])("reconciles a tombstone after replay and preserves %s when needed", async (fileState) => {
+    const vault = new FakeVaultAdapter();
+    const engine = new VaultSyncEngine(vault, new FakeApi());
+    const path = "old.md";
+    const known = "the tracked note";
+    const text = fileState === "known text" ? known : "local edit";
+    const hash = await VaultSyncEngine.sha256(known);
+    const room: MountedRoomState = {
+      roomId: "r", mountPath: "Room", canPushLocalEdits: true, crdtEnabled: true,
+      files: { [path]: { serverSha256: hash, documentFileSha256: hash, localSha256: hash, serverVersion: 1, dirty: false } },
+      pendingCrdtOperations: [{ kind: "create", operationId: "new", relativePath: "other.md", queuedAt: new Date().toISOString() }]
+    };
+    await vault.write(`Room/${path}`, text);
+    engine.releaseCrdtFileTracking(room, path, "renamed.md");
+    expect(room.files[path]).toBeUndefined();
+    expect(await engine.settleReleasedCrdtFile(room, path, 2, "Laptop")).toBe(false);
+    expect(await vault.read(`Room/${path}`)).toBe(text);
+    room.pendingCrdtOperations = [];
+    expect(await engine.settleReleasedCrdtFile(room, path, 2, "Laptop")).toBe(true);
+    expect(await vault.exists(`Room/${path}`)).toBe(false);
+    expect([...vault.files.values()]).toEqual(text === known ? [] : [text]);
+  });
+});
+
 describe("names of conflict copies", () => {
   const now = () => new Date("2026-07-06T12:00:00Z");
   const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
@@ -1595,7 +1620,11 @@ describe("names of conflict copies", () => {
   it.each([
     ["Latin letters", `${"a".repeat(251)}.png`],
     ["Vietnamese letters", `${"ế".repeat(83)}.png`],
-    ["emoji", `${"😀".repeat(62)}.png`]
+    ["emoji", `${"😀".repeat(62)}.png`],
+    ["a long extension", `a.${"x".repeat(250)}`],
+    ["a long name and extension", `${"a".repeat(125)}.${"x".repeat(126)}`],
+    ["a long name without an extension", "a".repeat(252)],
+    ["a long name that starts with a dot", `.${"x".repeat(251)}`]
   ])("fit the 255 bytes a file name may have (%s)", async (_kind, name) => {
     const vault = new FakeVaultAdapter();
     const original = `Room/Ảnh/${name}`;
@@ -1613,6 +1642,87 @@ describe("names of conflict copies", () => {
       expect(isConflictCopyPath(copy)).toBe(true);
       expect(originalOfConflictCopy(copy, [...vault.files.keys()])).toBe(original);
     }
+  });
+
+  it.each([
+    ["longest device name", "😀".repeat(40)],
+    ["short device name", "B"]
+  ])("fit with the %s, for every length of name and extension", async (_kind, device) => {
+    const vault = new FakeVaultAdapter();
+    for (let extension = 0; extension <= 252; extension += 7) {
+      const name = `${"n".repeat(252 - extension)}.${"x".repeat(extension + 2)}`;
+      const copy = await createConflictCopyPath(vault, `Room/${name}`, device, now());
+      expect(Buffer.byteLength(`${nameOf(copy)} 999`)).toBeLessThanOrEqual(255 + (copy.includes(") ") ? 4 : 0));
+      expect(originalOfConflictCopy(copy, [`Room/${name}`, `Room/n${name}`, `Room/${name}y`])).toBe(`Room/${name}`);
+    }
+  });
+
+  it.each([".md", ".png", `.${"x".repeat(200)}`])("lead back to the right one of two files whose names start the same (%s)", async (extension) => {
+    const vault = new FakeVaultAdapter();
+    const start = `Room/${"n".repeat(240 - Math.min(extension.length, 200))}`;
+    const [a, b, c] = [`${start}-1${extension}`, `${start}-2${extension}`, `${start}/${"n".repeat(200)}${extension}`];
+    for (const path of [a, b, c]) vault.files.set(path, "1");
+    for (const path of [a, b]) {
+      const copy = await createConflictCopyPath(vault, path, "Laptop with a name", now());
+      expect(originalOfConflictCopy(copy, [a, b, c, copy, path])).toBe(path);
+      // The other file must not be taken for it when the original is gone.
+      const others = [a, b, c].filter((other) => other !== path);
+      expect(others).not.toContain(originalOfConflictCopy(copy, others));
+    }
+  });
+
+  it("keeps the other file when the original of a copy with a shortened name is gone", async () => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const engine = new VaultSyncEngine(vault, api, now);
+    const [gone, other] = [`${"n".repeat(230)}-A.txt`, `${"n".repeat(230)}-B.txt`];
+    const copy = await createConflictCopyPath(vault, `Room/${gone}`, "Laptop", now());
+    await vault.write(copy, "from A");
+    await vault.write(`Room/${other}`, "from B");
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", files: { [other]: { serverVersion: 1, serverSha256: "b", localSha256: "b", dirty: false } } };
+    const original = originalOfConflictCopy(copy, [...vault.files.keys()])!;
+    api.nextWrite = { ok: true, relativePath: nameOf(original), version: 1, sha256: "a" };
+    await engine.resolveConflict(room, nameOf(original), nameOf(copy), "mine", "Laptop");
+    expect(await vault.read(`Room/${other}`)).toBe("from B");
+    expect(api.writes.map(({ relativePath, content }) => [relativePath, content])).toEqual([[nameOf(original), "from A"]]);
+    expect(await vault.read(original)).toBe("from A");
+  });
+
+  it("keeps an unrelated file that occupies a shortened conflict name's fallback", async () => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const engine = new VaultSyncEngine(vault, api, now);
+    const original = `Room/${"n".repeat(235)}.txt`;
+    const copy = await createConflictCopyPath(vault, original, "Laptop", now());
+    const fallback = canonicalPathForConflictCopy(copy)!;
+    await vault.write(original, "shared");
+    await vault.write(fallback, "unrelated");
+    await vault.write(copy, "my edit");
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", files: {} };
+    api.nextWrite = { ok: true, relativePath: nameOf(original), version: 1, sha256: "a" };
+    const selected = originalOfConflictCopy(copy, [...vault.files.keys()])!;
+    await engine.resolveConflict(room, nameOf(selected), nameOf(copy), "mine", "Laptop");
+    expect(await vault.read(fallback)).toBe("unrelated");
+    expect(await vault.read(original)).toBe("my edit");
+  });
+
+  it.each(["marked", "legacy"])("chooses a free recovered name when the original disappeared and its %s fallback is occupied", async (format) => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const engine = new VaultSyncEngine(vault, api, now);
+    const marked = await createConflictCopyPath(vault, `Room/${"n".repeat(235)}.txt`, "Laptop", now());
+    const copy = format === "legacy" ? marked.replace(/…[0-9a-f]{8}/, "…") : marked;
+    const fallback = canonicalPathForConflictCopy(copy)!;
+    await vault.write(fallback, "unrelated");
+    await vault.write(copy, "my edit");
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", files: {} };
+    api.nextWrite = { ok: true, relativePath: nameOf(fallback), version: 1, sha256: "a" };
+    await engine.resolveConflict(room, nameOf(fallback), nameOf(copy), "mine", "Laptop");
+    expect(await vault.read(fallback)).toBe("unrelated");
+    expect(await vault.exists(copy)).toBe(false);
+    expect(api.writes).toHaveLength(1);
+    expect(api.writes[0]!.relativePath).not.toBe(nameOf(fallback));
+    expect(await vault.read(`Room/${api.writes[0]!.relativePath}`)).toBe("my edit");
   });
 
   it("are left whole when they fit", async () => {

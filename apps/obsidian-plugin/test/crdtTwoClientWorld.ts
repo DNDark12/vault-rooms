@@ -30,7 +30,7 @@ import { CrdtOperationJournal } from "../src/crdtOperationJournal.js";
 import { CrdtSessionManager } from "../src/crdtSession.js";
 import { migrateVaultRoomsSettings, type ServerConnection } from "../src/settings.js";
 import { RoomPushCoordinator } from "../src/pushCoordinator.js";
-import { VaultSyncEngine, documentFollowsFile, forgetNote, getMountedFileEntry, isNoteFileAway, markDocumentSaved, markTyped, moveNoteTracking, sharedNoteIdentity, isConflictCopyPath, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
+import { VaultSyncEngine, documentFollowsFile, getMountedFileEntry, isNoteFileAway, markDocumentSaved, markTyped, moveNoteTracking, sharedNoteIdentity, isConflictCopyPath, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
 import { RoomSyncSocket } from "../src/syncWsClient.js";
 
 // RoomSyncSocket's reconnect backoff uses window.setTimeout; jsdom provides window, but the relay side
@@ -423,7 +423,7 @@ export function buildDevice(input: {
     onRenameHeld: (_roomId, operation) => { heldRenames.push(operation.relativePath); },
     releaseRenamedNote: async (roomId, oldRelativePath, relativePath) => {
       await crdt.releaseRenamedNote(roomId, oldRelativePath, relativePath);
-      forgetNote(room, oldRelativePath);
+      syncEngine.releaseCrdtFileTracking(room, oldRelativePath, relativePath);
     },
     onNameReleased: (roomId) => { socket.requestSnapshot(roomId); },
     reconcilePath: (roomId, relativePath) => crdt.syncNote(roomId, relativePath),

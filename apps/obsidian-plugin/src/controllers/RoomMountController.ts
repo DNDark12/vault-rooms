@@ -58,6 +58,8 @@ export class RoomMountController {
   private readonly blockedFilesNotified = new Set<string>();
   /** The latest unfinished mount per room. An older attempt, or one the user unmounted, is no longer in here. */
   private readonly mountAttempts = new Map<string, MountAttempt>();
+  /** Where the rooms were that one rename in the vault has moved so far. Empty again once it is dealt with. */
+  private readonly movedFrom = new Map<string, string>();
 
   constructor(private readonly deps: RoomMountControllerDeps) {}
 
@@ -94,6 +96,17 @@ export class RoomMountController {
     const server = this.deps.requireActiveServer();
     const settings = this.deps.settings;
     const mountPath = this.roomMountPathFor(room);
+    const mounted = settings.mountedRooms[room.id];
+    const staysInPlace = mounted && !mounted.unmounted && portablePathKey(mounted.mountPath) === portablePathKey(mountPath);
+    const other = this.syncedRoomsAround(room.id, mountPath).find((candidate) => {
+      if (this.isOwnFolderChoice(room, mountPath, candidate)) return false;
+      return !staysInPlace || mounted.pausedForNestedMount || candidate.pausedForNestedMount;
+    });
+    if (other) {
+      new Notice(`Vault Rooms: "${room.name}" was not mounted. Its folder "${mountPath}" and that of ${this.nameOf(other)} are inside one another, ` +
+        "so files would be shared in both rooms. Choose another folder, or move this one in Obsidian.");
+      return;
+    }
     const state = (settings.mountedRooms[room.id] = settings.mountedRooms[room.id] ?? {
       roomId: room.id,
       serverId: server.id,
@@ -104,6 +117,7 @@ export class RoomMountController {
     if (portablePathKey(mountPath) !== portablePathKey(state.mountPath)) delete state.movedFromMountPath;
     state.mountPath = mountPath;
     state.serverId = server.id;
+    delete state.pausedForNestedMount;
     // An unfinished attempt may already have marked the room mounted, but it stops here without a watcher.
     const attempt: MountAttempt = { watched: !state.unmounted && (this.mountAttempts.get(room.id)?.watched ?? true) };
     this.mountAttempts.set(room.id, attempt);
@@ -480,17 +494,62 @@ export class RoomMountController {
 
   /** The user has moved the room's folder, with its files, inside the vault. */
   followMovedFolder(roomId: string, mountPath: string): void {
-    const state = this.deps.settings.mountedRooms[roomId];
+    const { mountedRooms } = this.deps.settings;
+    const state = mountedRooms[roomId];
     if (!state) return;
     const configured = state.movedFromMountPath ?? state.mountPath;
+    const oldPath = state.mountPath;
+    // A folder that holds several rooms moves them one after the other, all before this is cleared.
+    if (this.movedFrom.size === 0) void Promise.resolve().then(() => this.movedFrom.clear());
+    this.movedFrom.set(roomId, oldPath);
     state.mountPath = mountPath;
     if (configured === mountPath) delete state.movedFromMountPath;
     else state.movedFromMountPath = configured;
-    const name = this.deps.visibleRooms.find((room) => room.id === roomId)?.name;
-    new Notice(`Vault Rooms: ${name ? `room "${name}"` : "a room"} now syncs with "${mountPath}". Nothing changed for the other members.`);
+    const name = this.nameOf(state);
+    const overlaps = this.syncedRoomsAround(roomId, mountPath).filter((candidate) =>
+      !areNested(oldPath, this.movedFrom.get(candidate.roomId) ?? candidate.mountPath));
+    if (overlaps.length > 0 && (!state.unmounted || overlaps.some((candidate) => !candidate.unmounted))) {
+      const affected = [state, ...overlaps];
+      for (const candidate of affected) candidate.pausedForNestedMount = true;
+      new Notice(`Vault Rooms: ${name} and ${overlaps.map((candidate) => this.nameOf(candidate)).join(", ")} are paused because their folders overlap. ` +
+        "Move the folders apart in Obsidian, then mount the rooms again.", 0);
+      for (const candidate of affected) {
+        if (candidate.unmounted && !this.mountAttempts.has(candidate.roomId)) continue;
+        void this.unmountRoom(candidate.roomId).catch((error) => console.error(`Vault Rooms: could not unmount "${candidate.mountPath}"`, error));
+      }
+      void this.deps.saveSettings();
+      return;
+    }
+    new Notice(`Vault Rooms: ${name} now uses "${mountPath}". Nothing changed for the other members.`);
     void this.deps.saveSettings();
     this.deps.renderOpenRoomsViews();
   }
+
+  private nameOf({ roomId, mountPath }: MountedRoomState): string {
+    const name = this.deps.visibleRooms.find((room) => room.id === roomId)?.name;
+    return name ? `room "${name}"` : `the room in "${mountPath}"`;
+  }
+
+  /** The other rooms that sync here with a folder that is inside this one, or that has this one in it. */
+  private syncedRoomsAround(roomId: string, mountPath: string): MountedRoomState[] {
+    return Object.values(this.deps.settings.mountedRooms).filter((other) =>
+      other.roomId !== roomId && areNested(mountPath, other.mountPath) &&
+      (!other.unmounted || other.pausedForNestedMount || this.mountAttempts.has(other.roomId) ||
+        relativePathWithinMount(other.mountPath, mountPath) !== null));
+  }
+
+  /** True when the user shares both folders themselves, from where they are, such as a folder and one part of it. */
+  private isOwnFolderChoice(room: RoomSummary, mountPath: string, state: MountedRoomState): boolean {
+    const { userId } = this.deps.requireActiveServer();
+    const other = this.deps.visibleRooms.find((candidate) => candidate.id === state.roomId);
+    return room.ownerUserId === userId && other?.ownerUserId === userId &&
+      room.sourcePath === mountPath && other.sourcePath === state.mountPath && !state.pausedForNestedMount;
+  }
+}
+
+function areNested(one: string, other: string): boolean {
+  const [a, b] = [one, other].map((path) => path.replace(/^\/+|\/+$/g, "")) as [string, string];
+  return relativePathWithinMount(a, b) !== null || relativePathWithinMount(b, a) !== null;
 }
 
 /** Node's TLS codes, such as `CERT_SIGNATURE_FAILURE` for a changed server key. isTransportFailure knows the self-signed ones. */

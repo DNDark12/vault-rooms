@@ -41,7 +41,7 @@ import { InviteMemberModal } from "./modals/InviteMemberModal.js";
 import { JoinTeamModal } from "./modals/JoinTeamModal.js";
 import { RoomSettingsModal } from "./modals/RoomSettingsModal.js";
 import { SetupTeamModal } from "./modals/SetupTeamModal.js";
-import { collisionRecoveryPaths, documentFollowsFile, forgetNote, getMountedFileEntry, isMountedPathBlocked, isNewLocalNote, isNoteFileAway, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, keepRecreatedNote, markDocumentSaved, markTyped, moveNoteTracking, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, sharedNoteIdentity, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation, type RelayDeleteSupport } from "./syncClient.js";
+import { collisionRecoveryPaths, documentFollowsFile, getMountedFileEntry, isMountedPathBlocked, isNewLocalNote, isNoteFileAway, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, keepRecreatedNote, markDocumentSaved, markTyped, moveNoteTracking, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, sharedNoteIdentity, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation, type RelayDeleteSupport } from "./syncClient.js";
 import { RoomPushCoordinator } from "./pushCoordinator.js";
 import { pausedPathModel, type PausedPathGroup } from "./views/pausedPathModel.js";
 import { RoomSyncSocket, type SyncConnectionState } from "./syncWsClient.js";
@@ -300,7 +300,7 @@ export default class VaultRoomsPlugin extends Plugin {
         const room = this.settings.mountedRooms[roomId];
         if (!manager || !room) throw new Error("The CRDT session manager is not available.");
         await manager.releaseRenamedNote(roomId, oldRelativePath, relativePath);
-        forgetNote(room, oldRelativePath);
+        this.syncEngine.releaseCrdtFileTracking(room, oldRelativePath, relativePath);
       },
       onNameReleased: (roomId) => this.syncSocket?.requestSnapshot(roomId),
       convertToCas: (roomId, operation, outcome, isCurrent) => this.convertJournalOperationToCas(roomId, operation, outcome, isCurrent),
@@ -2182,7 +2182,7 @@ export default class VaultRoomsPlugin extends Plugin {
       this.vaultAdapter,
       roomState,
       (event, relativePath, renameHint) => {
-        if (this.settings.mountedRooms[roomId] !== roomState) {
+        if (this.settings.mountedRooms[roomId] !== roomState || roomState.unmounted) {
           return;
         }
         // registerMountedRoomWatcher already translates "rename" into a synthetic delete-old +

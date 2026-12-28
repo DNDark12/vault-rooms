@@ -2,7 +2,7 @@ import * as Y from "yjs";
 import { assertPortablePath, isCrdtEligiblePath, portablePathKey, type FileIdentity, type SyncClientMessage, type SyncServerMessage } from "@vault-rooms/protocol";
 import { CRDT_TEXT_KEY } from "vault-rooms-relay/embedded-core";
 import type { CrdtDocStore, CrdtRoomAccessOptions } from "./crdtDocStore.js";
-import { addsNothingTo, applyTextEdits, mergeTexts, reconcileYTextWithDiskText, type TextEdit } from "./crdtReconcile.js";
+import { addsNothingTo, applyTextEdits, hasTypedLine, mergeTexts, reconcileYTextWithDiskText, typedBy, type OwnTyping, type TextEdit } from "./crdtReconcile.js";
 import { CrdtPresenceSession } from "./crdtPresence.js";
 
 /** Origin tag applied when hydrating a Y.Doc from persisted state (contract 1.12) - never sent
@@ -474,16 +474,16 @@ export class CrdtSessionManager implements CrdtWsBridge {
   async matchesDiskBaseline(roomId: string, relativePath: string, epoch: number, text: string): Promise<boolean> {
     const session = this.sessions.get(sessionKey(roomId, relativePath));
     if (session?.epoch === epoch) return session.diskText === text || session.baseText === text || session.ytext.toJSON() === text;
-    return await this.savedText(roomId, relativePath, epoch) === text;
+    return await this.readSaved(roomId, relativePath, epoch, (saved) => saved.toJSON()) === text;
   }
 
-  private async savedText(roomId: string, relativePath: string, epoch: number): Promise<string | undefined> {
+  private async readSaved<T>(roomId: string, relativePath: string, epoch: number, read: (saved: Y.Text) => T): Promise<T | undefined> {
     const persisted = await this.withCacheAccess(roomId, () => this.deps.docStore.load(roomId, relativePath, epoch));
     if (!persisted) return undefined;
     const doc = new Y.Doc();
     try {
       Y.applyUpdate(doc, persisted, HYDRATE_ORIGIN);
-      return doc.getText(CRDT_TEXT_KEY).toJSON();
+      return read(doc.getText(CRDT_TEXT_KEY));
     } finally {
       doc.destroy();
     }
@@ -687,11 +687,10 @@ export class CrdtSessionManager implements CrdtWsBridge {
       this.deps.isNoteFileAway?.(session.roomId, session.relativePath) === true;
   }
 
-  /** Whether text that this device typed is in the document. */
-  private hasOwnTyping(session: CrdtSession): boolean {
-    const clocks = Y.decodeStateVector(Y.encodeStateVector(session.doc));
-    const typedAs = this.deps.typedAs?.(session.roomId, session.relativePath);
-    return clocks.has(session.doc.clientID) || (typedAs !== undefined && clocks.has(typedAs));
+  /** What this device typed in a document's text. */
+  private ownTyping(roomId: string, relativePath: string, ytext: Y.Text): OwnTyping {
+    const typedAs = this.deps.typedAs?.(roomId, relativePath);
+    return typedBy(ytext, new Set([ytext.doc!.clientID, ...(typedAs === undefined ? [] : [typedAs])]));
   }
 
   /** True when the tracking shows that a file with this text holds no edit of its own. */
@@ -777,7 +776,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     const text = session.ytext.toJSON();
     if (diskText === text) return true;
     // The file can hold an edit of its own that never reached the document.
-    if (diskText !== null && diskText !== known && diskText !== session.baseText && !addsNothingTo(text, diskText, { sameTyping: this.hasOwnTyping(session) }) &&
+    if (diskText !== null && diskText !== known && diskText !== session.baseText && !addsNothingTo(text, diskText, { typed: { newer: this.ownTyping(session.roomId, session.relativePath, session.ytext) } }) &&
         !await this.isTrackedText(roomId, relativePath, diskText)) {
       await this.deps.preserveRecoveredText?.(roomId, relativePath, diskText, null);
     }
@@ -1052,15 +1051,15 @@ export class CrdtSessionManager implements CrdtWsBridge {
       return undefined;
     };
     let base = newestOf(earlierTexts, [text, baseText === copiedText ? undefined : baseText, ...takenTexts]) ?? newestOf([...earlierTexts, editorText], earlierBaseTexts);
-    if (base === undefined) return addsNothingTo(text, editorText, { sameTyping: false });
+    if (base === undefined) return addsNothingTo(text, editorText);
     if (base !== text) {
       // Another pane can have handed over a longer or shorter part of the same typing.
-      if (takenTexts.some((taken) => addsNothingTo(taken, editorText, { base, sameTyping: true }))) return true;
+      if (takenTexts.some((taken) => addsNothingTo(taken, editorText, { base, typed: "both" }))) return true;
       const start = base;
-      base = [...takenTexts].reverse().find((taken) => !addsNothingTo(start, taken, { sameTyping: true }) &&
-        addsNothingTo(editorText, taken, { base: start, sameTyping: true })) ?? start;
+      base = [...takenTexts].reverse().find((taken) => !addsNothingTo(start, taken, { typed: "both" }) &&
+        addsNothingTo(editorText, taken, { base: start, typed: "both" })) ?? start;
     }
-    const hasAll = addsNothingTo(text, base, { sameTyping: false }) && addsNothingTo(editorText, text, { sameTyping: false });
+    const hasAll = addsNothingTo(text, base) && addsNothingTo(editorText, text);
     reconcileYTextWithDiskText(ytext, hasAll ? editorText : mergeTexts(base, text, editorText), LOCAL_ORIGIN);
     session.takenTexts = [...takenTexts.slice(-4), editorText];
     return true;
@@ -1914,14 +1913,18 @@ export class CrdtSessionManager implements CrdtWsBridge {
       // The relay already has the edit: it was sent, and the plugin was stopped before the document was saved.
       const typedAs = this.deps.typedAs?.(roomId, relativePath);
       const sentLast = typedAs !== undefined && (relayClocks.get(typedAs) ?? 0) > (clocks.get(typedAs) ?? 0);
-      if ((startedFromDocument || followsDocument) && addsNothingTo(relayText, diskText, { base: text, sameTyping: sentLast })) return "none";
-      if (startedFromDocument) return "document";
+      const typed = sentLast ? { newer: typedBy(relay.getText(CRDT_TEXT_KEY), new Set([typedAs])) } : undefined;
+      if ((startedFromDocument || followsDocument) && addsNothingTo(relayText, diskText, { base: text, typed })) return "none";
+      // With some of what was sent in the file, the edit did not start from the document. Taken from there, it would add
+      // that text a second time.
+      const fromDocument = () => (typed && hasTypedLine(relayText, diskText, text, typed.newer) ? "unknown" : "document");
+      if (startedFromDocument) return fromDocument();
       // Saved from an editor whose later text the document has. Whether another program deleted that text instead
       // cannot be told, so it stays.
-      if ((fileHash !== undefined || followsDocument) && addsNothingTo(text, diskText, { sameTyping: this.hasOwnTyping(session) })) return "none";
+      if ((fileHash !== undefined || followsDocument) && addsNothingTo(text, diskText, { typed: { newer: this.ownTyping(session.roomId, session.relativePath, session.ytext) } })) return "none";
       // The document can have text of a teammate that never reached the file. Taken for the text that the edit started
       // from, it would be deleted for everyone. Unless the file was never recorded, only an edit that deletes nothing is safe.
-      if (followsDocument ? !deletesText(doc, diskText, relayClocks) : includes(clocks, relayClocks) && !deletesText(doc, diskText)) return "document";
+      if (followsDocument ? !deletesText(doc, diskText, relayClocks) : includes(clocks, relayClocks) && !deletesText(doc, diskText)) return fromDocument();
     }
     if ((relayHash === baselineHash || relayHash === fileHash) && includes(relayClocks, clocks)) return "relay";
     return diskText === "" ? "none" : "unknown";
@@ -2010,14 +2013,15 @@ export class CrdtSessionManager implements CrdtWsBridge {
   async releaseRenamedNote(roomId: string, oldRelativePath: string, relativePath: string): Promise<void> {
     const session = this.sessions.get(sessionKey(roomId, oldRelativePath));
     const epoch = session?.epoch ?? this.deps.noteIdentity?.(roomId, oldRelativePath)?.epoch;
-    const live = session && Y.encodeStateVector(session.doc).length > EMPTY_STATE_VECTOR.length ? session.ytext.toJSON() : undefined;
-    const text = live ?? (epoch === undefined ? undefined : await this.savedText(roomId, oldRelativePath, epoch));
+    const read = (ytext: Y.Text) => ({ text: ytext.toJSON(), own: this.ownTyping(roomId, oldRelativePath, ytext) });
+    const live = session && Y.encodeStateVector(session.doc).length > EMPTY_STATE_VECTOR.length ? read(session.ytext) : undefined;
+    const { text, own } = live ?? (epoch === undefined ? undefined : await this.readSaved(roomId, oldRelativePath, epoch, read)) ?? {};
     const diskText = await this.deps.readDiskText(roomId, relativePath);
-    if (text !== undefined && diskText !== null && diskText !== text) {
+    if (text !== undefined && own && diskText !== null && diskText !== text) {
       const unedited = diskText === session?.baseText || await this.isTrackedText(roomId, oldRelativePath, diskText);
       const written = unedited && await this.deps.writeDiskTextIfUnchanged?.(roomId, relativePath, diskText, text);
       // An edit made on top of the document's own text already includes it.
-      if (!written && await textSha256(text) !== this.deps.documentFileHash?.(roomId, oldRelativePath) && !addsNothingTo(diskText, text, { sameTyping: true })) {
+      if (!written && await textSha256(text) !== this.deps.documentFileHash?.(roomId, oldRelativePath) && !addsNothingTo(diskText, text, { typed: { text: own } })) {
         if (!this.deps.preserveRecoveredText) throw new Error("Cannot keep the text of the renamed note.");
         await this.deps.preserveRecoveredText(roomId, relativePath, text, null);
       }

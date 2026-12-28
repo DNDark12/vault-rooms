@@ -26,6 +26,10 @@ export type TextEdit = { from: number; to: number; insert: string };
  *  text is then compared by lines and words first, and only what differs is compared more closely. */
 const MAX_DIFF_CELLS = 1_000_000;
 
+/** What all comparisons for one text may cost together, in cells of that table. A long text can be made so that every
+ *  part of it takes long, and Obsidian would hang meanwhile. What is left when this is used up counts as replaced. */
+const MAX_DIFF_WORK = 64_000_000;
+
 /** With more lines or words than this added and removed, the text counts as replaced. */
 const MAX_PIECE_CHANGES = 2_000;
 
@@ -88,8 +92,9 @@ function coalesce(ops: DiffOp[]): DiffOp[] {
   return coalesced;
 }
 
-/** Myers' algorithm, which is fast when little differs. Undefined when there are more than MAX_PIECE_CHANGES. */
-function diffPieces(a: string[], b: string[]): DiffOp[] | undefined {
+/** Myers' algorithm, which is fast when little differs. Undefined when there are more than MAX_PIECE_CHANGES, or when
+ *  `work` is used up. */
+function diffPieces(a: string[], b: string[], work: { left: number }): DiffOp[] | undefined {
   const offset = MAX_PIECE_CHANGES + 1;
   const reach = new Int32Array(2 * offset + 1);
   const trace: Int32Array[] = [];
@@ -99,9 +104,12 @@ function diffPieces(a: string[], b: string[]): DiffOp[] | undefined {
     const at = (k: number) => reach[offset + k]!;
     for (let k = -changes; k <= changes; k += 2) {
       let i = isInsert(at, k, changes) ? at(k + 1) : at(k - 1) + 1;
+      const start = i;
       while (i < a.length && i - k < b.length && a[i] === b[i - k]) i++;
       reach[offset + k] = i;
+      work.left -= i - start + 4;
       if (i >= a.length && i - k >= b.length) return pathOf(changes);
+      if (work.left < 0) return undefined;
     }
   }
   return undefined;
@@ -128,16 +136,38 @@ function diffPieces(a: string[], b: string[]): DiffOp[] | undefined {
 /** Computes an edit script turning `a` into `b`: a minimal one, or for a long text one that leaves alone what is the same
  *  in both. Deleting and inserting all of it would double the text when two people edited it. Exported standalone so it
  *  can be unit-tested independent of Yjs/Y.Text. */
-export function computeTextDiff(a: string, b: string, pieces = PIECES): DiffOp[] {
-  if (a === b) return a ? [{ op: "equal", text: a }] : [];
-  const replaced: DiffOp[] = [];
-  if (a) replaced.push({ op: "delete", text: a });
-  if (b) replaced.push({ op: "insert", text: b });
-  if (replaced.length < 2) return replaced;
-  // By code point: half of an emoji cannot be stored on its own.
-  if (a.length * b.length <= MAX_DIFF_CELLS) return lcsDiff(Array.from(a), Array.from(b));
+export function computeTextDiff(a: string, b: string): DiffOp[] {
+  return coalesce(diffText(a, b, PIECES, { left: MAX_DIFF_WORK }));
+}
+
+/** Trims the common start and end first: the cheap, common case of a single edited region. */
+function diffText(a: string, b: string, pieces: RegExp[], work: { left: number }): DiffOp[] {
+  let prefix = 0;
+  const shorter = Math.min(a.length, b.length);
+  while (prefix < shorter && a[prefix] === b[prefix]) prefix++;
+  // Half of an emoji cannot be stored on its own.
+  if (prefix < Math.max(a.length, b.length) && isHighSurrogate(a, prefix - 1)) prefix--;
+  let suffix = 0;
+  while (suffix < shorter - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  if (isHighSurrogate(a, a.length - suffix - 1) || isHighSurrogate(b, b.length - suffix - 1)) suffix = Math.max(0, suffix - 1);
+  const ops: DiffOp[] = [
+    { op: "equal", text: a.slice(0, prefix) },
+    ...diffMiddle(a.slice(prefix, a.length - suffix), b.slice(prefix, b.length - suffix), pieces, work),
+    { op: "equal", text: a.slice(a.length - suffix) }
+  ];
+  return ops.filter(({ text }) => text !== "");
+}
+
+function diffMiddle(a: string, b: string, pieces: RegExp[], work: { left: number }): DiffOp[] {
+  const replaced: DiffOp[] = [{ op: "delete", text: a }, { op: "insert", text: b }];
+  if (!a || !b) return replaced;
+  const cells = a.length * b.length;
+  if (cells <= Math.min(MAX_DIFF_CELLS, work.left)) {
+    work.left -= cells;
+    return lcsDiff(Array.from(a), Array.from(b));
+  }
   const [piece, ...finer] = pieces;
-  const ops = piece && diffPieces(a.match(piece)!, b.match(piece)!);
+  const ops = piece && diffPieces(a.match(piece)!, b.match(piece)!, work);
   if (!ops) return replaced;
   const result: DiffOp[] = [];
   for (let index = 0; index < ops.length; index++) {
@@ -148,26 +178,17 @@ export function computeTextDiff(a: string, b: string, pieces = PIECES): DiffOp[]
     const changed = { delete: "", insert: "" };
     for (; index < ops.length && ops[index]!.op !== "equal"; index++) changed[ops[index]!.op as "delete" | "insert"] += ops[index]!.text;
     index--;
-    result.push(...computeTextDiff(changed.delete, changed.insert, finer));
+    for (const op of diffText(changed.delete, changed.insert, finer, work)) result.push(op);
   }
-  return coalesce(result);
+  return result;
 }
 
-/** The edits that turn `oldText` into `newText`, in order, without touching what is the same in both. Trims the common
- *  start and end first: the cheap, common case of a single edited region. */
+/** The edits that turn `oldText` into `newText`, in order, without touching what is the same in both. */
 export function textEdits(oldText: string, newText: string): TextEdit[] {
-  let prefix = 0;
-  const shorter = Math.min(oldText.length, newText.length);
-  while (prefix < shorter && oldText[prefix] === newText[prefix]) prefix++;
-  if (isHighSurrogate(oldText, prefix - 1)) prefix--;
-  let suffix = 0;
-  while (suffix < shorter - prefix && oldText[oldText.length - 1 - suffix] === newText[newText.length - 1 - suffix]) suffix++;
-  if (isHighSurrogate(oldText, oldText.length - suffix - 1) || isHighSurrogate(newText, newText.length - suffix - 1)) suffix = Math.max(0, suffix - 1);
-
   const edits: TextEdit[] = [];
-  let at = prefix;
+  let at = 0;
   let current: TextEdit | undefined;
-  for (const { op, text } of computeTextDiff(oldText.slice(prefix, oldText.length - suffix), newText.slice(prefix, newText.length - suffix))) {
+  for (const { op, text } of computeTextDiff(oldText, newText)) {
     if (op === "equal") {
       at += text.length;
       current = undefined;
@@ -241,13 +262,27 @@ export function mergeTexts(base: string, one: string, other: string): string {
   return result;
 }
 
+/** For every character of a text, 1 when this device typed it. */
+export type OwnTyping = Uint8Array;
+
+/** Which characters of the text were typed as one of `clients`. */
+export function typedBy(ytext: Y.Text, clients: ReadonlySet<number>): OwnTyping {
+  const own = new Uint8Array(ytext.length);
+  let at = 0;
+  const parts = ytext.toDelta(Y.snapshot(ytext.doc!), Y.emptySnapshot, (_type: "added" | "removed", id: Y.ID) => clients.has(id.client)) as
+    { insert: string; attributes?: { ychange?: boolean } }[];
+  for (const { insert, attributes } of parts) own.fill(attributes?.ychange ? 1 : 0, at, at += insert.length);
+  return own;
+}
+
 /**
- * True when `text` has nothing `newer` lacks: every line of it is in `newer`, in order. With `sameTyping`, both come from
- * the same typing on this computer, so a line that lacks one piece, as in a file saved in the middle of a line, counts as
- * there. Without it, the two lines can be of two people. With `base`, the text both started from, it is false as well
- * when `text` dropped a line of `base`, or a piece of one, that `newer` still has: that was a deletion.
+ * True when `text` has nothing `newer` lacks: every line of it is in `newer`, in order. A line that lacks one piece, as in
+ * a file saved in the middle of a line, counts as there only when both lines come from the same typing on this device.
+ * Otherwise they can be of two people. `typed` tells which they are: "both" texts were typed here, or `newer` or `text`
+ * with what was typed here in it. With `base`, the text both started from, it is false as well when `text` dropped a
+ * line of `base`, or a piece of one, that `newer` still has: that was a deletion.
  */
-export function addsNothingTo(newer: string, text: string, { base, sameTyping }: { base?: string; sameTyping: boolean }): boolean {
+export function addsNothingTo(newer: string, text: string, { base, typed }: { base?: string; typed?: "both" | { newer: OwnTyping } | { text: OwnTyping } } = {}): boolean {
   if (text === "" && !base) return true;
   const newerLines = newer.split("\n");
   const textLines = text.split("\n");
@@ -260,12 +295,46 @@ export function addsNothingTo(newer: string, text: string, { base, sameTyping }:
     const start = missingPieceAt(from, other);
     return start !== undefined && from[start] === line[start];
   });
-  const kept = matchLines(newerLines, textLines, (line, other) => line === other ||
-    (sameTyping && other !== "" && missingPieceAt(line, other) !== undefined && !lostPiece(line, other)));
+  const isTextTyped = typeof typed === "object" && "text" in typed;
+  const own = typeof typed !== "object" ? undefined : "text" in typed ? typedInLines(textLines, typed.text) : typedInLines(newerLines, typed.newer);
+  const isSameTyping = (line: string, lineIndex: number, other: string, otherIndex: number) => {
+    if (!typed || other === "") return false;
+    const ownPart = own?.[isTextTyped ? otherIndex : lineIndex];
+    if (own && !ownPart) return false;
+    const start = missingPieceAt(line, other);
+    if (start === undefined || lostPiece(line, other)) return false;
+    if (!ownPart) return true;
+    if (isTextTyped) return !ownPart.includes(0);
+    // The longer line is this device's when it typed the piece that is missing, or all that the piece was added to.
+    const end = start + line.length - other.length;
+    return !ownPart.subarray(start, end).includes(0) || !(ownPart.subarray(0, start).includes(0) || ownPart.subarray(end).includes(0));
+  };
+  const kept = matchLines(newerLines, textLines, (line, other, lineIndex, otherIndex) => line === other || isSameTyping(line, lineIndex, other, otherIndex));
   if (!kept || kept.matched !== kept.total) return false;
   if (base === undefined) return true;
   const fromBase = matchLines(newerLines, baseLines, (line, other) => line === other);
   return fromBase !== undefined && [...fromBase.indexes].every((index) => kept.indexes.has(index));
+}
+
+/** True when `text` has a line that `base` lacks and this device typed in `newer`, whole or cut short. Also when there is
+ *  too much to compare. */
+export function hasTypedLine(newer: string, text: string, base: string, own: OwnTyping): boolean {
+  const known = new Set(base.split("\n")).add("");
+  const newerLines = newer.split("\n");
+  const typed = typedInLines(newerLines, own).flatMap((part, index) => (part && !known.has(newerLines[index]!) ? [{ line: newerLines[index]!, own: part }] : []));
+  const added = new Set(text.split("\n").filter((line) => !known.has(line)));
+  return typed.some(({ line }) => added.has(line)) || typed.length * added.size > MAX_DIFF_CELLS ||
+    typed.some((line) => [...added].some((other) => addsNothingTo(line.line, other, { typed: { newer: line.own } })));
+}
+
+/** `own` cut into the lines of its text. Undefined for a line in which this device typed nothing. */
+function typedInLines(lines: string[], own: OwnTyping): (OwnTyping | undefined)[] {
+  let at = 0;
+  return lines.map((line) => {
+    const part = own.subarray(at, at + line.length);
+    at += line.length + 1;
+    return part.includes(1) ? part : undefined;
+  });
 }
 
 /** Where `line` has the one piece that `part` lacks. Undefined when that is not the only difference. */
@@ -277,7 +346,7 @@ function missingPieceAt(line: string, part: string): number | undefined {
 }
 
 /** The longest run of lines of `b` found in `a` in order, as indexes into `a`. Undefined when the texts are too large to compare. */
-function matchLines(a: string[], b: string[], same: (a: string, b: string) => boolean): { indexes: Set<number>; matched: number; total: number } | undefined {
+function matchLines(a: string[], b: string[], same: (a: string, b: string, aIndex: number, bIndex: number) => boolean): { indexes: Set<number>; matched: number; total: number } | undefined {
   const indexes = new Set<number>();
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) indexes.add(start++);
@@ -290,11 +359,11 @@ function matchLines(a: string[], b: string[], same: (a: string, b: string) => bo
   for (let i = n - 1; i >= 0; i--) {
     for (let j = m - 1; j >= 0; j--) {
       const skip = Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
-      dp[i]![j] = same(a[start + i]!, b[start + j]!) ? Math.max(skip, dp[i + 1]![j + 1]! + 1) : skip;
+      dp[i]![j] = same(a[start + i]!, b[start + j]!, start + i, start + j) ? Math.max(skip, dp[i + 1]![j + 1]! + 1) : skip;
     }
   }
   for (let i = 0, j = 0; i < n && j < m;) {
-    if (same(a[start + i]!, b[start + j]!) && dp[i]![j] === dp[i + 1]![j + 1]! + 1) {
+    if (same(a[start + i]!, b[start + j]!, start + i, start + j) && dp[i]![j] === dp[i + 1]![j + 1]! + 1) {
       indexes.add(start + i++);
       j++;
     } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) i++;

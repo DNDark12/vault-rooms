@@ -105,6 +105,105 @@ describe("RoomMountController", () => {
     expect(controller.roomMountPathFor(room)).toBe("Rooms/Team");
   });
 
+  describe("a room inside the folder of another one", () => {
+    const setup = (rooms: Record<string, { path: string; owned?: boolean; unmounted?: boolean }>) => {
+      const mountedRooms: Record<string, MountedRoomState> = {};
+      const visibleRooms: RoomSummary[] = [];
+      for (const [id, { path, owned, unmounted }] of Object.entries(rooms)) {
+        mountedRooms[id] = { roomId: id, serverId: "s", mountPath: path, files: {}, ...(unmounted && { unmounted }) };
+        visibleRooms.push({ id, name: id, type: "folder", sourcePath: path, mountName: id, ownerUserId: owned ? "me" : "other", permissions: [] } as unknown as RoomSummary);
+      }
+      const stopped = vi.fn();
+      const deps = {
+        settings: { mountedRooms, mountRoot: "Rooms", roomMountPaths: Object.fromEntries(Object.entries(rooms).filter(([, { owned }]) => !owned).map(([id, { path }]) => [id, path])) },
+        visibleRooms, saveSettings: vi.fn(async () => undefined), renderOpenRoomsViews: vi.fn(), requireActiveServer: () => ({ id: "s", userId: "me" }),
+        stopWatchingRoom: stopped, unsubscribeRoom: vi.fn(), unbindCrdtRoom: vi.fn(), disposeCrdtRoom: vi.fn(async () => undefined)
+      };
+      const controller = new RoomMountController(deps as unknown as RoomMountControllerDeps);
+      const syncing = () => Object.values(mountedRooms).filter((room) => !room.unmounted).map((room) => room.roomId);
+      notices.length = 0;
+      return { controller, mountedRooms, visibleRooms, stopped, syncing };
+    };
+
+    it.each([
+      ["into the other room", "B/Team"],
+      ["to the same folder in other letters", "b/team"],
+      ["around it", ""]
+    ])("stops syncing when the user moves it there (%s)", async (_kind, path) => {
+      const { controller, mountedRooms, stopped, syncing } = setup({ A: { path: "Rooms/A" }, B: { path: "B" } });
+      controller.followMovedFolder("A", path);
+      // Before anything of it can be sent.
+      expect(syncing()).toEqual([]);
+      expect(stopped).toHaveBeenCalledWith("A");
+      expect(stopped).toHaveBeenCalledWith("B");
+      expect(notices[0]).toMatch(/room "A".*room "B".*paused/);
+      expect(notices.join()).not.toContain("Nothing changed");
+      await Promise.resolve();
+      controller.followMovedFolder("A", "Rooms/A");
+      expect(mountedRooms.A).toMatchObject({ mountPath: "Rooms/A", unmounted: true });
+    });
+
+    it("goes on next to a room whose folder only starts with the same letters, or that does not sync", () => {
+      const { controller, syncing } = setup({ A: { path: "Rooms/A" }, B: { path: "Work" }, C: { path: "Old", unmounted: true } });
+      controller.followMovedFolder("A", "Work 2");
+      controller.followMovedFolder("A", "Old/A");
+      expect(syncing()).toEqual(["A", "B"]);
+    });
+
+    it.each([[["A", "B"]], [["B", "A"]]])("goes on when both were moved together (%s)", (order) => {
+      const { controller, syncing } = setup({ A: { path: "Work" }, B: { path: "Work/Public" } });
+      const paths: Record<string, string> = { A: "Work 2", B: "Work 2/Public" };
+      for (const id of order) controller.followMovedFolder(id, paths[id]!);
+      expect(syncing()).toEqual(["A", "B"]);
+    });
+
+    it("stops both rooms of a folder that is moved into a third", () => {
+      const { controller, syncing } = setup({ A: { path: "Rooms/A" }, B: { path: "Rooms/B" }, C: { path: "C" } });
+      controller.followMovedFolder("A", "C/Rooms/A");
+      controller.followMovedFolder("B", "C/Rooms/B");
+      expect(syncing()).toEqual([]);
+    });
+
+    it.each([
+      ["a teammate's room in the user's own", { path: "Work/A", unmounted: true }, { path: "Work", owned: true }, false],
+      ["the user's own room around a teammate's", { path: "Work", owned: true, unmounted: true }, { path: "Work/B" }, false],
+      ["two teammates' rooms", { path: "Rooms/B/A", unmounted: true }, { path: "Rooms/B" }, false],
+      ["two folders the user shares", { path: "Work/A", owned: true, unmounted: true }, { path: "Work", owned: true }, true],
+      ["rooms that were mounted like this before", { path: "Work/A" }, { path: "Work" }, true]
+    ])("is mounted only where the user has chosen it (%s)", async (_kind, a, b, isMounted) => {
+      const { controller, visibleRooms, mountedRooms } = setup({ A: a, B: b });
+      const syncMountingRoom = vi.spyOn(controller as unknown as { syncMountingRoom: () => Promise<void> }, "syncMountingRoom").mockResolvedValue();
+      const before = structuredClone(mountedRooms);
+      await controller.mountRoom(visibleRooms[0]!);
+      expect(syncMountingRoom).toHaveBeenCalledTimes(isMounted ? 1 : 0);
+      if (!isMounted) expect([mountedRooms, notices.join()]).toEqual([before, expect.stringContaining('"A" was not mounted')]);
+    });
+
+    it("is not mounted again where it was moved to, even when the user owns both", async () => {
+      const { controller, visibleRooms, syncing } = setup({ A: { path: "A", owned: true }, B: { path: "B", owned: true } });
+      controller.followMovedFolder("A", "B/A");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await controller.mountRoom(visibleRooms[0]!);
+      expect(syncing()).toEqual([]);
+    });
+  });
+
+  it("refuses to remount the outer room while a moved room is still inside it", async () => {
+    const room = { id: "outer", name: "Outer", ownerUserId: "me", sourcePath: "Work" } as RoomSummary;
+    const mountedRooms = {
+      outer: { roomId: "outer", mountPath: "Work", files: {}, unmounted: true, pausedForNestedMount: true },
+      inner: { roomId: "inner", mountPath: "Work/Private", files: {}, unmounted: true, pausedForNestedMount: true }
+    };
+    const controller = new RoomMountController({
+      settings: { mountedRooms, roomMountPaths: {} },
+      visibleRooms: [room],
+      requireActiveServer: () => ({ id: "s", userId: "me" })
+    } as unknown as RoomMountControllerDeps);
+    const syncMountingRoom = vi.spyOn(controller as unknown as { syncMountingRoom: () => Promise<void> }, "syncMountingRoom").mockResolvedValue();
+    await controller.mountRoom(room);
+    expect(syncMountingRoom).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("preserves an edit made during the mount download (live editing %s)", async (crdtEnabled) => {
     const vault = new FakeVaultAdapter();
     const relativePath = crdtEnabled ? "draft.md" : "draft.txt";

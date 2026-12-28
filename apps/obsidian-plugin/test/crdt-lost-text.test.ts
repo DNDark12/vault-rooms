@@ -39,6 +39,35 @@ describe("CRDT two-client: text of both devices is kept", () => {
     await waitFor(() => filesOf(a)["list.md"]!.includes("- An\n") && filesOf(b)["list.md"]!.includes("- Anh\n"), "both devices to have both lines");
   });
 
+  it.each([
+    ["the relay", "without"], ["the relay", "with"], ["this device's document", "without"], ["this device's document", "with"]
+  ])("keeps such a line when %s has other typing of this device as well, in a file %s that typing", { timeout: 40_000 }, async (where, inFile) => {
+    const { a, b: first } = await sharedNote();
+    const { docStore } = (first.crdt as unknown as { deps: { docStore: { save: (...args: unknown[]) => Promise<void> } } }).deps;
+    const save = docStore.save;
+    // Obsidian is stopped right after B's typing. The file and the document are saved in only some of the cases.
+    if (where === "the relay") docStore.save = async () => undefined;
+    const [path, file] = Object.entries(filesOf(first))[0]!;
+    first.replace(0, 0, "B typed this\n");
+    await waitFor(() => a.editorText().startsWith("B typed this\n"), "A to have B's typing");
+    if (where === "the relay") await goOffline(first);
+    a.replace(a.editorText().length, a.editorText().length, "\nAnh");
+    await waitFor(async () => (await a.serverText()).endsWith("\nAnh"), "the relay to have A's line");
+    await settle(600);
+    const b = await first.restart();
+    docStore.save = save;
+    b.vault.files.set(`${MOUNT}/${path}`, `${inFile === "with" ? "B typed this\n" : ""}${file}\nAn`);
+    b.recordOfflineModify(path);
+    b.connect();
+    await settle(4_000);
+    const everywhere = await allText(a, b);
+    const shared = everywhere.relay[path]!.split("\n");
+    expect(shared).toEqual(expect.arrayContaining(["Anh", ...file.split("\n")]));
+    expect(shared.filter((line) => line === "B typed this")).toHaveLength(1);
+    expect([a.editorText(), everywhere.b[path]]).toEqual([everywhere.relay[path], everywhere.relay[path]]);
+    expect(Object.values(everywhere.b).join("\n").split("\n")).toContain("An");
+  });
+
   it("keeps what a teammate has just typed when the note was renamed here before it arrived in the file", { timeout: 40_000 }, async () => {
     const { a: first, b } = await withNotes({ "one.md": "one\n" });
     await edit(b, "one.md", "one\nB typed this\n");
@@ -208,8 +237,8 @@ describe("CRDT two-client: one operation that cannot go on", () => {
 });
 
 describe("CRDT two-client: a file where the owner's version always wins", () => {
-  // The member's version arrives before the owner's edit is sent, while it is, or after.
-  it.each([0, 100, 160, 190, 210, 240, 300])("has the owner's edit made %i ms after the member's", { timeout: 40_000 }, async (delay) => {
+  /** A owns the room, and both have the file. */
+  async function roomWhereOwnerWins(): Promise<{ a: Device; b: Device }> {
     const { app, room, a, b } = await setupCrdtRoomWithTwoDevices();
     await app.inject({
       method: "PATCH", url: `/api/rooms/${room.id}`, headers: { authorization: `Bearer ${a.token}` },
@@ -218,6 +247,30 @@ describe("CRDT two-client: a file where the owner's version always wins", () => 
     a.winConflicts();
     a.saveFile("data.json", "{}");
     await waitFor(() => filesOf(b)["data.json"] === "{}", "B to have the file");
+    return { a, b };
+  }
+
+  it("gets the member's version when the owner undoes the edit before it is sent", { timeout: 40_000 }, async () => {
+    const { a, b } = await roomWhereOwnerWins();
+    // The owner goes on editing, so nothing is sent yet.
+    const edits = setInterval(() => a.saveFile("data.json", '{"by":"owner"}'), 50);
+    b.saveFile("data.json", '{"by":"member"}');
+    await waitFor(async () => (await b.serverTextAt("data.json")).includes("member"), "the relay to have the member's version");
+    await settle(200);
+    clearInterval(edits);
+    expect(a.room.files["data.json"]).toMatchObject({ serverVersion: 1, dirty: true });
+    a.saveFile("data.json", "{}");
+    a.socket.requestSnapshot(a.room.roomId);
+    await waitFor(() => filesOf(a)["data.json"] === '{"by":"member"}', "the owner to have the member's version");
+    await settle(1_000);
+    const everywhere = await allText(a, b);
+    const member = { "data.json": '{"by":"member"}' };
+    expect(everywhere).toEqual({ relay: member, a: member, b: member });
+  });
+
+  // The member's version arrives before the owner's edit is sent, while it is, or after.
+  it.each([0, 100, 160, 190, 210, 240, 300])("has the owner's edit made %i ms after the member's", { timeout: 40_000 }, async (delay) => {
+    const { a, b } = await roomWhereOwnerWins();
     b.saveFile("data.json", '{"by":"member"}');
     await settle(delay);
     a.saveFile("data.json", '{"by":"owner"}');

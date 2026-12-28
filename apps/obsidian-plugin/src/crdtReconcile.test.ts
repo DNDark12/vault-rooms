@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { addsNothingTo, computeTextDiff, mergeTexts, reconcileYTextWithDiskText, textEdits } from "./crdtReconcile.js";
+import { addsNothingTo, computeTextDiff, hasTypedLine, mergeTexts, reconcileYTextWithDiskText, textEdits, typedBy } from "./crdtReconcile.js";
 
 /** Reconstructs the target text from a diff's ops, so tests can assert correctness without
  *  depending on any particular (equally-valid) minimal edit script - only that applying the script
@@ -206,6 +206,47 @@ it("never cuts an emoji in half", () => {
   }
 });
 
+describe("typedBy", () => {
+  it("tells whose every character is, without changing the document", () => {
+    const [mine, theirs] = [new Y.Doc(), new Y.Doc()];
+    mine.getText("t").insert(0, "one three");
+    Y.applyUpdate(theirs, Y.encodeStateAsUpdate(mine));
+    theirs.getText("t").insert(4, "two ");
+    theirs.getText("t").delete(0, 2);
+    Y.applyUpdate(mine, Y.encodeStateAsUpdate(theirs));
+    let updates = 0;
+    mine.on("update", () => { updates++; });
+    const own = typedBy(mine.getText("t"), new Set([mine.clientID]));
+    expect([mine.getText("t").toJSON(), [...own].join("")]).toEqual(["e two three", "11000011111"]);
+    expect([...typedBy(mine.getText("t"), new Set([1]))]).not.toContain(1);
+    expect(updates).toBe(0);
+  });
+});
+
+describe("a long text that takes long to compare", () => {
+  /** Lines that have little in common, with one between them that is the same. */
+  const crafted = (regions: number, words: number, seed: number) => {
+    let state = seed;
+    const word = () => ((state = (state * 1103515245 + 12345) & 0x7fffffff) >> 8).toString(36);
+    return Array.from({ length: regions }, (_, index) => `${Array.from({ length: words }, word).join(" ")}\nsame ${index}\n`).join("");
+  };
+
+  it("does not hold up Obsidian, and still gives the new text", () => {
+    const [from, to] = [crafted(700, 1000, 1), crafted(700, 1000, 2)];
+    const start = performance.now();
+    const edits = textEdits(from, to);
+    expect(performance.now() - start).toBeLessThan(5_000);
+    expect(edits.map((edit, index) => from.slice(edits[index - 1]?.to ?? 0, edit.from) + edit.insert).join("") + from.slice(edits.at(-1)!.to) === to).toBe(true);
+    // What is the same after the first regions is still found.
+    expect(edits.length).toBeGreaterThanOrEqual(700);
+  });
+
+  it("changes only the word that changed in each of many long lines", () => {
+    const from = crafted(400, 150, 1).replaceAll("\nsame", " old end\nsame");
+    expect(textEdits(from, from.replaceAll(" old end", " new end")).every(({ from: at, to, insert }) => to - at <= 3 && insert.length <= 3)).toBe(true);
+  });
+});
+
 describe("mergeTexts", () => {
   it("makes a change that both texts have once", () => {
     expect(mergeTexts("one\n", "A's\none\n", "A's\none\ntyped\n")).toBe("A's\none\ntyped\n");
@@ -236,23 +277,51 @@ describe("addsNothingTo", () => {
     ["a line that lacks two pieces", "a\n1x2y3", "a\n123", "a", false],
     ["text the newer one lacks", "a", "a\nb", "a", false]
   ])("%s", (_case, newer, text, base, expected) => {
-    expect(addsNothingTo(newer, text, { base, sameTyping: true })).toBe(expected);
+    expect(addsNothingTo(newer, text, { base, typed: "both" })).toBe(expected);
   });
 
   it("takes a shorter line as cut short when the text both started from is unknown", () => {
-    expect(addsNothingTo("a b", "a", { sameTyping: true })).toBe(true);
-    expect(addsNothingTo("a", "a b", { sameTyping: true })).toBe(false);
+    expect(addsNothingTo("a b", "a", { typed: "both" })).toBe(true);
+    expect(addsNothingTo("a", "a b", { typed: "both" })).toBe(false);
   });
 
   it("does not take the line of somebody else as a longer version of this one", () => {
-    expect(addsNothingTo("- one\n- Anh\n- two", "- one\n- An\n- two", { base: "- one\n- two", sameTyping: false })).toBe(false);
-    expect(addsNothingTo("- one\n- Anh\n- An", "- one\n- An", { base: "- one", sameTyping: false })).toBe(true);
+    expect(addsNothingTo("- one\n- Anh\n- two", "- one\n- An\n- two", { base: "- one\n- two" })).toBe(false);
+    expect(addsNothingTo("- one\n- Anh\n- An", "- one\n- An", { base: "- one" })).toBe(true);
+  });
+
+  it.each([
+    ["all of the longer line", "- Anh", "- An", "A", false],
+    ["the rest of a line that somebody else began", "- Anh", "- An", "----H", true],
+    ["the start of a line that somebody else went on with", "- Anh", "- An", "HHHHA", true],
+    ["only the bullet of the line", "- Anh", "- An", "HHAAA", false],
+    ["another line", "B's\n- Anh", "B's\n- An", "HHHHAAAAA", false],
+    ["a piece in the middle", "shared XY baseline", "shared X baseline", "AAAAAAAHHAAAAAAAAA", true]
+  ])("goes by who typed the line (%s)", (_case, newer, text, typists, expected) => {
+    const own = Uint8Array.from([...newer], (_letter, index) => (typists[index] === "H" ? 1 : 0));
+    expect(addsNothingTo(newer, text, { typed: { newer: own } })).toBe(expected);
+  });
+
+  it.each([
+    ["the whole line", "one\n- An\nB own", true],
+    ["the start of it", "one\n- An\nB ow", true],
+    ["none of it", "one\n- An", false],
+    ["only a teammate's line", "one\n- Anh", false]
+  ])("tells whether a file has something that was typed here since (%s)", (_case, text, expected) => {
+    const newer = "one\n- Anh\nB own";
+    const own = Uint8Array.from([...newer], (_letter, index) => (index >= newer.indexOf("B") ? 1 : 0));
+    expect(hasTypedLine(newer, text, "one", own)).toBe(expected);
+  });
+
+  it("goes by who typed the shorter line when only that is known", () => {
+    expect(addsNothingTo("- Anh", "- An", { typed: { text: new Uint8Array(4).fill(1) } })).toBe(true);
+    expect(addsNothingTo("- Anh", "- An", { typed: { text: Uint8Array.from([1, 1, 0, 0]) } })).toBe(false);
   });
 
   it("finds nothing in an empty text, unless the text both started from was deleted", () => {
-    expect(addsNothingTo("a", "", { sameTyping: false })).toBe(true);
-    expect(addsNothingTo("a", "", { base: "", sameTyping: false })).toBe(true);
-    expect(addsNothingTo("a", "", { base: "a", sameTyping: false })).toBe(false);
-    expect(addsNothingTo("", "a", { sameTyping: false })).toBe(false);
+    expect(addsNothingTo("a", "")).toBe(true);
+    expect(addsNothingTo("a", "", { base: "" })).toBe(true);
+    expect(addsNothingTo("a", "", { base: "a" })).toBe(false);
+    expect(addsNothingTo("", "a")).toBe(false);
   });
 });

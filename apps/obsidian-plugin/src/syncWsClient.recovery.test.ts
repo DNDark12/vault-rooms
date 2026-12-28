@@ -97,6 +97,66 @@ describe("a download that hangs", () => {
     expect(world.disk()).toEqual({ "Room/a.png": [...V2], "Room/b.png": [...V2] });
   });
 
+  it("is not started over by every file list, and is applied when it arrives", async () => {
+    const world = await outdatedWorld();
+    const { ws, relay, room } = world;
+    const hanging = holdRequest(relay, "GET raw a.png");
+    ws.receive(world.snapshot());
+    await vi.waitFor(() => expect(room.files["b.png"]?.serverVersion).toBe(2));
+    const hold = relay.onRequest;
+    const requests: string[] = [];
+    relay.onRequest = (request) => { requests.push(request); return hold(request); };
+    for (let list = 0; list < 3; list += 1) {
+      ws.receive(world.snapshot());
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    expect(requests).toEqual([]);
+    expect(room.files["a.png"]?.serverVersion).toBe(1);
+    hanging.release();
+    await vi.waitFor(() => expect(room.files["a.png"]?.serverVersion).toBe(2));
+  });
+
+  it("is started again next to the first after a minute, and the first can still arrive", async () => {
+    const world = await outdatedWorld();
+    const { ws, relay, room } = world;
+    const first = holdRequest(relay, "GET raw a.png");
+    ws.receive(world.snapshot());
+    await vi.waitFor(() => expect(room.files["b.png"]?.serverVersion).toBe(2));
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
+    relay.onRequest = () => undefined;
+    const second = holdRequest(relay, "GET raw a.png");
+    ws.receive(world.snapshot());
+    await second.started;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    first.release();
+    await vi.waitFor(() => expect(room.files["a.png"]?.serverVersion).toBe(2));
+    second.release();
+    await settle();
+    expect(world.disk()).toEqual({ "Room/a.png": [...V2], "Room/b.png": [...V2] });
+  });
+
+  it("uses the original download even if the parallel attempt fails first", async () => {
+    const world = await outdatedWorld();
+    const { ws, relay, room, sync } = world;
+    const first = holdRequest(relay, "GET raw a.png");
+    ws.receive(world.snapshot());
+    await vi.waitFor(() => expect(room.files["b.png"]?.serverVersion).toBe(2));
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    let fail!: (error: Error) => void;
+    relay.onRequest = () => new Promise<void>((_resolve, reject) => { fail = reject; });
+    ws.receive(world.snapshot());
+    try {
+      await vi.waitFor(() => expect(world.onRoomSnapshotApplied).toHaveBeenCalledTimes(2));
+      fail(new Error("connection reset"));
+      await settle();
+      first.release();
+      await vi.waitFor(() => expect(room.files["a.png"]?.serverVersion).toBe(2));
+    } finally {
+      sync.disconnect();
+    }
+  });
+
   it("does not overwrite an edit made while it was on its way", async () => {
     const world = await outdatedWorld();
     const { ws, relay, room, vault } = world;
@@ -137,9 +197,38 @@ describe("a download that hangs", () => {
     await hanging.started;
     await vi.waitFor(() => expect(room.files["b.png"]?.serverVersion).toBe(2));
     expect(room.pathRecoveryErrors).toEqual({ "a.png": expect.stringContaining("taking too long") });
-    relay.onRequest = () => undefined;
+    // The download hangs for good, so another one is started after a minute.
+    const requests = vi.fn();
+    relay.onRequest = requests;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(requests).not.toHaveBeenCalled();
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
     await vi.waitFor(() => expect(room.files["a.png"]?.serverVersion).toBe(2));
     expect(room.pathRecoveryKeys).toEqual([]);
+  });
+
+  it.each(["arrives", "fails"])("uses the download of a paused name that takes longer every time, once it %s", async (outcome) => {
+    const world = await outdatedWorld({ room: { pathRecoveryKeys: ["a.png"], pathCollisionPaths: ["a.png"] } });
+    const { ws, relay, room, vault } = world;
+    (vault as VaultAdapter).recoverFile = async (path, copy, replacement) => {
+      await vault.rename(path, copy);
+      vault.files.set(path, (replacement as { bytes: Uint8Array }).bytes);
+    };
+    let requests = 0;
+    // Every download takes four times as long as a file list waits for it.
+    relay.onRequest = async (request) => {
+      if (!request.startsWith("GET raw a.png")) return;
+      const attempt = ++requests;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      if (outcome === "fails" && attempt === 1) throw new Error("connection reset");
+    };
+    answerSubscriptions(world, ws);
+    ws.receive(world.snapshot());
+    await vi.waitFor(() => expect(room.files["a.png"]?.serverVersion).toBe(2), { timeout: 4_000 });
+    expect(requests).toBe(outcome === "fails" ? 2 : 1);
+    expect(world.disk()["Room/a.png"]).toEqual([...V2]);
+    expect([room.pathRecoveryKeys, room.pathRecoveryErrors ?? {}]).toEqual([[], {}]);
   });
 });
 
@@ -153,10 +242,62 @@ describe("a room where the owner's version always wins", () => {
     await settle();
     expect(world.disk()).toEqual({ "Room/a.png": [...OWN], "Room/b.png": [...V1] });
     expect(room.files["a.png"]).toMatchObject({ serverVersion: 1, dirty: true });
-    // The owner undoes the edit, so nothing is sent and the member's version has to come after all.
-    vault.files.set("Room/a.png", V1);
-    room.files["a.png"]!.dirty = false;
     answerSubscriptions(world, ws);
+    await undoEdit(world);
     await vi.waitFor(() => expect(world.disk()["Room/a.png"]).toEqual([...V2]));
+    expect(room.files["a.png"]).toMatchObject({ serverVersion: 2, dirty: false });
+  });
+
+  it("gets the member's version when the edit is undone long after the last file list", async () => {
+    const world = await outdatedWorld({ deps: { isOwnVersionKept: () => true } });
+    const { ws, vault, room } = world;
+    vault.files.set("Room/a.png", OWN);
+    room.files["a.png"]!.dirty = true;
+    ws.receive(world.json("a.png"));
+    ws.receive(world.snapshot());
+    answerSubscriptions(world, ws);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(world.disk()["Room/a.png"]).toEqual([...OWN]);
+    await undoEdit(world);
+    await vi.waitFor(() => expect(world.disk()["Room/a.png"]).toEqual([...V2]));
+    // Nothing was passed over any more, so the next undone edit asks for nothing.
+    const asked = ws.subscriptions().length;
+    room.files["a.png"]!.dirty = true;
+    await undoEdit(world, V2);
+    expect(ws.subscriptions()).toHaveLength(asked);
   });
 });
+
+describe("an edit that is undone before it is sent", () => {
+  it.each(["an edit", "a delete"])("does not keep back what the file list had for the file (%s)", async (kind) => {
+    const world = await outdatedWorld();
+    const { ws, room } = world;
+    Object.assign(room.files["a.png"]!, kind === "an edit" ? { dirty: true } : { localDeleted: true });
+    ws.receive(world.snapshot());
+    await vi.waitFor(() => expect(room.files["b.png"]?.serverVersion).toBe(2));
+    expect(room.files["a.png"]?.serverVersion).toBe(1);
+    answerSubscriptions(world, ws);
+    room.files["a.png"] = { ...room.files["a.png"]!, dirty: true, localDeleted: false };
+    await undoEdit(world);
+    await vi.waitFor(() => expect(world.disk()["Room/a.png"]).toEqual([...V2]));
+  });
+
+  it("does not keep back a delete either", async () => {
+    const world = await outdatedWorld();
+    const { ws, relay, room } = world;
+    room.files["a.png"]!.dirty = true;
+    relay.files.get("a.png")!.deleted = true;
+    ws.receive(world.snapshot());
+    await vi.waitFor(() => expect(room.files["b.png"]?.serverVersion).toBe(2));
+    answerSubscriptions(world, ws);
+    await undoEdit(world);
+    await vi.waitFor(() => expect(world.disk()).toEqual({ "Room/b.png": [...V2] }));
+  });
+});
+
+/** What the watcher does once the file is as it was. */
+async function undoEdit({ vault, room, engine }: World, content = V1): Promise<void> {
+  vault.files.set("Room/a.png", content);
+  await engine.pushLocalChange(room, "a.png", "A laptop");
+  await settle();
+}

@@ -82,6 +82,8 @@ const HEALTH_PROBE_TIMEOUT_MS = 2500;
 const HELLO_ACK_TIMEOUT_MS = 10_000;
 /** How long a snapshot waits for one download before it goes on with the other files. */
 const SLOW_DOWNLOAD_MS = 10_000;
+/** How long a slow download goes on before a snapshot starts another one next to it, in case it hangs. */
+const HANGING_DOWNLOAD_MS = 60_000;
 /** A file that could not be written, because another program has it open for example, is tried again after 1, 2, 4... s,
  *  and in the end every 17 minutes. */
 const MAX_APPLY_RETRY_DOUBLINGS = 10;
@@ -91,8 +93,13 @@ const UNREADABLE_FILE_CODES: ReadonlySet<unknown> = new Set(["PERMISSION_DENIED"
 
 type AvailableRevision = Omit<RawFileFrameMetadata, "type">;
 
-/** A download for `remote_file_available` that has not been applied yet. `live`: the file was synced here when it started. */
-type StagedPull = { version: number; live: boolean };
+/** A download that has not been applied yet, for `remote_file_available` or a slow one of a snapshot. `live`: the file was
+ *  synced here when it started. `startedAt`: when a snapshot last started it. */
+type StagedPull = { version: number; live: boolean; startedAt?: number; pending?: number; needsRecovery?: true };
+
+type PulledFile = ReturnType<typeof pullRemoteFile>;
+/** The slow download of a paused name. `content`: its result, once there is one. */
+type PausedDownload = { room: MountedRoomState; version: number; sha256: string | null; startedAt: number; content?: Awaited<PulledFile> };
 
 /**
  * Keeps a live WebSocket connection to the relay's /sync endpoint so remote edits made by
@@ -133,6 +140,12 @@ export class RoomSyncSocket {
   private readonly replacements = new Map<string, Map<string, FileIdentity>>();
   /** Rooms with a revision that could not be put in place, and how often a snapshot was asked for because of that. */
   private readonly applyRetries = new Map<string, { count: number; timer?: number }>();
+  /** Per room, the names (as portable keys) of revisions passed over because the file had an edit that was not sent yet. */
+  private readonly passedOverForEdits = new Map<string, Set<string>>();
+  private readonly releasedFilesAwaitingReplay = new Set<string>();
+  /** Per room, the slow downloads of paused names (as portable keys). Only a snapshot settles such a name, so the one
+   *  after the download uses it. */
+  private readonly pausedDownloads = new Map<string, Map<string, PausedDownload>>();
   /** Ends the wait for a slow download, because the connection or the mount that asked for it is gone. */
   private readonly downloadWaits = new Set<() => void>();
   /** Per room, the paused names (as portable keys) that a snapshot has already been asked for because their file changed. */
@@ -144,6 +157,10 @@ export class RoomSyncSocket {
   ) {
     this.rawBinaryCapability = deps.rawBinaryCapability ?? new RawBinaryCapability(server.id);
     this.rawBinaryGeneration = this.rawBinaryCapability.generation();
+    deps.syncEngine.onEditUndone = (roomId, relativePath) => {
+      // Nothing is sent for the file now, so the revision that was passed over has to come after all.
+      if (this.passedOverForEdits.get(roomId)?.delete(portablePathKey(relativePath))) this.recoverLostFrame(roomId);
+    };
   }
 
   /** False until hello_ok says the relay accepts `guard` on POST files/delete. */
@@ -212,6 +229,9 @@ export class RoomSyncSocket {
     this.stagedPulls.clear();
     this.recoveringRooms.clear();
     this.passedOverNames.clear();
+    this.passedOverForEdits.clear();
+    this.releasedFilesAwaitingReplay.clear();
+    this.pausedDownloads.clear();
     this.retriedPausedNames.clear();
     for (const roomId of [...this.applyRetries.keys()]) this.stopRetrying(roomId);
     for (const giveUp of [...this.downloadWaits]) giveUp();
@@ -240,6 +260,9 @@ export class RoomSyncSocket {
     // Deletes are missed from here on, so a download still under way may name a file that is gone by the
     // time the room is mounted again.
     this.stagedPulls.delete(roomId);
+    this.passedOverForEdits.delete(roomId);
+    this.releasedFilesAwaitingReplay.delete(roomId);
+    this.pausedDownloads.delete(roomId);
     this.retriedPausedNames.delete(roomId);
     this.stopRetrying(roomId);
     for (const giveUp of [...this.downloadWaits]) giveUp();
@@ -839,6 +862,11 @@ export class RoomSyncSocket {
 
   /** Call when queued operations changed: asks again for what was passed over for a name that is free now. */
   onQueuedOperationsChanged(): void {
+    for (const roomId of this.releasedFilesAwaitingReplay) {
+      if (this.deps.getMountedRoom(roomId)?.pendingCrdtOperations?.length) continue;
+      this.releasedFilesAwaitingReplay.delete(roomId);
+      this.recoverLostFrame(roomId);
+    }
     for (const [roomId, names] of [...this.passedOverNames]) {
       if ([...names].every((name) => this.deps.isCrdtPathProtected?.(roomId, name))) continue;
       this.passedOverNames.delete(roomId);
@@ -899,9 +927,8 @@ export class RoomSyncSocket {
       return;
     }
     if (tracked?.dirty && tracked.serverSha256 !== null && !tracked.localDeleted && !tracked.syncError && this.deps.isOwnVersionKept?.(roomId)) {
-      // The owner's edit is about to be sent, and the relay will put it in place of this revision. The snapshot
-      // brings the revision after all if the edit was undone meanwhile.
-      this.retryLater(roomId);
+      // The owner's edit is about to be sent, and the relay will put it in place of this revision.
+      this.passOverForEdit(roomId, remote.relativePath);
       return;
     }
     const file = { relativePath: remote.relativePath, version: remote.version, sha256: remote.sha256, deleted: false, crdtEpoch, fileIdentity: remote.fileIdentity };
@@ -912,6 +939,12 @@ export class RoomSyncSocket {
     }
     await this.deps.syncEngine.applyRemoteChange(room, remote, author);
     this.deps.onApplied();
+  }
+
+  /** Leaves a file with an edit that is not sent yet to the push. If the edit is undone, the revision still has to come. */
+  private passOverForEdit(roomId: string, relativePath: string): void {
+    const keys = this.passedOverForEdits.get(roomId) ?? new Set<string>();
+    this.passedOverForEdits.set(roomId, keys.add(portablePathKey(relativePath)));
   }
 
   /** Starts the download of one announced revision. The apply chain only decides on it and never waits for it. */
@@ -941,18 +974,19 @@ export class RoomSyncSocket {
   /** `started`: the download, when it is already under way. */
   private async pullAvailableRevision(
     room: MountedRoomState, revision: Pick<AvailableRevision, "roomId" | "relativePath" | "version" | "updatedBy"> & { sha256: string | null }, pull: StagedPull,
-    isCurrent: () => boolean, started?: ReturnType<typeof pullRemoteFile>
+    isCurrent: () => boolean, started?: PulledFile
   ): Promise<void> {
     const { roomId, relativePath, updatedBy } = revision;
     const key = portablePathKey(relativePath);
     const isNewest = () => this.stagedPulls.get(roomId)?.get(key) === pull;
+    pull.pending = (pull.pending ?? 0) + 1;
     try {
       const api = this.deps.getApi();
       const content = await (started ?? pullRemoteFile(api, room, revision, api.rawBinary?.capability.generation() ?? 0));
       // A revision that moved on is followed by its own message.
       if (content === "retry_later") return;
       if (content === "check_failed") {
-        if (isCurrent() && isNewest()) this.recoverLostFrame(roomId);
+        pull.needsRecovery = true;
         return;
       }
       await this.retryingLater(roomId, () => this.enqueueRemoteApply(async () => {
@@ -964,9 +998,13 @@ export class RoomSyncSocket {
     } catch (error) {
       if (!isCurrent() || UNREADABLE_FILE_CODES.has((error as { code?: unknown } | null)?.code)) return;
       console.error(`Vault Rooms: failed to sync "${relativePath}"`, toError(error));
-      if (isNewest()) this.recoverLostFrame(roomId);
+      pull.needsRecovery = true;
     } finally {
-      if (isNewest()) this.stagedPulls.get(roomId)?.delete(key);
+      pull.pending -= 1;
+      if (isNewest() && pull.pending === 0) {
+        this.stagedPulls.get(roomId)?.delete(key);
+        if (isCurrent() && pull.needsRecovery) this.recoverLostFrame(roomId);
+      }
     }
   }
 
@@ -1007,6 +1045,41 @@ export class RoomSyncSocket {
       window.clearTimeout(timer);
       this.downloadWaits.delete(giveUp);
     }
+  }
+
+  /** Lets the slow download of a paused name go on. A snapshot is asked for once it is done. */
+  private keepPausedDownload(
+    room: MountedRoomState, file: { relativePath: string; version: number; sha256: string | null }, download: PulledFile, isCurrent: () => boolean
+  ): void {
+    const { roomId } = room;
+    const key = portablePathKey(file.relativePath);
+    const downloads = this.pausedDownloads.get(roomId) ?? new Map<string, PausedDownload>();
+    this.pausedDownloads.set(roomId, downloads);
+    // One that was started again counts together with the first: whichever is done first is used.
+    const known = downloads.get(key);
+    const entry: PausedDownload = known && known.room === room && known.version === file.version && known.sha256 === file.sha256
+      ? known : { room, version: file.version, sha256: file.sha256, startedAt: 0 };
+    entry.startedAt = Date.now();
+    downloads.set(key, entry);
+    download.then((content) => {
+      if (entry.content !== undefined || !isCurrent() || downloads.get(key) !== entry) return;
+      entry.content = content;
+      this.recoverLostFrame(roomId);
+    }, () => { entry.startedAt = 0; });
+  }
+
+  /** What an earlier snapshot has downloaded for a paused name, or "slow" while that is still under way. Undefined when
+   *  it has to be downloaded (again). */
+  private takePausedDownload(room: MountedRoomState, file: { relativePath: string; version: number; sha256: string | null }): Awaited<PulledFile> | "slow" | undefined {
+    const downloads = this.pausedDownloads.get(room.roomId);
+    const key = portablePathKey(file.relativePath);
+    const entry = downloads?.get(key);
+    if (!entry || entry.room !== room || entry.version !== file.version || entry.sha256 !== file.sha256) {
+      downloads?.delete(key);
+      return undefined;
+    }
+    if (entry.content !== undefined) return entry.content;
+    return Date.now() - entry.startedAt < HANGING_DOWNLOAD_MS ? "slow" : undefined;
   }
 
   /** Returns false when it stopped early because `isCurrent` no longer holds: the mount or the connection is gone. */
@@ -1054,11 +1127,13 @@ export class RoomSyncSocket {
           // A local edit or delete is pending push; let the normal push/conflict path reconcile
           // this file instead of auto-applying the remote state over it (which would otherwise
           // silently resurrect a file the user just deleted, or clobber an unpushed edit).
+          if (local.serverVersion !== file.version || local.serverSha256 !== file.sha256) this.passOverForEdit(roomId, file.relativePath);
           continue;
         }
         if (file.deleted) {
           this.supersedeStagedPull(roomId, file.relativePath, file.version);
           // A document received without its file has no tracking, but its note is gone all the same.
+          if (await this.deps.syncEngine.settleReleasedCrdtFile?.(room, file.relativePath, file.version, "sync")) changed = true;
           if (local ? local.serverSha256 !== null : missing.has(portablePathKey(file.relativePath))) {
             await this.deps.syncEngine.applyRemoteDelete(room, { relativePath: file.relativePath, version: file.version }, "sync", true, recovering);
             changed = true;
@@ -1076,27 +1151,34 @@ export class RoomSyncSocket {
         }
         if (isPendingCrdtText(room, file.relativePath) || previousCollisions.has(portablePathKey(file.relativePath)) || !local ||
             local.serverVersion !== file.version || local.serverSha256 !== file.sha256) {
-          const download = pullRemoteFile(api, room, file, generation);
-          const content = await this.resultOrSlow(download);
+          const staged = recovering ? undefined : this.stagedPulls.get(roomId)?.get(portablePathKey(file.relativePath));
+          // An earlier snapshot has started it, and it is applied when it is done. Started over each time, it never would be.
+          if (staged?.startedAt !== undefined && staged.version === file.version && Date.now() - staged.startedAt < HANGING_DOWNLOAD_MS) continue;
+          const earlier = recovering ? this.takePausedDownload(room, file) : undefined;
+          const download = earlier ? undefined : pullRemoteFile(api, room, file, generation);
+          const content = download ? await this.resultOrSlow(download) : earlier!;
           if (!isCurrent()) {
-            void download.catch(() => undefined);
+            void download?.catch(() => undefined);
             break;
           }
           if (content === "slow") {
             // The other files must not wait for it. A paused name is only settled by a snapshot, though.
             if (recovering) {
-              void download.catch(() => undefined);
+              if (download) this.keepPausedDownload(room, file, download, isCurrent);
               (room.pathRecoveryErrors ??= {})[portablePathKey(file.relativePath)] = "The download is taking too long. It will be tried again.";
               failed = changed = true;
               continue;
             }
-            const pull: StagedPull = { version: file.version, live: local !== undefined && local.serverSha256 !== null };
+            // One that was started again shares the entry with the first, so whichever is done first is applied.
+            const pull: StagedPull = staged?.version === file.version ? staged : { version: file.version, live: local !== undefined && local.serverSha256 !== null };
+            pull.startedAt = Date.now();
             let pulls = this.stagedPulls.get(roomId);
             if (!pulls) this.stagedPulls.set(roomId, (pulls = new Map<string, StagedPull>()));
             pulls.set(portablePathKey(file.relativePath), pull);
             void this.pullAvailableRevision(room, { ...file, roomId, updatedBy: { userId: "", displayName: "sync" } }, pull, isCurrent, download);
             continue;
           }
+          if (recovering) this.pausedDownloads.get(roomId)?.delete(portablePathKey(file.relativePath));
           if (content === "retry_later" || content === "check_failed") {
             // A revision that moved on follows as its own live change. A paused name ignores that change, so it
             // needs another snapshot. A download that failed its check waits for the next one.
@@ -1112,7 +1194,10 @@ export class RoomSyncSocket {
           // The checks above were made before the download. What the user did since goes through the normal
           // push and conflict path; a recovering name keeps the current file as a copy while applying.
           const current = getMountedFileEntry(room, file.relativePath)?.[1];
-          if (!recovering && (current?.dirty || current?.localDeleted)) continue;
+          if (!recovering && (current?.dirty || current?.localDeleted)) {
+            this.passOverForEdit(roomId, file.relativePath);
+            continue;
+          }
           if (isMountedPathBlocked(room, file.relativePath, recovering) || this.deps.isCrdtPathProtected?.(roomId, file.relativePath) ||
               (!recovering && shouldDeferPendingCrdtText(room, file))) continue;
           if (!isPendingCrdtText(room, file.relativePath) && !isReplacedNote(current, file) && file.crdtEpoch !== undefined &&
@@ -1133,6 +1218,9 @@ export class RoomSyncSocket {
       }
     }
     const finished = isCurrent();
+    if (finished && room.pendingCrdtOperations?.length && Object.keys(room.releasedCrdtFiles ?? {}).length > 0) {
+      this.releasedFilesAwaitingReplay.add(roomId);
+    }
     if (finished) this.retryPausedNames(roomId, changedPausedKeys);
     if (finished && failed) this.retryLater(roomId);
     else if (finished) this.stopRetrying(roomId);

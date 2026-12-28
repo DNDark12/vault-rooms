@@ -346,6 +346,10 @@ export type MountedRoomState = {
   mountPath: string;
   /** The folder this room would have by its settings, when the user has moved that folder to `mountPath` in the vault. */
   movedFromMountPath?: string;
+  /** An overlapping room must be moved away before this room can sync again. */
+  pausedForNestedMount?: true;
+  /** File baselines released by a structural operation, awaiting a snapshot after journal replay. */
+  releasedCrdtFiles?: Record<string, MountedFileState>;
   files: Record<string, MountedFileState>;
   /** True once the room has been non-destructively unmounted (see main.ts's unmountRoom) - local
    *  files and tracking are left in place, only the watcher/live-sync subscription stop. Optional/
@@ -520,13 +524,17 @@ export async function createConflictCopyPath(vault: VaultAdapter, path: string, 
   const slash = path.lastIndexOf("/");
   const directory = slash >= 0 ? path.slice(0, slash + 1) : "";
   const filename = slash >= 0 ? path.slice(slash + 1) : path;
-  const dot = filename.lastIndexOf(".");
-  const basename = dot > 0 ? filename.slice(0, dot) : filename;
-  const extension = dot > 0 ? filename.slice(dot) : "";
   const timestamp = formatConflictTimestamp(now);
   const label = ` (conflict ${conflictCopyLabel(deviceName)} ${timestamp})`;
   // Room for a number behind the label as well.
-  const base = `${directory}${shortenTo(MAX_FILE_NAME_BYTES - Buffer.byteLength(`${label} 999${extension}`), basename)}${label}`;
+  const room = MAX_FILE_NAME_BYTES - Buffer.byteLength(`${label} 999`);
+  let dot = filename.lastIndexOf(".");
+  // An extension that leaves no room for the start of the name is cut like the rest of it.
+  if (Buffer.byteLength(filename) > room && Buffer.byteLength(filename.slice(dot)) > room / 2) dot = -1;
+  const extension = dot > 0 ? filename.slice(dot) : "";
+  const basename = dot > 0 ? filename.slice(0, dot) : filename;
+  const isShortened = Buffer.byteLength(filename) > room;
+  const base = `${directory}${isShortened ? shortenTo(room - Buffer.byteLength(extension), basename, filename) : basename}${label}`;
   let candidate = `${base}${extension}`;
   let suffix = 2;
   while (await vault.exists(candidate)) {
@@ -538,13 +546,22 @@ export async function createConflictCopyPath(vault: VaultAdapter, path: string, 
 
 /** What file systems allow for one name. A Vietnamese letter takes two or three bytes. */
 const MAX_FILE_NAME_BYTES = 255;
-const SHORTENED = "\u2026";
+/** Where a name was cut, with a mark of the whole name: names that start the same are still told apart. */
+const SHORTENED = /\u2026([0-9a-f]{8})(?=\.[^/]+$|$)/;
+const LEGACY_SHORTENED = /\u2026(?=\.[^/]+$|$)/;
 
-function shortenTo(bytes: number, name: string): string {
-  if (Buffer.byteLength(name) <= bytes) return name;
+function shortenTo(bytes: number, name: string, filename: string): string {
+  const end = `\u2026${nameMark(filename)}`;
   const letters = [...name];
-  while (letters.length > 0 && Buffer.byteLength(letters.join("") + SHORTENED) > bytes) letters.pop();
-  return letters.join("").trimEnd() + SHORTENED;
+  while (letters.length > 0 && Buffer.byteLength(letters.join("") + end) > bytes) letters.pop();
+  return letters.join("").trimEnd() + end;
+}
+
+/** FNV-1a of the name in the form in which names are compared. */
+function nameMark(filename: string): string {
+  let hash = 0x811c9dc5;
+  for (const byte of Buffer.from(portablePathKey(filename))) hash = Math.imul(hash ^ byte, 0x01000193);
+  return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
 // The trailing `(?:\.[^/]+)?` is optional (2026-08-03 sync-widening fix): createConflictCopyPath
@@ -571,16 +588,17 @@ export function canonicalPathForConflictCopy(path: string): string | null {
   return path.replace(CONFLICT_SUFFIX, "");
 }
 
-/** The file that a conflict copy was made of, also when its name had to be shortened. `paths`: the files there are. */
+/** The file that a conflict copy was made of, also when its name had to be shortened. `paths`: the files there are. When
+ *  the file cannot be told for certain, the result is a suggested name for a new file. */
 export function originalOfConflictCopy(path: string, paths: readonly string[]): string | null {
   const original = canonicalPathForConflictCopy(path);
-  const cut = original?.lastIndexOf(SHORTENED) ?? -1;
-  if (original === null || cut < 0 || paths.includes(original)) return original;
-  const start = portablePathKey(original.slice(0, cut));
-  const extension = original.slice(cut + SHORTENED.length);
-  const isOriginal = (candidate: string) => !isConflictCopyPath(candidate) && candidate.endsWith(extension) &&
-    portablePathKey(candidate).startsWith(start) && !portablePathKey(candidate).slice(start.length).includes("/");
-  return paths.find(isOriginal) ?? original;
+  const cut = original === null ? null : SHORTENED.exec(original);
+  if (original === null || !cut) return original;
+  const folderEnd = original.lastIndexOf("/") + 1;
+  const start = portablePathKey(original.slice(0, cut.index));
+  const originals = [...new Set(paths)].filter((candidate) => candidate.lastIndexOf("/") + 1 === folderEnd && !isConflictCopyPath(candidate) &&
+    portablePathKey(candidate).startsWith(start) && nameMark(candidate.slice(folderEnd)) === cut[1]);
+  return originals.length === 1 ? originals[0]! : original;
 }
 
 export type RelayDeleteSupport = {
@@ -601,6 +619,9 @@ type CrdtDiskTracking = {
 };
 
 export class VaultSyncEngine {
+  /** Set by the sync socket. An edit turned out to be undone when it was about to be sent. */
+  onEditUndone?: (roomId: string, relativePath: string) => void;
+
   constructor(
     private readonly vault: VaultAdapter,
     private readonly api: RelayFileApi,
@@ -745,6 +766,31 @@ export class VaultSyncEngine {
       dirty: false
     };
     this.clearAppliedCrdtText(room, trackedPath);
+  }
+
+  /** A stale file left behind by a released rename must not claim its old name during journal replay. */
+  releaseCrdtFileTracking(room: MountedRoomState, oldRelativePath: string, relativePath: string): void {
+    const entry = getMountedFileEntry(room, oldRelativePath);
+    if (entry && entry[1].serverSha256 !== null && portablePathKey(oldRelativePath) !== portablePathKey(relativePath)) {
+      (room.releasedCrdtFiles ??= {})[entry[0]] = entry[1];
+    }
+    forgetNote(room, oldRelativePath);
+  }
+
+  /** Reconciles a released disk file only after queued operations can no longer reuse its name. */
+  async settleReleasedCrdtFile(room: MountedRoomState, path: string, version: number, deviceName: string): Promise<boolean> {
+    const entry = Object.entries(room.releasedCrdtFiles ?? {}).find(([candidate]) => portablePathKey(candidate) === portablePathKey(path));
+    if (!entry || room.pendingCrdtOperations?.length || isPendingCrdtText(room, path) || isRoomBlockedFileType(room, path)) return false;
+    const [oldPath, baseline] = entry;
+    if (baseline.serverVersion > version) return false;
+    if (!getMountedFileEntry(room, path)) {
+      // A former writer may now have read-only access. Keep the baseline and file until we
+      // can preserve local changes with the ordinary conflict-copy logic.
+      if (!room.canPushLocalEdits) return false;
+      await this.applyRemoteContent(room, baseline, mountedPath(room, oldPath), oldPath, deviceName, false);
+    }
+    delete room.releasedCrdtFiles![oldPath];
+    return true;
   }
 
   async applyRemoteDelete(
@@ -1173,6 +1219,7 @@ export class VaultSyncEngine {
     if (current?.serverSha256 === localSha) {
       if (room.files[trackedPath] === current) {
         room.files[trackedPath] = { ...current, localSha256: localSha, dirty: false, localDeleted: false };
+        this.onEditUndone?.(room.roomId, trackedPath);
       }
       return;
     }
@@ -1370,6 +1417,29 @@ export class VaultSyncEngine {
     if (!(await this.vault.exists(conflictPath))) {
       // Someone (or a previous click) already removed the conflict copy - nothing left to keep.
       return;
+    }
+    const canonical = canonicalPathForConflictCopy(conflictRelativePath);
+    if (canonical && (SHORTENED.test(canonical) || LEGACY_SHORTENED.test(canonical))) {
+      const paths = await this.vault.list(room.mountPath);
+      const original = originalOfConflictCopy(conflictPath, paths);
+      if (original === mountedPath(room, canonical)) {
+        const dot = canonical.lastIndexOf(".");
+        const extension = dot > canonical.lastIndexOf("/") + 1 ? canonical.slice(dot) : "";
+        const stem = canonical.slice(0, canonical.length - extension.length);
+        for (let number = 1; number <= 999; number++) {
+          const target = number === 1 ? canonical : `${stem} ${number}${extension}`;
+          const targetPath = mountedPath(room, target);
+          if (getMountedFileEntry(room, target) || isJournalPathProtected(room, target) || await this.vault.exists(targetPath)) continue;
+          if (await this.vault.rename(conflictPath, targetPath)) {
+            await this.pushLocalChange(room, target, deviceName);
+            return;
+          }
+        }
+        throw new Error("Choose a free name for the conflict copy before keeping it.");
+      }
+      if (original !== mountedPath(room, relativePath)) {
+        throw new Error("The original file changed while resolving this conflict. Reopen the conflict and try again.");
+      }
     }
     const path = mountedPath(room, relativePath);
     await this.writeContent(path, await this.readContent(conflictPath, relativePath));

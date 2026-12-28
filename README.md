@@ -121,8 +121,11 @@ name teammates see and the folder used on this computer can be changed under **M
 
 You can also rename or move a room's folder, or a folder it is in, inside Obsidian. The room follows it on this
 computer, with a notice, and nothing changes for your teammates. Move it in Obsidian, not in Finder or Explorer:
-to the plugin, a folder moved by another program looks like deleted files, and the deletion is shared. Do not move
-a room into another room's folder either: its files would then be shared in both.
+to the plugin, a folder moved by another program looks like deleted files, and the deletion is shared.
+
+Keep the folders of two rooms apart. When a move in Obsidian makes room folders overlap, the plugin pauses the
+affected rooms before syncing the moved files. Move the folders apart, then mount the rooms again. You can mount
+overlapping folders when you own both rooms and intentionally share both folders in place.
 
 Access can be withdrawn at four granularities, all enforced by the relay:
 
@@ -151,7 +154,8 @@ reconciliation runs on first mount, re-mount, and reconnect.
 By default, concurrent edits to the same file are **first save wins**: the device that saves second keeps its
 version as a **local-only conflict copy** rather than losing it. The Rooms panel marks the room
 **Needs a choice** and offers **Keep mine** / **Keep teammate's version**. The copy has the file's name with a label
-behind it. A name that would become too long for the file system is shortened, with "…" before the label.
+behind it. A name that would become too long for the file system is shortened, with "…" and a
+short code before the label. The code tells which file the copy belongs to.
 
 Two things soften that for files which autosave constantly (a drawing plugin can save on every stroke): rapid
 edits to one file are coalesced into a single push, and a room can be set to **Owner's version always wins**

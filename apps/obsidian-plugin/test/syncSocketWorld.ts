@@ -120,12 +120,13 @@ export async function openSyncWorld(options: { room?: Partial<MountedRoomState>;
   const relay = new FakeBinaryRelay();
   const vault = new ByteVault();
   const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, files: {}, ...options.room };
+  const engine = new VaultSyncEngine(vault, relay);
   const onApplied = vi.fn();
   const onRoomSnapshotApplied = vi.fn();
   const sync = new RoomSyncSocket(SERVER, {
     getMountedRoom: (roomId) => (roomId === "r" && !room.unmounted ? room : undefined),
     getApi: () => relay as unknown as RelayApiClient,
-    syncEngine: new VaultSyncEngine(vault, relay),
+    syncEngine: engine,
     rawBinaryCapability: relay.capability,
     onApplied,
     onRoomSnapshotApplied,
@@ -161,7 +162,7 @@ export async function openSyncWorld(options: { room?: Partial<MountedRoomState>;
   });
 
   return {
-    relay, vault, room, sync, onApplied, onRoomSnapshotApplied, connect, hello, metadata,
+    relay, vault, room, sync, engine, onApplied, onRoomSnapshotApplied, connect, hello, metadata,
     /** The relay's current revision of `path` as a raw frame. */
     frame: (path: string, overrides?: Partial<RawFileFrameMetadata>) => encodeRawFileFrame(metadata(path, overrides), relay.files.get(path)!.bytes),
     notice: (path: string) => ({ ...metadata(path), type: "remote_file_available" }),
