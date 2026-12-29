@@ -83,6 +83,60 @@ it("a room made again with the same name can be added after the old one was dele
   await until(async () => (await pathsOnRelay(w, room.id)).join() === "new.md", "the new file on the relay");
 });
 
+it.each(["Forget room", "Forget server", "Delete room", "Forget room with a nested replacement"])(
+  "%s keeps the previous room's files local after restarting",
+  { timeout: 60_000 },
+  async (action) => {
+    const { w, a, b } = await shared({ "Sub/old.md": "previous room\n" });
+    const dev = action === "Delete room" ? a : b;
+    const creator = dev === a ? w.members[0] : w.owner;
+    const oldPath = dev.room.mountPath;
+    if (action === "Forget server") {
+      const connection = dev.plugin.getActiveServer();
+      await dev.plugin.forgetServer(connection.id);
+      dev.plugin.settings.servers.push({ ...connection, id: "new-connection" });
+      await dev.plugin.saveSettings();
+    } else if (action === "Delete room") {
+      await dev.plugin.deleteRoom(dev.plugin.visibleRooms.find((room: any) => room.id === w.roomId));
+    } else {
+      await dev.plugin.forgetRoom(w.roomId);
+    }
+    expect(dev.plugin.settings.mountedRooms[w.roomId]).toBeUndefined();
+    await dev.stop();
+    await dev.start();
+
+    const creatorWorld = { ...w, owner: creator };
+    const { room } = await post(creatorWorld, "POST", "/api/rooms", {
+      name: "Replacement", type: "folder", sourcePath: "Replacement", mountName: "Replacement",
+      crdtEnabled: false, capabilities: []
+    });
+    await post(creatorWorld, "POST", `/api/rooms/${room.id}/acl`, {
+      subjectType: "user", subjectId: dev.login.user.id, effect: "allow", preset: "editor", pathPattern: "**/*"
+    });
+    await dev.plugin.refreshRooms({ notify: false });
+    dev.plugin.settings.roomMountPaths[room.id] = action.endsWith("nested replacement") ? `${oldPath}//Sub` : oldPath;
+    await dev.plugin.mountRoom(dev.plugin.visibleRooms.find((candidate: any) => candidate.id === room.id));
+
+    expect.soft(dev.plugin.mountedPathFor(room.id)).toBe(`${oldPath} 2`);
+    expect.soft(await pathsOnRelay(creatorWorld, room.id)).toEqual([]);
+    expect(dev.texts()["Sub/old.md"]).toBe("previous room\n");
+  }
+);
+
+it("reuses the same room's moved folder after forgetting the server", { timeout: 60_000 }, async () => {
+  const { w, b } = await shared({ "old.md": "same room\n" });
+  await b.vault.rename(b.vault.getAbstractFileByPath("Shared/Room")!, "Shared/Moved");
+  const connection = b.plugin.getActiveServer();
+  await b.plugin.forgetServer(connection.id);
+  b.plugin.settings.servers.push({ ...connection, id: "new-connection" });
+  await b.plugin.saveSettings();
+  await b.stop();
+  await b.start();
+  await b.mountRoom();
+  expect(b.plugin.mountedPathFor(w.roomId)).toBe("Shared/Moved");
+  expect(b.vault.texts()["Shared/Moved/old.md"]).toBe("same room\n");
+});
+
 it.each(["Shared//Room/Sub", "Shared\\Room\\Sub"])("a folder inside another room is refused however it is written (%s)", { timeout: 60_000 }, async (path) => {
   const { w, b } = await shared({ "Sub/a.md": "one\n" });
   const { room } = await post(w, "POST", "/api/rooms", { name: "Two", type: "folder", sourcePath: "Room2", mountName: "Two", capabilities: [] });

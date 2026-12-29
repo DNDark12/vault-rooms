@@ -83,6 +83,9 @@ per-path ACL checks.
   reconciled, which is what recovers offline or external edits.
 - **Unmounting a room is one atomic teardown**: inbound traffic gated, subscription dropped, that room's editors
   unbound, and its in-memory and persisted documents disposed before it returns.
+- **Forgetting a room or server retains local folder history.** The plugin keeps the room ID and vault-relative
+  folder after removing sync tracking. A different room joined as a member gets its own folder when the previous
+  room's files are still in the way. The room owner can share an existing source folder in place.
 - **Offline create/rename intent is durable, and replay is exactly-once.** A note created or renamed while
   disconnected is journaled to the client's `data.json` and replayed after reconnect. Each structural operation
   carries a stable ID; the relay records a receipt (`crdt_operation_receipts`, keyed per room and operation) in the

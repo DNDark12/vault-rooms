@@ -1279,8 +1279,7 @@ export default class VaultRoomsPlugin extends Plugin {
     const server = this.requireActiveServer();
     await this.apiFor(server).deleteRoom(room.id);
     this.visibleRooms = this.visibleRooms.filter((candidate) => candidate.id !== room.id);
-    delete this.settings.mountedRooms[room.id];
-    delete this.settings.roomMountPaths[room.id];
+    this.roomMountController.dropRoomTracking(room.id);
     await this.saveSettings();
     this.renderOpenRoomsViews();
     new Notice(`Deleted room ${room.name}`);
@@ -1318,13 +1317,11 @@ export default class VaultRoomsPlugin extends Plugin {
     }
     // Otherwise these mountedRooms/roomMountPaths entries would sit around forever, tagged to a
     // serverId that no longer matches anything in settings.servers - permanently un-syncable and
-    // never surfaced anywhere. Local files are left alone (same as unmounting); only the tracking
-    // entries are removed.
+    // never surfaced anywhere. Keep the folder history with the local files.
     for (const [roomId, roomState] of Object.entries(this.settings.mountedRooms)) {
       if (roomState.serverId === server.id) {
         this.stopWatchingRoom(roomId);
-        delete this.settings.mountedRooms[roomId];
-        delete this.settings.roomMountPaths[roomId];
+        this.roomMountController.dropRoomTracking(roomId);
       }
     }
     if (isActive) {

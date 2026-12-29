@@ -11,7 +11,6 @@ import {
   isJournalPathProtected,
   isMountedPathBlocked,
   mountedPath,
-  mountPathForRoom,
   isRoomBlockedFileType,
   shouldDeferPendingCrdtText,
   updatePathCollisionKeys,
@@ -98,11 +97,16 @@ export class RoomMountController {
       new Notice(`"${room.name}" is a single-file room, which is no longer supported - recreate it as a folder room.`);
       return;
     }
-    await this.avoidFilesOfGoneRoom(room);
     const server = this.deps.requireActiveServer();
     const settings = this.deps.settings;
-    const mountPath = this.roomMountPathFor(room);
+    const configured = this.roomMountPathFor(room);
     const mounted = settings.mountedRooms[room.id];
+    const previousFolder = !mounted && !settings.roomMountPaths[room.id] && room.ownerUserId !== server.userId
+      ? settings.forgottenRoomFolders?.find((entry) => entry.roomId === room.id)?.mountPath
+      : undefined;
+    const requested = previousFolder ?? configured;
+    const mountPath = await this.avoidFilesOfGoneRoom(room, requested);
+    if (mountPath === undefined || !this.isActiveServer(server.id)) return;
     const staysInPlace = mounted && !mounted.unmounted && isSameFolder(mounted.mountPath, mountPath);
     const other = this.syncedRoomsAround(room.id, mountPath).find((candidate) => {
       if (this.isOwnFolderChoice(room, mountPath, candidate)) return false;
@@ -113,6 +117,7 @@ export class RoomMountController {
         "so files would be shared in both rooms. Choose another folder, or move this one in Obsidian.");
       return;
     }
+    if (mountPath !== configured) settings.roomMountPaths[room.id] = mountPath || "/";
     const state = (settings.mountedRooms[room.id] = settings.mountedRooms[room.id] ?? {
       roomId: room.id,
       serverId: server.id,
@@ -413,23 +418,33 @@ export class RoomMountController {
    *  dropped entirely, so a later mount starts over as if the room were never mounted here. */
   async forgetRoom(roomId: string): Promise<void> {
     const room = this.deps.visibleRooms.find((candidate) => candidate.id === roomId);
+    this.deps.stopWatchingRoom(roomId);
+    this.deps.unsubscribeRoom(roomId);
+    this.deps.unbindCrdtRoom(roomId);
     this.dropRoomTracking(roomId);
+    void this.deps.disposeCrdtRoom?.(roomId);
     await this.deps.saveSettings();
     this.deps.renderOpenRoomsViews();
     new Notice(`Forgot ${room?.name ?? "room"} on this device`);
   }
 
+  /** Keep the folder association when dropping local sync tracking. */
   dropRoomTracking(roomId: string): void {
     this.mountAttempts.delete(roomId);
-    this.deps.stopWatchingRoom(roomId);
-    this.deps.unsubscribeRoom(roomId);
-    this.deps.unbindCrdtRoom(roomId);
     // A transfer still in flight holds this object and checks the flag before it writes.
-    const state = this.deps.settings.mountedRooms[roomId];
-    if (state) state.unmounted = true;
-    delete this.deps.settings.mountedRooms[roomId];
-    delete this.deps.settings.roomMountPaths[roomId];
-    void this.deps.disposeCrdtRoom?.(roomId);
+    const settings = this.deps.settings;
+    const state = settings.mountedRooms[roomId];
+    if (state) {
+      state.unmounted = true;
+      const mountPath = normalizeFolderPath(state.mountPath);
+      settings.forgottenRoomFolders = [
+        { roomId, mountPath },
+        ...(settings.forgottenRoomFolders ?? []).filter((entry) =>
+          entry.roomId !== roomId || !isSameFolder(entry.mountPath, mountPath))
+      ];
+    }
+    delete settings.mountedRooms[roomId];
+    delete settings.roomMountPaths[roomId];
   }
 
   isRoomMounted(roomId: string): boolean {
@@ -569,23 +584,34 @@ export class RoomMountController {
         relativePathWithinMount(other.mountPath, mountPath) !== null));
   }
 
-  /** Mounting shares what is in the folder. Files left by a room that is gone were meant for the members of that room,
+  /** Mounting shares what is in the folder. Files left by a room that is gone or forgotten were meant for its members,
    *  so this one gets a folder of its own next to them. The owner has picked the folder to share, with what is in it. */
-  private async avoidFilesOfGoneRoom(room: RoomSummary): Promise<void> {
-    const { mountedRooms, roomMountPaths } = this.deps.settings;
-    if (room.ownerUserId === this.deps.requireActiveServer().userId) return;
-    const mountPath = this.roomMountPathFor(room);
+  private async avoidFilesOfGoneRoom(room: RoomSummary, mountPath: string): Promise<string | undefined> {
+    const { mountedRooms, forgottenRoomFolders } = this.deps.settings;
+    if (room.ownerUserId === this.deps.requireActiveServer().userId) return mountPath;
     const mounted = mountedRooms[room.id];
-    if (mounted && isSameFolder(mounted.mountPath, mountPath)) return;
-    const isUsed = Object.values(mountedRooms).some((other) =>
-      other.roomId !== room.id && this.isGone(other, room.id) && areNested(mountPath, other.mountPath));
-    if (!isUsed || (await this.deps.vaultAdapter.list(mountPath)).length === 0) return;
-    const base = mountPath || mountPathForRoom({ owner: false, mountRoot: this.deps.settings.mountRoot, mountName: room.mountName, sourcePath: "" });
+    if (mounted && isSameFolder(mounted.mountPath, mountPath)) return mountPath;
+    const previousFolders = [
+      ...(forgottenRoomFolders ?? []),
+      ...Object.values(mountedRooms).filter((other) => this.isGone(other, room.id))
+    ].filter((other) => other.roomId !== room.id && areNested(mountPath, other.mountPath));
+    if (previousFolders.length === 0 || (await this.deps.vaultAdapter.list(mountPath)).length === 0) return mountPath;
+    // If the requested folder is inside a previous room, move outside that entire room.
+    let base = mountPath;
+    for (const previous of previousFolders) {
+      const path = normalizeFolderPath(previous.mountPath);
+      if (relativePathWithinMount(base, path) !== null) base = path;
+    }
+    if (!base || this.syncedRoomsAround(room.id, base).some((other) =>
+      !isSameFolder(base, other.mountPath) && relativePathWithinMount(base, normalizeFolderPath(other.mountPath)) !== null)) {
+      new Notice(`Vault Rooms: "${room.name}" was not mounted. Choose a folder outside the previous room's files and other shared folders.`, 15000);
+      return;
+    }
     let number = 2;
-    while (await this.deps.vaultAdapter.exists(`${base} ${number}`) || this.syncedRoomsAround(room.id, `${base} ${number}`).length > 0) number += 1;
-    roomMountPaths[room.id] = `${base} ${number}`;
-    new Notice(`Vault Rooms: "${room.name}" uses the folder "${base} ${number}", because "${mountPath || "/"}" still has files of a room that was deleted ` +
-      "or that you can no longer open. Those files are not shared.", 15000);
+    while (await this.deps.vaultAdapter.exists(`${base} ${number}`) ||
+      this.syncedRoomsAround(room.id, `${base} ${number}`).length > 0) number += 1;
+    new Notice(`Vault Rooms: "${room.name}" uses the folder "${base} ${number}", because "${mountPath || "/"}" still has files from a previous room. Those files are not shared.`, 15000);
+    return `${base} ${number}`;
   }
 
   /** True for a room of this server that was deleted or that the user lost access to. It cannot sync here any more.

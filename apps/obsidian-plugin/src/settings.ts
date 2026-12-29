@@ -62,6 +62,8 @@ export type VaultRoomsSettings = {
   debounceMs: number;
   mountedRooms: Record<string, MountedRoomState>;
   roomMountPaths: Record<string, string>;
+  /** Local folder history kept after sync tracking is removed. Room IDs survive a new device login. */
+  forgottenRoomFolders?: Array<{ roomId: string; mountPath: string }>;
   server: EmbeddedServerSettings;
 };
 
@@ -227,6 +229,10 @@ export function migrateVaultRoomsSettings(
       embeddedServerConnectionId,
       mountedRooms,
       roomMountPaths: loaded?.roomMountPaths ?? DEFAULT_SETTINGS.roomMountPaths,
+      forgottenRoomFolders: Array.isArray(loaded?.forgottenRoomFolders)
+        ? loaded.forgottenRoomFolders.filter((entry) =>
+          isRecord(entry) && typeof entry.roomId === "string" && typeof entry.mountPath === "string")
+        : undefined,
       server: normalizedServer
     }
   };

@@ -127,8 +127,10 @@ Keep the folders of two rooms apart. When a move in Obsidian makes room folders 
 affected rooms before syncing the moved files. Move the folders apart, then mount the rooms again. You can mount
 overlapping folders when you own both rooms and intentionally share both folders in place.
 
-When a room is deleted, or you lose access to it, its files stay on your computer. A teammate's new room that would
-use the same folder gets one of its own next to it, such as `Room 2`, so the old files are not shared with its members.
+When you forget a room or server, delete a room, or lose access to a room, its files stay on your computer.
+If a teammate's room would mount over files from a previous room, it gets a separate folder such as `Room 2`.
+Mounting the same room again can reuse its remembered folder. Folder history starts with this update. If you
+forgot a room or server in an older version, move its leftover folder before mounting a different room there.
 
 Access can be withdrawn at four granularities, all enforced by the relay:
 
