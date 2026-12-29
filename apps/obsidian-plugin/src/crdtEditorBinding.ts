@@ -47,6 +47,8 @@ type ViewBinding = {
   /** This view's own presence facade, retained so unbinding can destroy exactly the right one. N panes
    *  share a session but each gets its own facade, mirroring the per-pane Y.UndoManager. */
   presence?: CrdtPresenceAdapter;
+  /** What the view has shown while attached, before each change. */
+  shown?: Text[];
   /** Resolves once this exact binding attempt has either applied (compartment reconfigured with a
    *  live session) or been superseded (view closed / reconciled onto a different target before the
    *  session finished opening). Lets a concurrent syncOpenViews call see "this view is already bound
@@ -96,6 +98,11 @@ export class CrdtEditorController {
    *  instance; reconfigured per-view by `syncOpenViews`. */
   extension(): Extension {
     return [this.compartment.of(DETACHED), EditorView.updateListener.of((update) => {
+      const binding = update.docChanged ? this.bound.get(update.view) : undefined;
+      if (binding?.presence) {
+        (binding.shown ??= []).push(update.startState.doc);
+        if (binding.shown.length > MAX_EARLIER_TEXTS) binding.shown.shift();
+      }
       if (update.docChanged && this.compartment.get(update.state) === DETACHED) {
         const edits = this.detachedEdits.get(update.view);
         // A view can also get another text, or another note, without a document update.
@@ -330,7 +337,7 @@ export class CrdtEditorController {
       // Destroy before releasing: the facade's own teardown decides whether this was the last pane for
       // the session and therefore whether to retract presence.
       existing.presence?.destroy();
-      this.releaseEditorBinding(view, existing.target);
+      this.releaseEditorBinding(view, existing.target, undefined, existing.shown);
     }
     view.dispatch({ effects: this.compartment.reconfigure(DETACHED) });
   }
@@ -345,13 +352,14 @@ export class CrdtEditorController {
   private releaseEditorBinding(
     view: EditorView,
     target: CrdtEditorTarget,
-    sessionManager = this.deps.getSessionManager()
+    sessionManager = this.deps.getSessionManager(),
+    shown?: Text[]
   ): void {
     for (const [other, binding] of this.bound) {
       if (other !== view && sameTarget(binding.target, target)) {
         return;
       }
     }
-    sessionManager?.unbindFromEditor(target.roomId, target.relativePath);
+    sessionManager?.unbindFromEditor(target.roomId, target.relativePath, shown);
   }
 }

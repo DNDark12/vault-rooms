@@ -220,7 +220,8 @@ export class ObsidianVaultAdapter implements VaultAdapter {
   onChange(cb: (event: VaultChangeEvent) => void): () => void {
     const vault = this.app.vault;
     const refs = [
-      vault.on("create", (file) => cb({ type: "create", path: file.path })),
+      // A new folder has nothing to share until there is a file in it.
+      vault.on("create", (file) => { if (!isFolder(file)) cb({ type: "create", path: file.path }); }),
       vault.on("modify", (file) => cb({ type: "modify", path: file.path })),
       vault.on("delete", (file) => cb({ type: "delete", path: file.path })),
       // A renamed folder is reported first, then everything inside it, each with its own old and new path. The

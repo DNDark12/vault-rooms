@@ -89,7 +89,8 @@ per-path ACL checks.
   same transaction as the mutation, so a retry after a lost acknowledgement returns the recorded result instead of
   mutating or broadcasting again. Replay re-runs the full ACL check every time, so access revoked while a device
   was offline rejects the pending change rather than honouring it. A receipt is only ever returned to the device
-  that created it. Replay requires the relay to advertise support; an older relay leaves the journal untouched
+  that created it. If the file of a queued operation is gone, the operation is dropped, and the shared note is downloaded
+  again. Replay requires the relay to advertise support; an older relay leaves the journal untouched
   rather than accepting an unsafe retry. A room policy that blocks a previously attempted operation pauses
   that operation and its dependent paths until the policy allows replay. Deletes following an acknowledgement
   require the same device, receipt, file ID, epoch, path and current version. When the relay cannot prove which

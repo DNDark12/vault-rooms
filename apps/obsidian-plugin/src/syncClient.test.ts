@@ -2,7 +2,7 @@ import { canonicalBase64Sha256 } from "@vault-rooms/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { isTerminalSyncError, RoomPushCoordinator } from "./pushCoordinator.js";
 import { FakeBinaryRelay } from "../test/fakeBinaryRelay.js";
-import { canonicalPathForConflictCopy, createConflictCopyPath, documentFollowsFile, isConflictCopyPath, isNewLocalNote, isRoomBlockedFileType, isRoomListedFileType, markDocumentSaved, mountPathForRoom, originalOfConflictCopy, pullRemoteFile, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type RemoteFileContent, type VaultAdapter } from "./syncClient.js";
+import { canonicalPathForConflictCopy, createConflictCopyPath, documentFollowsFile, isConflictCopyPath, isNewLocalNote, isRoomBlockedFileType, isRoomListedFileType, markDocumentSaved, markTextShared, mountPathForRoom, originalOfConflictCopy, pullRemoteFile, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, resolveRoomMountPath, VaultSyncEngine, type MountedRoomState, type RelayFileApi, type RemoteFileContent, type VaultAdapter } from "./syncClient.js";
 
 class FakeVaultAdapter implements VaultAdapter {
   files = new Map<string, string>();
@@ -202,7 +202,7 @@ describe("plugin sync core", () => {
     await vault.write("Room/note.md", "one\n");
     await engine.reconcileLocalEdits(room);
     expect(room.pendingCrdtTextPaths).toBeUndefined();
-    markDocumentSaved(room.files["note.md"]);
+    markDocumentSaved(room, "note.md");
     await engine.reconcileLocalEdits(room);
     expect(room.pendingCrdtTextPaths).toEqual(["note.md"]);
   });
@@ -216,8 +216,8 @@ describe("plugin sync core", () => {
     };
     await vault.write("Room/note.md", "one\n");
     expect(documentFollowsFile(room.files["note.md"])).toBe(false);
-    expect(markDocumentSaved(room.files["note.md"])).toBe(true);
-    expect(markDocumentSaved(room.files["note.md"])).toBe(false);
+    expect(markDocumentSaved(room, "note.md")).toBe(true);
+    expect(markDocumentSaved(room, "note.md")).toBe(false);
     expect(documentFollowsFile(room.files["note.md"])).toBe(true);
     // Versions without this field copy it along when they update the hash.
     expect(documentFollowsFile({ ...room.files["note.md"]!, localSha256: await VaultSyncEngine.sha256("two\n") })).toBe(false);
@@ -843,8 +843,7 @@ describe("isNewLocalNote", () => {
   it.each([
     ["nothing is shared there", undefined, true],
     ["a shared note is there", shared, false],
-    // Before the delete is sent, the file coming back is an edit of the same note.
-    ["its delete was not sent", { ...shared, localDeleted: true }, false],
+    ["its delete was not sent", { ...shared, localDeleted: true }, true],
     ["its delete was sent and not answered", { ...shared, localDeleted: true, deleteSent: true as const }, true]
   ])("tells a new file from an edit of the note when %s", (_when, tracked, isNew) => {
     const room: MountedRoomState = { roomId: "room_1", mountPath: "Notes", crdtEnabled: true, files: tracked ? { "note.md": tracked } : {} };
@@ -1729,5 +1728,23 @@ describe("names of conflict copies", () => {
     const copy = await createConflictCopyPath(new FakeVaultAdapter(), "Room/photo.png", "B", now());
     expect(copy.startsWith("Room/photo (conflict B ")).toBe(true);
     expect(originalOfConflictCopy(copy, [])).toBe("Room/photo.png");
+  });
+});
+
+describe("a delete of a live note that waits to be sent", () => {
+  it.each([
+    ["the text it had when it was deleted", "last", false],
+    ["the text the relay had before that", "shared", false],
+    ["a text that a teammate wrote since", "theirs", true]
+  ])("is dropped only for a teammate's text (%s)", (_which, sha256, dropped) => {
+    const file = { serverVersion: 1, serverSha256: "empty", localSha256: "empty", dirty: false, documentFileSha256: "saved" };
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", files: { "Plan.md": file } };
+    markTextShared(room, "plan.md", "shared");
+    // Typed since, and perhaps sent.
+    markTextShared(room, "Plan.md", "last", false, true);
+    room.files["Plan.md"] = { ...room.files["Plan.md"]!, localDeleted: true };
+    const engine = new VaultSyncEngine(new FakeVaultAdapter(), new FakeApi());
+    expect(engine.withdrawOutdatedDelete(room, { relativePath: "Plan.md", version: 2, sha256, deleted: false })).toBe(dropped);
+    expect("Plan.md" in room.files).toBe(!dropped);
   });
 });

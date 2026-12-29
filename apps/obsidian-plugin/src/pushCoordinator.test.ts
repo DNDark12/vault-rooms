@@ -809,4 +809,97 @@ describe("portable push coordination", () => {
     expect(room.files).toEqual({ "Note.md": state });
     coordinator.dispose();
   });
+
+  describe("after a failure that may pass by itself", () => {
+    function retrying(room: MountedRoomState, api: FakeApi, vault: FakeVaultAdapter) {
+      const timers: Array<{ run: () => void; ms: number }> = [];
+      const errors: unknown[] = [];
+      let connected = true;
+      const onRetry = vi.fn();
+      const coordinator = new RoomPushCoordinator({ room, syncEngine: new VaultSyncEngine(vault, api), deviceName: "device",
+        onPersist: () => undefined, onError: (_path, error) => errors.push(error), debounceMs: 1, isStillMounted: () => true,
+        isConnected: () => connected, onRetry,
+        schedule: (run, ms) => { if (ms < 1_000) return setTimeout(run, ms) as unknown as number; return timers.push({ run, ms }); },
+        cancel: (id) => clearTimeout(id) });
+      return { coordinator, timers, errors, onRetry, disconnect: () => { connected = false; } };
+    }
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
+    const refused = () => Object.assign(new Error("net::ERR_CONNECTION_REFUSED"), { code: "ECONNREFUSED" });
+
+    async function setUp() {
+      const room = createRoom(), api = new FakeApi(), vault = new FakeVaultAdapter();
+      room.files["board.canvas"] = { serverVersion: 1, serverSha256: "old", localSha256: "old", dirty: false };
+      await vault.write(`${room.mountPath}/board.canvas`, "edit");
+      return { room, api, ...retrying(room, api, vault) };
+    }
+
+    it("sends the file again, waits longer each time and reports the failure once", async () => {
+      const { room, api, coordinator, timers, errors, onRetry } = await setUp();
+      api.nextWriteError = refused();
+      coordinator.handleLocalChange("modify", "board.canvas");
+      await pause();
+      expect(timers.map(({ ms }) => ms)).toEqual([5_000]);
+      api.nextWriteError = refused();
+      timers[0]!.run();
+      await pause();
+      expect(timers.map(({ ms }) => ms)).toEqual([5_000, 10_000]);
+      expect(errors).toHaveLength(1);
+      timers[1]!.run();
+      await pause();
+      expect(api.writes).toHaveLength(3);
+      expect(onRetry).toHaveBeenCalledTimes(2);
+      expect(room.files["board.canvas"]).toMatchObject({ serverVersion: 2, dirty: false });
+      expect(timers).toHaveLength(2);
+      coordinator.dispose();
+    });
+
+    it("leaves it to the next connection when there is none", async () => {
+      const { api, coordinator, timers, disconnect } = await setUp();
+      api.nextWriteError = refused();
+      coordinator.handleLocalChange("modify", "board.canvas");
+      await pause();
+      disconnect();
+      timers[0]!.run();
+      await pause();
+      expect(api.writes).toHaveLength(1);
+      coordinator.dispose();
+    });
+
+    it("gives up after a while and starts anew with the next connection", async () => {
+      const { coordinator, timers } = await setUp();
+      for (let attempt = 0; attempt < 8; attempt++) {
+        coordinator.retryLater();
+        timers[attempt]?.run();
+      }
+      expect(timers).toHaveLength(6);
+      coordinator.retryPending({ beforeSnapshot: true });
+      coordinator.retryLater();
+      expect(timers.map(({ ms }) => ms)).toEqual([5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 5_000]);
+      coordinator.dispose();
+    });
+
+    it("does not try again what the relay refused", async () => {
+      const { api, coordinator, timers, errors } = await setUp();
+      api.nextWriteError = Object.assign(new Error("No."), { code: "PERMISSION_DENIED" });
+      coordinator.handleLocalChange("modify", "board.canvas");
+      await pause();
+      expect(timers).toEqual([]);
+      expect(errors).toHaveLength(1);
+      coordinator.dispose();
+    });
+  });
+
+  it("leaves deletes to the snapshot when the connection is back", async () => {
+    const room = createRoom(), api = new FakeApi();
+    room.files["gone.canvas"] = { serverVersion: 1, serverSha256: "old", localSha256: "old", dirty: true, localDeleted: true };
+    const coordinator = new RoomPushCoordinator({ room, syncEngine: new VaultSyncEngine(new FakeVaultAdapter(), api), deviceName: "device",
+      onPersist: () => undefined, onError: () => undefined, debounceMs: 1, isStillMounted: () => true });
+    coordinator.retryPending({ beforeSnapshot: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.deletes).toEqual([]);
+    coordinator.retryPending();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.deletes).toHaveLength(1);
+    coordinator.dispose();
+  });
 });

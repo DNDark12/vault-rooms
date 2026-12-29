@@ -1215,7 +1215,7 @@ describe("RoomSyncSocket.reconcileSnapshot", () => {
     expect(onRoomSnapshotApplied).toHaveBeenCalledWith("room_1", true, [expect.objectContaining({ relativePath: "Offline.md" })]);
   });
 
-  it("does not resurrect a remote change over a path with a pending local delete (offline delete, teammate edit, reconnect)", async () => {
+  it("leaves an offline delete to be sent while the shared file is what this device had", async () => {
     const vault = new FakeVaultAdapter();
     const api = new FakeApi();
     const engine = new VaultSyncEngine(vault, api);
@@ -1239,18 +1239,16 @@ describe("RoomSyncSocket.reconcileSnapshot", () => {
     };
     const socket = new RoomSyncSocket(createServer(), deps);
 
-    // Teammate's edit landed on the server as v6 while this device was offline; reconnecting
-    // delivers a room_snapshot reflecting that.
+    // Reconnecting delivers a room_snapshot with the version that was deleted here.
     await (socket as unknown as { handleMessage: (raw: string) => Promise<void> }).handleMessage(
       JSON.stringify({
         type: "room_snapshot",
         requestId: "req_1",
         roomId: "room_1",
-        files: [{ relativePath: "Board.md", version: 6, sha256: "server-6", deleted: false }]
+        files: [{ relativePath: "Board.md", version: 6, sha256: "server-5", deleted: false }]
       })
     );
 
-    // The pending local delete must not be silently overwritten by the teammate's remote content.
     expect(await vault.exists("Vault Rooms/demo/Projects Demo/Board.md")).toBe(false);
     expect(room.files["Board.md"]?.localDeleted).toBe(true);
     expect(applied).toBe(false);

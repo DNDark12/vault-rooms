@@ -269,15 +269,14 @@ describe("a room where the owner's version always wins", () => {
 });
 
 describe("an edit that is undone before it is sent", () => {
-  it.each(["an edit", "a delete"])("does not keep back what the file list had for the file (%s)", async (kind) => {
+  it("does not keep back what the file list had for the file", async () => {
     const world = await outdatedWorld();
     const { ws, room } = world;
-    Object.assign(room.files["a.png"]!, kind === "an edit" ? { dirty: true } : { localDeleted: true });
+    room.files["a.png"]!.dirty = true;
     ws.receive(world.snapshot());
     await vi.waitFor(() => expect(room.files["b.png"]?.serverVersion).toBe(2));
     expect(room.files["a.png"]?.serverVersion).toBe(1);
     answerSubscriptions(world, ws);
-    room.files["a.png"] = { ...room.files["a.png"]!, dirty: true, localDeleted: false };
     await undoEdit(world);
     await vi.waitFor(() => expect(world.disk()["Room/a.png"]).toEqual([...V2]));
   });
@@ -288,10 +287,35 @@ describe("an edit that is undone before it is sent", () => {
     room.files["a.png"]!.dirty = true;
     relay.files.get("a.png")!.deleted = true;
     ws.receive(world.snapshot());
-    await vi.waitFor(() => expect(room.files["b.png"]?.serverVersion).toBe(2));
-    answerSubscriptions(world, ws);
-    await undoEdit(world);
     await vi.waitFor(() => expect(world.disk()).toEqual({ "Room/b.png": [...V2] }));
+  });
+});
+
+describe("a file that a teammate changed or deleted while this device was offline", () => {
+  it("comes back with the teammate's version when it was deleted here", async () => {
+    const onDeleteWithdrawn = vi.fn();
+    const world = await outdatedWorld({ deps: { onDeleteWithdrawn } });
+    const { ws, vault, room } = world;
+    vault.files.delete("Room/a.png");
+    room.files["a.png"]!.localDeleted = true;
+    ws.receive(world.snapshot());
+    await vi.waitFor(() => expect(world.disk()).toEqual({ "Room/a.png": [...V2], "Room/b.png": [...V2] }));
+    expect(room.files["a.png"]).toMatchObject({ serverVersion: 2, dirty: false });
+    expect(room.files["a.png"]?.localDeleted).toBeUndefined();
+    expect(onDeleteWithdrawn).toHaveBeenCalledExactlyOnceWith(room.roomId, "a.png");
+  });
+
+  it("is kept as a conflict copy when it was edited here and deleted there", async () => {
+    const world = await outdatedWorld();
+    const { ws, relay, vault, room } = world;
+    vault.files.set("Room/a.png", OWN);
+    room.files["a.png"]!.dirty = true;
+    relay.files.get("a.png")!.deleted = true;
+    ws.receive(world.snapshot());
+    await vi.waitFor(() => expect(world.disk()["Room/b.png"]).toEqual([...V2]));
+    const { "Room/b.png": _other, ...rest } = world.disk();
+    expect(Object.keys(rest)).toEqual([expect.stringMatching(/^Room\/a \(conflict .*\)\.png$/)]);
+    expect(Object.values(rest)).toEqual([[...OWN]]);
   });
 });
 

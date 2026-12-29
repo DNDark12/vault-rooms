@@ -85,6 +85,10 @@ export type MountedFileState = {
   /** Hash of the last file text that the saved document is known to include. A file that still matches it holds no
    *  edit, even when the document has moved on since. A whole-file write starts the tracking anew without it. */
   documentFileSha256?: string;
+  /** Hash of the last version announced by the relay while this device had the note's document open and up to date. */
+  seenSha256?: string;
+  /** Hash of the last text of the note's document that the relay had been sent, before what was typed here since. */
+  sharedSha256?: string;
   /** The Yjs client id that this device last typed in the note as. Text of it on the relay was typed here. */
   typedAs?: number;
   dirty: boolean;
@@ -165,15 +169,35 @@ export function markTyped(state: MountedFileState | undefined, clientId: number)
 
 /** Call when a live note's synced document was saved, with the hash of the last file text it includes, if known.
  *  Returns true when the tracking changed. */
-export function markDocumentSaved(state: MountedFileState | undefined, fileSha256?: string): boolean {
+export function markDocumentSaved(room: MountedRoomState, relativePath: string, fileSha256?: string): boolean {
+  const state = getMountedFileEntry(room, relativePath)?.[1];
   if (!state || state.serverSha256 === null) return false;
-  let changed = false;
+  const key = portablePathKey(relativePath);
+  const isUnsent = room.unsentCrdtTextPaths?.some((path) => portablePathKey(path) === key);
+  let changed = markTextShared(room, relativePath, isUnsent ? state.sharedSha256 ?? state.documentFileSha256 : fileSha256);
   if (state.localSha256 && state.documentSinceSha256 !== state.localSha256) {
     state.documentSinceSha256 = state.localSha256;
     changed = true;
   }
   if (fileSha256 && state.documentFileSha256 !== fileSha256) {
     state.documentFileSha256 = fileSha256;
+    changed = true;
+  }
+  return changed;
+}
+
+/** The relay was sent the text with this hash. When that is not certain, it only counts while no other text is known.
+ *  `isDeleted`: it is the last text of a deleted note. Returns true when the tracking changed. */
+export function markTextShared(room: MountedRoomState, relativePath: string, sha256: string | undefined, isCertain = true, isDeleted = false): boolean {
+  const state = getMountedFileEntry(room, relativePath)?.[1];
+  if (!state || !sha256) return false;
+  let changed = false;
+  if (isDeleted && state.documentFileSha256 !== sha256) {
+    state.documentFileSha256 = sha256;
+    changed = true;
+  }
+  if (state.sharedSha256 !== sha256 && (isCertain || !state.sharedSha256)) {
+    state.sharedSha256 = sha256;
     changed = true;
   }
   return changed;
@@ -207,19 +231,17 @@ export function isNoteFileAway(room: Pick<MountedRoomState, "pendingCrdtOperatio
 }
 
 /** True when a file that appears at this path is a note the room does not have yet: nothing is shared under the name,
- *  or this device has renamed or deleted the note that is, and the relay has been told but has not answered. */
+ *  or this device has renamed or deleted the note that is. */
 export function isNewLocalNote(room: MountedRoomState, relativePath: string, hasDocument: boolean): boolean {
   const tracked = getMountedFileEntry(room, relativePath)?.[1];
-  return isNoteFileAway(room, relativePath) || Boolean(tracked?.localDeleted && tracked.deleteSent) || (!tracked?.serverSha256 && !hasDocument);
+  return isNoteFileAway(room, relativePath) || Boolean(tracked?.localDeleted) || (!tracked?.serverSha256 && !hasDocument);
 }
 
-/** A file is back under the name of a note deleted on this device, before the relay was told: the note is edited, not
- *  deleted. Returns true when there was such a delete. */
-export function keepRecreatedNote(room: MountedRoomState, relativePath: string): boolean {
-  const [path, state] = getMountedFileEntry(room, relativePath) ?? [];
-  if (!path || !state?.localDeleted) return false;
-  room.files[path] = { ...state, localDeleted: false };
-  return true;
+/** True when a file that appears at this path can be a note that was deleted here and is put back, because the relay was
+ *  not told of the delete yet. */
+export function canBeRestoredNote(room: MountedRoomState, relativePath: string): boolean {
+  const tracked = getMountedFileEntry(room, relativePath)?.[1];
+  return !isNoteFileAway(room, relativePath) && Boolean(tracked?.localDeleted && !tracked.deleteSent && !tracked.renamedToRelativePath);
 }
 
 /** Portable keys of the live notes deleted on this device whose delete still has to reach the relay. */
@@ -612,6 +634,8 @@ type CrdtDiskTracking = {
   matchesBaseline(roomId: string, relativePath: string, epoch: number, text: string): Promise<boolean>;
   /** Writes text the relay may not have from an open document to its file; returns whether there was any. */
   flushUnsent?(roomId: string, relativePath: string): Promise<boolean>;
+  /** Saves what was typed in tabs of this file that are not attached to its document. */
+  saveOpenTabs?(path: string): Promise<void>;
   /** Counts changes the relay has not confirmed as unsent. */
   markUnconfirmed?(roomId: string): void;
   /** `savedEpoch`: the epoch of the retired note, for a document that was not opened since the app started. */
@@ -739,7 +763,6 @@ export class VaultSyncEngine {
     // A case-only CAS rename arrives as delete/create. Its tombstone may retain the old
     // spelling in tracking, but the recreated file must use the new server spelling on disk.
     const diskRelativePath = existingState?.serverSha256 === null ? remote.relativePath : trackedPath;
-    const path = mountedPath(room, diskRelativePath);
     if (existingState && (remote.version < existingState.serverVersion || (!allowSameVersion && remote.version === existingState.serverVersion))) {
       return;
     }
@@ -757,7 +780,7 @@ export class VaultSyncEngine {
       // relay's own text as a local edit and send it again.
       await this.crdtDisk?.retireReplacedDocument?.(room.roomId, trackedPath, existingState.fileIdentity.epoch);
     }
-    await this.applyRemoteContent(room, existingState, path, remote.relativePath, deviceName, recoveringCollision, incomingContent(remote));
+    await this.applyRemoteContent(room, existingState, diskRelativePath, remote.relativePath, deviceName, recoveringCollision, incomingContent(remote));
     room.files[trackedPath] = {
       serverVersion: remote.version,
       ...(remote.fileIdentity && { fileIdentity: remote.fileIdentity }),
@@ -787,7 +810,7 @@ export class VaultSyncEngine {
       // A former writer may now have read-only access. Keep the baseline and file until we
       // can preserve local changes with the ordinary conflict-copy logic.
       if (!room.canPushLocalEdits) return false;
-      await this.applyRemoteContent(room, baseline, mountedPath(room, oldPath), oldPath, deviceName, false);
+      await this.applyRemoteContent(room, baseline, oldPath, oldPath, deviceName, false);
     }
     delete room.releasedCrdtFiles![oldPath];
     return true;
@@ -805,15 +828,16 @@ export class VaultSyncEngine {
     if (isRoomBlockedFileType(room, remote.relativePath)) return;
     const entry = getMountedFileEntry(room, remote.relativePath);
     const trackedPath = entry?.[0] ?? remote.relativePath;
-    const path = mountedPath(room, trackedPath);
     const existingState = entry?.[1];
     if (existingState && (remote.version < existingState.serverVersion || (!allowSameVersion && remote.version === existingState.serverVersion))) {
       return;
     }
+    // Obsidian saves a tab two seconds after an edit, and would close it with the file.
+    if (room.canPushLocalEdits) await this.crdtDisk?.saveOpenTabs?.(mountedPath(room, trackedPath));
     if (room.crdtEnabled && !isPendingCrdtText(room, trackedPath) && await this.crdtDisk?.flushUnsent?.(room.roomId, trackedPath)) {
       (room.pendingCrdtTextPaths ??= []).push(trackedPath);
     }
-    await this.applyRemoteContent(room, existingState, path, remote.relativePath, deviceName, recoveringCollision);
+    await this.applyRemoteContent(room, existingState, trackedPath, remote.relativePath, deviceName, recoveringCollision);
     room.files[trackedPath] = {
       serverVersion: remote.version,
       serverSha256: null,
@@ -912,6 +936,20 @@ export class VaultSyncEngine {
     return true;
   }
 
+  /** Files that were deleted while nothing watched the room. The user may not have meant everyone's file, so it is
+   *  forgotten here and comes back with the next snapshot. Returns the names. */
+  async forgetFilesDeletedUnwatched(room: MountedRoomState): Promise<string[]> {
+    // Without its folder the room was moved or removed as a whole.
+    if (!await this.vault.exists(room.mountPath)) return [];
+    const forgotten: string[] = [];
+    for (const [relativePath, tracked] of Object.entries(room.files)) {
+      if (tracked.renamedToRelativePath || isMountedPathBlocked(room, relativePath) || isRoomBlockedFileType(room, relativePath) ||
+          isJournalPathProtected(room, relativePath) || !await this.forgetMissingFile(room, relativePath)) continue;
+      forgotten.push(relativePath);
+    }
+    return forgotten;
+  }
+
   /** A queued note whose file already equals the relay's has nothing left to send. */
   private async settleSharedText(room: MountedRoomState, path: string, state: MountedFileState, file: LiveNoteRevision): Promise<void> {
     const diskPath = mountedPath(room, path);
@@ -928,6 +966,67 @@ export class VaultSyncEngine {
     return !getMountedFileEntry(room, relativePath)?.[1]?.fileIdentity;
   }
 
+  /** Takes the delete of a note back that the relay was not told of, when its file is there again with the same text. Any
+   *  other text can be of another note with the same name. `withdrawCreate` takes the queued create of the file back, and
+   *  returns false when that is too late. Returns true when the note is kept. */
+  async keepRestoredNote(room: MountedRoomState, relativePath: string, withdrawCreate: () => boolean): Promise<boolean> {
+    const path = mountedPath(room, relativePath);
+    if (!canBeRestoredNote(room, relativePath) || !await this.vault.exists(path)) return false;
+    const sha256 = await VaultSyncEngine.sha256(await this.vault.read(path));
+    const isEmpty = sha256 === await VaultSyncEngine.sha256("");
+    const [trackedPath, state] = getMountedFileEntry(room, relativePath) ?? [];
+    if (!trackedPath || !state || !canBeRestoredNote(room, relativePath)) return false;
+    const texts = [state.documentFileSha256, state.sharedSha256].filter((text) => text !== undefined);
+    if (texts.length === 0) texts.push(state.localSha256 ?? state.serverSha256 ?? "");
+    // Every new file is empty at first, so an empty one says nothing about a note that had text.
+    if (!(isEmpty ? texts.every((text) => text === sha256) : texts.includes(sha256)) || !withdrawCreate()) return false;
+    room.files[trackedPath] = { ...state, localDeleted: false };
+    return true;
+  }
+
+  /** Drops the delete of a file that waits to be sent, when a teammate has changed the file since: the delete was not
+   *  meant for that text. The file is then downloaded like one that this device never had. */
+  withdrawOutdatedDelete(room: MountedRoomState, file: LiveNoteRevision): boolean {
+    const [path, state] = getMountedFileEntry(room, file.relativePath) ?? [];
+    if (!path || !state?.localDeleted || state.renamedToRelativePath || state.serverSha256 === null || file.deleted || !file.sha256 ||
+        isReplacedNote(state, file) || [state.serverSha256, state.localSha256, state.documentFileSha256, state.seenSha256, state.sharedSha256].includes(file.sha256)) return false;
+    forgetNote(room, path);
+    return true;
+  }
+
+  /**
+   * Call before a room becomes read-only for this user. Its files take the room's text from then on, so edits that were
+   * not shared are kept as conflict copies first. Returns the names of the edited files.
+   */
+  async keepUnsharedEdits(room: MountedRoomState, deviceName: string): Promise<string[]> {
+    const kept: string[] = [];
+    const unsent = new Set([...(room.pendingCrdtTextPaths ?? []), ...(room.unsentCrdtTextPaths ?? [])].map(portablePathKey));
+    for (const [path, state] of Object.entries(room.files)) {
+      if (state.serverSha256 === null || isMountedPathBlocked(room, path) || isJournalPathProtected(room, path)) continue;
+      if (state.localDeleted) {
+        // Not deleted for anybody else, and never will be.
+        forgetNote(room, path);
+        continue;
+      }
+      if (!state.dirty && !unsent.has(portablePathKey(path))) continue;
+      await this.crdtDisk?.flushUnsent?.(room.roomId, path);
+      const diskPath = mountedPath(room, path);
+      if (await this.vault.exists(diskPath)) {
+        const local = await this.readContent(diskPath, path);
+        if (![state.serverSha256, state.seenSha256].includes(await contentFingerprint(local))) {
+          await this.writeContent(await createConflictCopyPath(this.vault, diskPath, deviceName, this.now()), local);
+          kept.push(path);
+        }
+      }
+      if (room.files[path] !== state) continue;
+      forgetNote(room, path);
+      // Version 0: the next snapshot brings the room's text.
+      room.files[path] = { ...state, serverVersion: 0, dirty: false };
+      if (isCrdtEligiblePath(path)) await this.crdtDisk?.retireReplacedDocument?.(room.roomId, path, undefined, state.fileIdentity?.epoch);
+    }
+    return kept;
+  }
+
   /** Queues the notes whose saved document may hold unsent text. Call once no editor owns them any more. */
   async queueUnsentText(room: MountedRoomState): Promise<boolean> {
     this.crdtDisk?.markUnconfirmed?.(room.roomId);
@@ -936,8 +1035,9 @@ export class VaultSyncEngine {
     for (const relativePath of room.unsentCrdtTextPaths) {
       const [path, state] = getMountedFileEntry(room, relativePath) ?? [];
       if (isJournalPathProtected(room, relativePath)) waiting.push(relativePath);
-      else if (path && !state?.localDeleted && !isPendingCrdtText(room, path) && await this.vault.exists(mountedPath(room, path))) {
-        (room.pendingCrdtTextPaths ??= []).push(path);
+      else if (path && !state?.localDeleted && !isPendingCrdtText(room, path)) {
+        await this.crdtDisk?.flushUnsent?.(room.roomId, path);
+        if (await this.vault.exists(mountedPath(room, path)) && !isPendingCrdtText(room, path)) (room.pendingCrdtTextPaths ??= []).push(path);
       }
     }
     room.unsentCrdtTextPaths = waiting;
@@ -969,7 +1069,29 @@ export class VaultSyncEngine {
     return this.crdtDisk.matchesBaseline(room.roomId, path, state.fileIdentity.epoch, text);
   }
 
+  /** The room's folder can be moved while one of its files is written. The file is then written where it is now: put
+   *  under the old path, it would leave the older version in the room, to be sent as an edit. */
   private async applyRemoteContent(
+    room: MountedRoomState,
+    state: MountedFileState | undefined,
+    diskRelativePath: string,
+    relativePath: string,
+    deviceName: string,
+    recoveringCollision: boolean,
+    replacement?: FileContent
+  ): Promise<void> {
+    for (;;) {
+      const { mountPath } = room;
+      try {
+        await this.applyRemoteContentAt(room, state, mountedPath(room, diskRelativePath), relativePath, deviceName, recoveringCollision, replacement);
+        if (room.mountPath === mountPath) return;
+      } catch (error) {
+        if (room.mountPath === mountPath) throw error;
+      }
+    }
+  }
+
+  private async applyRemoteContentAt(
     room: MountedRoomState,
     state: MountedFileState | undefined,
     path: string,
@@ -978,7 +1100,11 @@ export class VaultSyncEngine {
     recoveringCollision: boolean,
     replacement?: FileContent
   ): Promise<void> {
-    if (recoveringCollision) return this.replaceRecoveredFile(path, deviceName, replacement);
+    const { mountPath } = room;
+    const assertInPlace = () => {
+      if (room.mountPath !== mountPath) throw new Error(`The folder of "${path}" was moved.`);
+    };
+    if (recoveringCollision) return this.replaceRecoveredFile(path, deviceName, replacement, assertInPlace);
 
     // A file with no live server baseline here never came from the relay, so the relay's version cannot
     // replace or delete it: a writer's script created while its type was blocked has no dirty flag, and its
@@ -988,29 +1114,36 @@ export class VaultSyncEngine {
     if (room.canPushLocalEdits) {
       const local = await this.vault.exists(path) ? await this.readContent(path, relativePath) : undefined;
       if (local && replacement && sameContent(local, replacement)) return;
-      let changed = localOnly || state?.dirty || isPendingCrdtText(room, relativePath);
+      const key = portablePathKey(relativePath);
+      const isUnsent = !liveMarkdown && room.unsentCrdtTextPaths?.some((candidate) => portablePathKey(candidate) === key);
+      let changed = localOnly || (state?.dirty && liveMarkdown) || isPendingCrdtText(room, relativePath) || isUnsent;
       if (!changed && local && state) {
         const hash = await contentFingerprint(local);
         changed = liveMarkdown && "text" in local
           ? !await this.matchesCrdtDiskBaseline(room, getMountedFileEntry(room, relativePath)?.[0] ?? relativePath, state, local.text, hash)
-          : Boolean(state.localSha256 && hash !== state.localSha256);
+          // A note whose live editing was switched off can have been received through its document only.
+          : hash !== state.serverSha256 && (state.dirty || ![state.localSha256, state.documentFileSha256].includes(hash));
       }
       if (changed && this.vault.recoverFile) {
-        return this.replaceRecoveredFile(path, deviceName, replacement);
+        if (!liveMarkdown && local && replacement) return this.keepBothInPlace(path, local, replacement, deviceName, assertInPlace);
+        return this.replaceRecoveredFile(path, deviceName, replacement, assertInPlace);
       }
       if (local && changed) {
-        await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), local);
+        const copy = await createConflictCopyPath(this.vault, path, deviceName, this.now());
+        assertInPlace();
+        await this.writeContent(copy, local);
       } else if (local && replacement && "text" in local && "text" in replacement && this.vault.writeTextIfUnchanged) {
         if (await this.vault.writeTextIfUnchanged(path, local.text, replacement.text)) return;
-        return this.replaceRecoveredFile(path, deviceName, replacement);
+        return this.replaceRecoveredFile(path, deviceName, replacement, assertInPlace);
       } else if (local && replacement && "bytes" in local && "bytes" in replacement && this.vault.writeBinaryIfUnchanged) {
         // Moved away instead, the old file would take the tab that shows it along.
         if (await this.vault.writeBinaryIfUnchanged(path, local.bytes, replacement.bytes)) return;
-        return this.replaceRecoveredFile(path, deviceName, replacement);
+        return this.replaceRecoveredFile(path, deviceName, replacement, assertInPlace);
       } else if (local && !replacement && liveMarkdown && this.vault.recoverFile && this.vault.trashRecoveredFile) {
         // Deletions have no conditional vault API. Compare the actual file after
         // moving it so a save immediately before the move still becomes a visible conflict copy.
         const copy = await createConflictCopyPath(this.vault, path, deviceName, this.now());
+        assertInPlace();
         await this.vault.recoverFile(path, copy);
         try {
           if (await this.vault.exists(copy) && sameContent(local, await this.readContent(copy, relativePath))) {
@@ -1024,6 +1157,7 @@ export class VaultSyncEngine {
       }
     }
     if (replacement) {
+      assertInPlace();
       await this.writeContent(path, replacement);
     } else if (await this.vault.exists(path)) {
       await this.vault.delete(path);
@@ -1042,9 +1176,32 @@ export class VaultSyncEngine {
     this.clearAppliedCrdtText(room, relativePath);
   }
 
-  private async replaceRecoveredFile(path: string, deviceName: string, replacement?: FileContent): Promise<void> {
+  /** Keeps `local` as a conflict copy and puts `replacement` in the file itself. Moved to the copy's name instead, the
+   *  file would take the tab that shows it along, and what is typed there next would stay on this computer. */
+  private async keepBothInPlace(path: string, local: FileContent, replacement: FileContent, deviceName: string, assertInPlace?: () => void): Promise<void> {
+    const { vault } = this;
+    const write = "text" in local && "text" in replacement
+      ? vault.writeTextIfUnchanged && (() => vault.writeTextIfUnchanged!(path, local.text, replacement.text))
+      : "bytes" in local && "bytes" in replacement
+        ? vault.writeBinaryIfUnchanged && (() => vault.writeBinaryIfUnchanged!(path, local.bytes, replacement.bytes)) : undefined;
+    if (!write) return this.replaceRecoveredFile(path, deviceName, replacement, assertInPlace);
+    const copy = await createConflictCopyPath(vault, path, deviceName, this.now());
+    assertInPlace?.();
+    await this.writeContent(copy, local);
+    if (await write()) return;
+    if (await vault.exists(path) && sameContent(await this.readContent(path, path), replacement)) {
+      // The same version arrived twice, as the answer to an upload and as a teammate's change. The other one kept a copy.
+      await vault.trashRecoveredFile?.(copy);
+      return;
+    }
+    // Saved again since it was read. That text is only in the file.
+    await this.replaceRecoveredFile(path, deviceName, replacement, assertInPlace);
+  }
+
+  private async replaceRecoveredFile(path: string, deviceName: string, replacement?: FileContent, assertInPlace?: () => void): Promise<void> {
     if (!this.vault.recoverFile) throw new Error("This vault adapter cannot safely recover a paused file.");
     const copyPath = await createConflictCopyPath(this.vault, path, deviceName, this.now());
+    assertInPlace?.();
     await this.vault.recoverFile(path, copyPath, replacement);
   }
 
@@ -1258,7 +1415,7 @@ export class VaultSyncEngine {
       };
     } catch (error) {
       if (isVersionConflict(error)) {
-        if (room.unmounted || room.files[trackedPath] !== current) return;
+        if (room.unmounted || room.files[trackedPath] !== current || mountedPath(room, relativePath) !== path) return;
         const { serverVersion: version, serverSha256: sha256, serverContent: content } = error;
         await this.keepBothAfterPushConflict(path, trackedPath, room, local, { relativePath, version, sha256, content }, deviceName);
         return;
@@ -1313,7 +1470,7 @@ export class VaultSyncEngine {
     if (sameContent(local, replacement)) {
       // This device's own upload, whose answer got lost, or the same file from somebody else.
     } else if (this.vault.recoverFile) {
-      await this.replaceRecoveredFile(path, deviceName, replacement);
+      await this.keepBothInPlace(path, local, replacement, deviceName);
     } else {
       await this.writeContent(await createConflictCopyPath(this.vault, path, deviceName, this.now()), local);
       await this.writeContent(path, replacement);
@@ -1446,6 +1603,8 @@ export class VaultSyncEngine {
     if (await this.vault.exists(conflictPath)) {
       await this.vault.delete(conflictPath);
     }
+    // The watcher has seen the write and sends it through the note's document. The relay takes no whole file for it.
+    if (room.crdtEnabled && room.canPushLocalEdits !== false && isCrdtEligiblePath(relativePath)) return;
     await this.pushLocalChange(room, relativePath, deviceName);
   }
 

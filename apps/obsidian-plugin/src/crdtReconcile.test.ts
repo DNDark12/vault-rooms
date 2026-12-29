@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { addsNothingTo, computeTextDiff, hasTypedLine, mergeTexts, reconcileYTextWithDiskText, textEdits, typedBy } from "./crdtReconcile.js";
+import { addsNothingTo, computeTextDiff, mergeTexts, reconcileYTextWithDiskText, textEdits, typedBy } from "./crdtReconcile.js";
 
 /** Reconstructs the target text from a diff's ops, so tests can assert correctness without
  *  depending on any particular (equally-valid) minimal edit script - only that applying the script
@@ -302,17 +302,6 @@ describe("addsNothingTo", () => {
     expect(addsNothingTo(newer, text, { typed: { newer: own } })).toBe(expected);
   });
 
-  it.each([
-    ["the whole line", "one\n- An\nB own", true],
-    ["the start of it", "one\n- An\nB ow", true],
-    ["none of it", "one\n- An", false],
-    ["only a teammate's line", "one\n- Anh", false]
-  ])("tells whether a file has something that was typed here since (%s)", (_case, text, expected) => {
-    const newer = "one\n- Anh\nB own";
-    const own = Uint8Array.from([...newer], (_letter, index) => (index >= newer.indexOf("B") ? 1 : 0));
-    expect(hasTypedLine(newer, text, "one", own)).toBe(expected);
-  });
-
   it("goes by who typed the shorter line when only that is known", () => {
     expect(addsNothingTo("- Anh", "- An", { typed: { text: new Uint8Array(4).fill(1) } })).toBe(true);
     expect(addsNothingTo("- Anh", "- An", { typed: { text: Uint8Array.from([1, 1, 0, 0]) } })).toBe(false);
@@ -323,5 +312,25 @@ describe("addsNothingTo", () => {
     expect(addsNothingTo("a", "", { base: "" })).toBe(true);
     expect(addsNothingTo("a", "", { base: "a" })).toBe(false);
     expect(addsNothingTo("", "a")).toBe(false);
+  });
+});
+
+describe("mergeTexts with a change that both texts have", () => {
+  const BASE = "# Top\nline one\n\nlast words here\nsecond last line\n";
+  it.each([
+    ["a word", BASE.replace("last words here", "last NEW words here")],
+    ["a line", BASE.replace("here\n", "here\na NEW line\n")],
+    ["a line at the end", `${BASE}a NEW line\n`]
+  ])("makes %s only once", (_what, changed) => {
+    const editor = changed.replace("# Top\n", "# Top\ntyped here\n");
+    expect(mergeTexts(BASE, changed, editor)).toBe(editor);
+    expect(mergeTexts(BASE, editor, changed)).toBe(editor);
+  });
+
+  it("keeps both lines readable when each side has replaced the same one", () => {
+    const merged = mergeTexts("# Todo\n- call Tom about the invoice\n- water plants\n",
+      "# Todo\n- send the contract to Bob\n- water plants\n", "# Todo\n- lunch with Ann at noon\n- water plants\n");
+    expect(merged).toContain("send the contract to Bob");
+    expect(merged).toContain("lunch with Ann at noon");
   });
 });

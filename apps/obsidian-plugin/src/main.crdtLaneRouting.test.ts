@@ -102,6 +102,7 @@ type WatchMountedRoomInternals = {
     recordCreate: ReturnType<typeof vi.fn>;
     recordRename: ReturnType<typeof vi.fn>;
     recordDelete: ReturnType<typeof vi.fn>;
+    deleteSettled: ReturnType<typeof vi.fn>;
     isPathProtected: ReturnType<typeof vi.fn>;
   };
   roomWatchers: Map<string, () => void>;
@@ -219,6 +220,7 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
       recordCreate,
       recordRename,
       recordDelete: vi.fn().mockResolvedValue({ handled: false, relativePath: "Board.md" }),
+      deleteSettled: vi.fn(),
       isPathProtected: vi.fn().mockReturnValue(false)
     };
     internals.roomWatchers = new Map();
@@ -484,7 +486,7 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
       requireActiveServer: internals.getActiveServer,
       apiFor: () => ({ listRooms: async () => ({ rooms: plugin.visibleRooms }) }),
       scanMountedRoomLocalCollisions: vi.fn(),
-      syncSocket: { refreshRoom }
+      syncSocket: { refreshRoom, onQueuedOperationsChanged: vi.fn() }
     });
     await plugin.refreshRooms({ notify: false });
     expect(refreshRoom).toHaveBeenCalledWith("room_1");
@@ -546,7 +548,7 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
   it("downloads the note that had the name when the file waiting for that name is deleted", async () => {
     const { internals, roomState, vaultAdapter } = setUp({ persistedCrdtEnabled: true });
     const requestSnapshot = vi.fn();
-    Object.assign(internals, { syncSocket: { requestSnapshot } });
+    Object.assign(internals, { syncSocket: { requestSnapshot, onQueuedOperationsChanged: vi.fn() } });
     internals.crdtOperationJournal.recordDelete.mockResolvedValue({ handled: false, relativePath: "Old.md", nameReleased: true });
     internals.watchMountedRoom("room_1");
     vaultAdapter.emit({ type: "delete", path: `${roomState.mountPath}/Taken.md` });

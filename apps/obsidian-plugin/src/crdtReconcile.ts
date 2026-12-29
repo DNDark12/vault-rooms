@@ -198,7 +198,53 @@ export function textEdits(oldText: string, newText: string): TextEdit[] {
     if (op === "insert") current.insert += text;
     else current.to = at += text.length;
   }
-  return edits;
+  for (let index = 0; index < edits.length; index++) {
+    edits[index] = alignEdit(oldText, edits[index]!, edits[index - 1]?.to ?? 0, edits[index + 1]?.from ?? oldText.length);
+  }
+  return joinRewritten(oldText, edits);
+}
+
+/** Joins edits of one line with only a few letters between them that are the same by chance. Kept apart, two people who
+ *  both write a line anew would get a mix of their letters. */
+function joinRewritten(oldText: string, edits: TextEdit[]): TextEdit[] {
+  const size = ({ from, to, insert }: TextEdit) => Math.max(to - from, insert.length);
+  const joined: TextEdit[] = [];
+  for (let edit of edits) {
+    for (let last = joined.at(-1); last; last = joined.at(-1)) {
+      const between = oldText.slice(last.to, edit.from);
+      const isRewritten = last.to > last.from || edit.to > edit.from;
+      if (!isRewritten || between.length > Math.min(size(last), size(edit)) || between.includes("\n")) break;
+      edit = { from: last.from, to: edit.to, insert: last.insert + between + edit.insert };
+      joined.pop();
+    }
+    joined.push(edit);
+  }
+  return joined;
+}
+
+/** Text that was only added or only deleted can often be found at several places, as with a line above one that starts the
+ *  same. Takes the place where a line starts, or else a word, so that a line belongs to one edit as a whole, and the same
+ *  change is the same edit in every text. `min` and `max` are the ends of the edits next to it. */
+function alignEdit(oldText: string, edit: TextEdit, min: number, max: number): TextEdit {
+  const length = edit.to - edit.from;
+  if (length > 0 && edit.insert !== "") return edit;
+  const changed = edit.insert || oldText.slice(edit.from, edit.to);
+  // The text from `min` to `max` in the version that has the changed piece.
+  const text = oldText.slice(min, edit.from) + changed + oldText.slice(edit.to, max);
+  let first = edit.from - min;
+  while (first > 0 && text[first - 1] === text[first + changed.length - 1]) first--;
+  let best = edit.from - min;
+  let bestRank = -1;
+  for (let at = first; at + changed.length <= text.length; at++) {
+    if (at > first && text[at - 1] !== text[at + changed.length - 1]) break;
+    const before = at > 0 ? text[at - 1]! : min > 0 ? oldText[min - 1]! : "\n";
+    const next = text[at]!;
+    // Half of an emoji cannot be stored on its own.
+    const rank = /[\ud800-\udbff]/.test(before) ? -1 : before === "\n" ? 2 : /\s/.test(before) && !/\s/.test(next) ? 1 : 0;
+    if (rank > bestRank) [best, bestRank] = [at, rank];
+  }
+  const from = min + best;
+  return { from, to: from + length, insert: edit.insert && text.slice(best, best + changed.length) };
 }
 
 /** True when the character at `index` is the first half of an emoji or the like. */
@@ -314,17 +360,6 @@ export function addsNothingTo(newer: string, text: string, { base, typed }: { ba
   if (base === undefined) return true;
   const fromBase = matchLines(newerLines, baseLines, (line, other) => line === other);
   return fromBase !== undefined && [...fromBase.indexes].every((index) => kept.indexes.has(index));
-}
-
-/** True when `text` has a line that `base` lacks and this device typed in `newer`, whole or cut short. Also when there is
- *  too much to compare. */
-export function hasTypedLine(newer: string, text: string, base: string, own: OwnTyping): boolean {
-  const known = new Set(base.split("\n")).add("");
-  const newerLines = newer.split("\n");
-  const typed = typedInLines(newerLines, own).flatMap((part, index) => (part && !known.has(newerLines[index]!) ? [{ line: newerLines[index]!, own: part }] : []));
-  const added = new Set(text.split("\n").filter((line) => !known.has(line)));
-  return typed.some(({ line }) => added.has(line)) || typed.length * added.size > MAX_DIFF_CELLS ||
-    typed.some((line) => [...added].some((other) => addsNothingTo(line.line, other, { typed: { newer: line.own } })));
 }
 
 /** `own` cut into the lines of its text. Undefined for a line in which this device typed nothing. */

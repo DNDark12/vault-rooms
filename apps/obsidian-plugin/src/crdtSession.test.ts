@@ -470,6 +470,38 @@ describe("CrdtSessionManager - first create", () => {
     expect([harness.disk.get("room_1/Old.md"), harness.disk.get("room_1/Mine.md")]).toEqual(["another\n", ""]);
   });
 
+  it("tells the last text of a deleted note, also when the relay has not confirmed it", async () => {
+    const onTextShared = vi.fn();
+    const harness = createHarness({ onTextShared });
+    harness.disk.set("room_1/Plan.md", "");
+    harness.manager.registerKnownEpoch("room_1", "Plan.md", 0);
+    const session = await harness.manager.ensureSession("room_1", "Plan.md");
+    session.ytext.insert(0, "offline\n");
+    session.unsent = true;
+    harness.manager.onDisconnected();
+    const sha256 = createHash("sha256").update("offline\n").digest("hex");
+    await vi.waitFor(() => expect(onTextShared).toHaveBeenLastCalledWith("room_1", "Plan.md", sha256, false, false));
+    await harness.manager.forgetLocalDelete("room_1", "Plan.md");
+    expect(onTextShared).toHaveBeenLastCalledWith("room_1", "Plan.md", sha256, false, true);
+  });
+
+  it("moves the file of a note that a teammate renamed while the relay may give its old name to a new note", async () => {
+    const harness = createHarness({
+      isPathProtectedByJournal: (_roomId, relativePath) => relativePath === "Untitled (B).md",
+      isPathQueued: () => false,
+      renameDiskFile: async (_roomId, oldRelativePath, newRelativePath, options) => {
+        if (options?.isCurrent?.() === false) return false;
+        harness.disk.set(`room_1/${newRelativePath}`, harness.disk.get(`room_1/${oldRelativePath}`)!);
+        harness.disk.delete(`room_1/${oldRelativePath}`);
+        return true;
+      }
+    });
+    harness.disk.set("room_1/Untitled (B).md", "text\n");
+    harness.manager.registerKnownEpoch("room_1", "Untitled (B).md", 0);
+    await ack(harness, { type: "remote_crdt_rename", roomId: "room_1", oldRelativePath: "Untitled (B).md", relativePath: "Plan.md", epoch: 0, renamedBy: { userId: "u", displayName: "A" } });
+    expect([...harness.disk]).toEqual([["room_1/Plan.md", "text\n"]]);
+  });
+
   it.each([true, false])("never opens a new note with the text of the file that has the name given to it (a free name: %s)", async (isFree) => {
     const onPathReassigned = vi.fn();
     const onSessionOpened = vi.fn();
@@ -1027,7 +1059,7 @@ describe("CrdtSessionManager - bidirectional handshake and outbound recovery", (
     const preserved: string[] = [];
     // Like the real one, it keeps the same text only once.
     const preserve = async (_roomId: string, _path: string, text: string) => { if (!preserved.includes(text)) preserved.push(text); };
-    const harness = createHarness({ preserveUncachedDiskText: preserve, preserveRecoveredText: preserve });
+    const harness = createHarness({ preserveRecoveredText: preserve });
     const relativePath = "Tool.app/Readme.md";
     harness.disk.set(`r/${relativePath}`, "held edit");
     await harness.manager.handleRoomSnapshot("r", [{ relativePath, crdtEpoch: 0 }]);

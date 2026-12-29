@@ -55,6 +55,10 @@ export type CrdtOperationJournalDeps = {
   /** Whether this device has a shared note under this name. Without this, a rename made while connected counts as one
    *  of such a note. */
   isNoteKnown?: (roomId: string, relativePath: string) => boolean;
+  /** The files that queued operations were about are gone. Forgets their tracking. */
+  onFileMissing?: (roomId: string, relativePaths: string[]) => Promise<void>;
+  /** An operation could not go on because of something on this computer, such as a file that another program holds. */
+  retryLater?: (roomId: string) => void;
   /** An offline rename waits, because nothing tells whether the note under its old name is still the renamed one. */
   onRenameHeld?: (roomId: string, operation: PendingCrdtOperation & { kind: "rename" }) => void;
   /** The renamed note is gone from the relay. Keeps its text in the file at `relativePath`, which is shared as a new
@@ -104,6 +108,8 @@ export class CrdtOperationJournal {
   private readonly awaitingIdentity = new WeakSet<PendingCrdtOperation>();
   /** The connection on which the relay acknowledged an operation that is still queued. */
   private readonly acknowledgedOn = new WeakMap<PendingCrdtOperation, object>();
+  /** See `deleteSettled`. */
+  private readonly unsettledDeletes = new Set<string>();
   /** The last error the user was told about, and the connection it happened on. */
   private readonly reportedErrors = new WeakMap<PendingCrdtOperation, { connection: object; message: string }>();
   /** Replaced whenever the connection is lost. */
@@ -133,6 +139,16 @@ export class CrdtOperationJournal {
     }
     await this.persist();
     this.scheduleReplay(roomId);
+  }
+
+  /** Takes back the create of a file that turned out to be a shared note again, unless the relay may know about it. */
+  withdrawCreate(roomId: string, relativePath: string): boolean {
+    const operations = this.deps.getRoom(roomId)?.pendingCrdtOperations ?? [];
+    const index = findLastIndex(operations, (operation) => samePath(operation.relativePath, relativePath));
+    const operation = operations[index];
+    if (operation?.kind !== "create" || operation.attemptedAt || operation.deleteAfterAck) return false;
+    operations.splice(index, 1);
+    return true;
   }
 
   async recordRename(roomId: string, oldRelativePath: string, relativePath: string): Promise<void> {
@@ -194,7 +210,13 @@ export class CrdtOperationJournal {
     for (;;) {
       const index = findLastIndex(operations.slice(0, earlier), (operation) => samePath(operation.relativePath, targetPath) && !operation.deleteAfterAck);
       if (index < 0) {
-        await this.persist();
+        this.unsettledDeletes.add(settlingKey(roomId, targetPath));
+        try {
+          await this.persist();
+        } catch (error) {
+          this.deleteSettled(roomId, targetPath);
+          throw error;
+        }
         return { handled: false, relativePath: targetPath, ...(nameReleased && { nameReleased }) };
       }
       const operation = operations[index]!;
@@ -219,9 +241,27 @@ export class CrdtOperationJournal {
     }
   }
 
+  /** Call when a delete that `recordDelete` left to the caller is marked in the note's tracking, or will not be. Until
+   *  then the name is protected: a snapshot would take the file for a missing one and download it again. */
+  deleteSettled(roomId: string, relativePath: string): void {
+    this.unsettledDeletes.delete(settlingKey(roomId, relativePath));
+  }
+
+  /** Call in the same step in which a note's tracking gets its new name. Saved without this, the answer to a rename
+   *  would be lost when the app closes, and the old name could not tell any more which note was renamed. */
+  noteRenamed(roomId: string, oldRelativePath: string, relativePath: string): void {
+    const operation = this.deps.getRoom(roomId)?.pendingCrdtOperations?.find((candidate) => candidate.kind === "rename" &&
+      candidate.attemptedAt !== undefined && candidate.acknowledgedFor === undefined && samePath(candidate.oldRelativePath, oldRelativePath));
+    // With another name than it asked for, the file has to be moved first.
+    if (!operation || operation.relativePath !== relativePath) return;
+    this.acknowledgedOn.set(operation, this.connection);
+    operation.acknowledgedFor = relativePath;
+  }
+
   isPathProtected(roomId: string, relativePath: string): boolean {
     const room = this.deps.getRoom(roomId);
-    return room !== undefined && (isJournalPathProtected(room, relativePath) || this.isPerhapsCreated(room, relativePath));
+    return room !== undefined && (isJournalPathProtected(room, relativePath) || this.unsettledDeletes.has(settlingKey(roomId, relativePath)) ||
+      this.isPerhapsCreated(room, relativePath));
   }
 
   /** True when the relay's note at this path can be the one that this device asked it to create, without hearing that
@@ -574,10 +614,7 @@ export class CrdtOperationJournal {
         const present = finalIntent.deleted || await this.deps.pathExists(roomId, finalIntent.relativePath);
         if (!isIntentCurrent(operations, operation, requestedPath, finalIntent)) continue;
         if (!present) {
-          hold(operation, Object.assign(
-            new Error(`The local file "${finalIntent.relativePath}" no longer exists, so its offline operation was not converted.`),
-            { code: "LOCAL_PATH_MISSING" }
-          ));
+          await this.dropMissing(roomId, operations, operation, finalIntent.relativePath);
           continue;
         }
 
@@ -648,6 +685,7 @@ export class CrdtOperationJournal {
             const conversionError = toError(error);
             if (stopsReplay(conversionError)) return this.deps.onReplayError(roomId, operation, conversionError);
             hold(operation, conversionError);
+            if (!(conversionError instanceof CrdtRejectedError)) this.deps.retryLater?.(roomId);
             continue;
           }
         }
@@ -679,10 +717,7 @@ export class CrdtOperationJournal {
       const present = finalIntent.deleted || await this.deps.pathExists(roomId, finalIntent.relativePath);
       if (!isIntentCurrent(operations, operation, requestedPath, finalIntent)) continue;
       if (!present) {
-        hold(operation, Object.assign(
-          new Error(`The local file "${finalIntent.relativePath}" no longer exists, so its CRDT operation was not replayed.`),
-          { code: "LOCAL_PATH_MISSING" }
-        ));
+        await this.dropMissing(roomId, operations, operation, finalIntent.relativePath);
         continue;
       }
 
@@ -735,7 +770,9 @@ export class CrdtOperationJournal {
         if (policy) continue;
         if (
           replayError instanceof CrdtRejectedError &&
-          replayError.code !== "CRDT_OPERATION_DEVICE_MISMATCH"
+          replayError.code !== "CRDT_OPERATION_DEVICE_MISMATCH" &&
+          // Not an answer of the relay: the room was unmounted or the plugin stopped while it worked on the request.
+          replayError.code !== "SESSION_INVALIDATED"
         ) {
           // A protocol rejection proves the relay did not commit this operation. It is therefore
           // safe to make the payload editable again. Give that editable payload a fresh operation
@@ -761,6 +798,7 @@ export class CrdtOperationJournal {
         }
         if (stopsReplay(replayError)) return this.deps.onReplayError(roomId, operation, replayError);
         hold(operation, replayError);
+        if (!(replayError instanceof CrdtRejectedError)) this.deps.retryLater?.(roomId);
         continue;
       }
 
@@ -808,6 +846,7 @@ export class CrdtOperationJournal {
         await this.persist();
         if (stopsReplay(followUpError)) return this.deps.onReplayError(roomId, operation, followUpError);
         hold(operation, followUpError);
+        if (!(followUpError instanceof CrdtRejectedError)) this.deps.retryLater?.(roomId);
       }
     }
   }
@@ -843,6 +882,29 @@ export class CrdtOperationJournal {
       moved.push(...moved.splice(1, 1));
     }
     operations.splice(start, index + 1 - start, ...sooner, ...moved);
+  }
+
+  /** The file of a queued operation was deleted while nothing watched it, so nothing is left to share or to move, and
+   *  its names are free again. A note that the relay has comes back from there. */
+  private async dropMissing(roomId: string, operations: PendingCrdtOperation[], operation: PendingCrdtOperation, relativePath: string): Promise<void> {
+    const paths = pathsOf(operation);
+    const isNews = operation.kind === "create" && !operation.attemptedAt;
+    let last = operation;
+    for (const follower of operations.slice(operations.indexOf(operation) + 1)) {
+      if (follower.kind !== "rename" || !samePath(follower.oldRelativePath, last.relativePath)) continue;
+      operations.splice(operations.indexOf(last), 1);
+      last = follower;
+      paths.push(follower.relativePath);
+    }
+    operations.splice(operations.indexOf(last), 1);
+    await this.persist();
+    await this.deps.onFileMissing?.(roomId, paths);
+    // The user deleted a note that nobody else has seen, which is nothing to report.
+    if (!isNews) {
+      this.deps.onReplayError(roomId, operation, Object.assign(
+        new Error(`The file "${relativePath}" is not on this computer any more. If the room has it, it comes back.`), { code: "LOCAL_PATH_MISSING" }));
+    }
+    this.deps.onNameReleased?.(roomId);
   }
 
   /** The user is told once per connection, however often the queue is replayed. */
@@ -893,6 +955,10 @@ function finalIntentForHead(operations: PendingCrdtOperation[]): { relativePath:
 }
 
 /** False once the user has renamed or deleted the file of the operation being replayed. */
+function settlingKey(roomId: string, relativePath: string): string {
+  return `${roomId}\0${portablePathKey(relativePath)}`;
+}
+
 function isIntentCurrent(
   operations: PendingCrdtOperation[],
   operation: PendingCrdtOperation,

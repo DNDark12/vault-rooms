@@ -1,7 +1,7 @@
 import { isCrdtEligiblePath, portablePathKey } from "@vault-rooms/protocol";
 import type { RenameHint } from "./fileWatcher.js";
 import { userFacingError } from "./errorMessages.js";
-import { getMountedFileEntry, isMountedPathBlocked, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, type MountedRoomState, VaultSyncEngine } from "./syncClient.js";
+import { getMountedFileEntry, isMountedPathBlocked, isRoomBlockedFileType, localPortablePathError, isConflictCopyPath, type MountedRoomState, VaultSyncEngine } from "./syncClient.js";
 import { PANEL_COPY } from "./views/panelCopy.js";
 import { pausedPathModel } from "./views/pausedPathModel.js";
 
@@ -13,6 +13,16 @@ export function isTerminalSyncError(error: unknown): boolean {
   return typeof code === "string" && TERMINAL_ERROR_CODES.has(code);
 }
 
+/** A failure of this computer or the network, and not an answer of the relay. */
+function mayPassSoon(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return (typeof code === "string" && /^E[A-Z0-9]+$/.test(code)) || error instanceof TypeError;
+}
+
+const FIRST_RETRY_MS = 5_000;
+/** The last one is about five minutes after the first failure. Later ones wait for the next connection. */
+const MAX_RETRIES = 6;
+
 export type RoomPushCoordinatorDeps = {
   room: MountedRoomState;
   syncEngine: VaultSyncEngine;
@@ -22,10 +32,16 @@ export type RoomPushCoordinatorDeps = {
   onError: (relativePath: string, error: unknown) => void;
   /** A local delete is settled: the relay has that note no more, or the user created it again. */
   onDeleted?: (relativePath: string) => void;
+  /** A new note that waited to be sent as a whole file, in a room that has live editing by now. */
+  onNewLiveNote?: (relativePath: string) => void;
   debounceMs: number;
   /** Checked before scheduling/running any push - lets the caller bail out if the room was
    *  unmounted or replaced while a debounce timer or retry was pending. */
   isStillMounted: () => boolean;
+  /** Without a connection, the next one sends everything anyway. */
+  isConnected?: () => boolean;
+  /** Runs with each new attempt after a failure that may pass by itself. */
+  onRetry?: () => void;
   schedule?: (fn: () => void, ms: number) => number;
   cancel?: (id: number) => void;
 };
@@ -44,6 +60,10 @@ export class RoomPushCoordinator {
   private readonly invalidNamesNotified = new Set<string>();
   private readonly blockedPathsNotified = new Set<string>();
   private readonly blockedFileTypesNotified = new Set<string>();
+  private retryTimer: number | undefined;
+  private retries = 0;
+  /** Paths whose failure was reported and that are tried again. */
+  private readonly retrying = new Set<string>();
   private readonly pushChains = new Map<string, Promise<void>>();
   private readonly schedule: (fn: () => void, ms: number) => number;
   private readonly cancel: (id: number) => void;
@@ -151,20 +171,29 @@ export class RoomPushCoordinator {
 
   /** Re-enqueues every file currently marked dirty or pending-delete (and not terminally failed)
    *  through the exact same debounced/serialized push machinery - call this when connectivity is
-   *  restored (e.g. the sync socket reaches "connected") instead of maintaining a second queue. */
-  retryPending(): void {
+   *  restored (e.g. the sync socket reaches "connected") instead of maintaining a second queue.
+   *  `beforeSnapshot`: leaves deletes for later. A snapshot tells whether a teammate changed the file since. */
+  retryPending({ beforeSnapshot = false } = {}): void {
     if (this.disposed || !this.deps.isStillMounted()) {
       return;
     }
+    if (beforeSnapshot) this.retries = 0;
     for (const [relativePath, state] of Object.entries(this.deps.room.files)) {
       if (state.syncError || isMountedPathBlocked(this.deps.room, relativePath)) {
         continue;
       }
-      // An older pending bundle edit may have been saved as dirty before the room enabled live editing.
-      if (state.dirty && state.serverSha256 && !state.localDeleted && !state.renamedToRelativePath &&
-        this.deps.room.crdtEnabled && isCrdtEligiblePath(relativePath) && isRoomListedFileType(this.deps.room, relativePath)) {
-        this.holdBlockedFileChange(relativePath, "modify");
-        continue;
+      if (beforeSnapshot && (state.localDeleted || state.renamedToRelativePath)) continue;
+      // Saved as dirty before the room enabled live editing. The relay takes no whole file for such a note any more.
+      if (state.dirty && !state.localDeleted && !state.renamedToRelativePath && this.deps.room.crdtEnabled && isCrdtEligiblePath(relativePath)) {
+        if (state.serverSha256) {
+          this.holdBlockedFileChange(relativePath, "modify");
+          continue;
+        }
+        if (this.deps.onNewLiveNote && !isRoomBlockedFileType(this.deps.room, relativePath)) {
+          delete this.deps.room.files[relativePath];
+          this.deps.onNewLiveNote(relativePath);
+          continue;
+        }
       }
       if (isRoomBlockedFileType(this.deps.room, relativePath)) continue;
       if (state.renamedToRelativePath) {
@@ -177,6 +206,18 @@ export class RoomPushCoordinator {
     }
   }
 
+  /** Tries again soon, for example when another program holds a file for a moment. */
+  retryLater(): void {
+    if (this.disposed || this.retryTimer !== undefined || this.retries >= MAX_RETRIES) return;
+    this.retryTimer = this.schedule(() => {
+      this.retryTimer = undefined;
+      if (this.disposed || !this.deps.isStillMounted() || this.deps.isConnected?.() === false) return;
+      this.retries += 1;
+      this.retryPending();
+      this.deps.onRetry?.();
+    }, FIRST_RETRY_MS * 2 ** this.retries);
+  }
+
   /** Cancels all pending debounce timers - call on unmount/dispose so nothing fires after teardown. */
   dispose(): void {
     this.disposed = true;
@@ -184,6 +225,7 @@ export class RoomPushCoordinator {
       this.cancel(timer);
     }
     this.pendingTimers.clear();
+    if (this.retryTimer !== undefined) this.cancel(this.retryTimer);
   }
 
   private handleLocalEdit(relativePath: string): void {
@@ -291,6 +333,7 @@ export class RoomPushCoordinator {
         return push();
       })
       .then(() => {
+        if (this.retrying.delete(key)) this.retries = 0;
         if (!this.disposed && this.deps.isStillMounted()) {
           this.deps.onPersist();
         }
@@ -317,7 +360,15 @@ export class RoomPushCoordinator {
           }
           this.deps.onPersist();
         }
-        this.deps.onError(relativePath, error);
+        const again = mayPassSoon(error);
+        const reported = again && this.retrying.has(key);
+        if (again) {
+          this.retrying.add(key);
+          this.retryLater();
+        } else {
+          this.retrying.delete(key);
+        }
+        if (!reported) this.deps.onError(relativePath, error);
       })
       .finally(() => {
         if (this.pushChains.get(key) === next) this.pushChains.delete(key);

@@ -161,6 +161,19 @@ Two things soften that for files which autosave constantly (a drawing plugin can
 edits to one file are coalesced into a single push, and a room can be set to **Owner's version always wins**
 instead of keeping both. The owner's edit then also wins over a teammate's version that arrives while it is being sent.
 
+**Deleting while offline.** If a teammate changed the file after you lost the connection, your delete is dropped: the
+file comes back with their text, with a notice. If you edited a file that a teammate deleted, your version stays as a
+conflict copy.
+
+**While Obsidian is closed.** Files that you put into a room's folder are shared at the next start. Files that you
+delete are downloaded again, with a notice. To delete a file for everyone, delete it in Obsidian.
+
+**When you may only view a room from now on**, edits that were not shared yet are kept as conflict copies, and the files
+take the room's text.
+
+An edit that could not be sent because the network failed or another program held the file is tried again by itself for
+about five minutes, and then with the next connection.
+
 A new version of a file that another program keeps locked is tried again after 1, 2, 4 seconds and so on, up to every
 17 minutes. A download that takes longer than ten seconds goes on by itself while the other files sync.
 
@@ -179,12 +192,15 @@ room. Two people typing in the same note merge deterministically instead of one 
   `*.excalidraw.md`, which stores a drawing as structured JSON inside a Markdown file - keeps using normal
   whole-file sync. Merging that JSON character by character could produce a drawing that no longer loads.
 - **Turning it on or off is non-destructive.** Existing notes are seeded from their current content; disabling
-  just returns to whole-file sync.
+  just returns to whole-file sync. Text written offline before the switch is sent in the new way.
 - **Renames move the note**, keeping its content and history - even with the note open on both devices.
 - **Creating or renaming a note while disconnected is not lost.** The intent is written to disk, survives an
   Obsidian restart, and is replayed once the connection is back - the note keeps its identity and history, and a
   dropped acknowledgement can never produce a duplicate. Replay needs the relay to be on 0.2.6 or newer; against
   an older relay the pending change stays queued and you get one notice saying the server must be upgraded.
+  Relays up to 0.3.0 cannot check which note a rename means, so a rename made offline can wait there as well.
+  For the same reason, a note that you delete after such a relay left its rename unanswered can come back; delete it again.
+- **A note deleted and made again under the same name is a new note**, unless its text is the same as before.
 - **Two people creating a note at once get two notes.** Every new Obsidian note starts with the same default
   name, so the first to reach the relay keeps it and the other is filed under a name including its creator, with
   a notice explaining why. Their text is never merged together.
@@ -192,6 +208,8 @@ room. Two people typing in the same note merge deterministically instead of one 
   so you can choose another.
 - **One change that cannot go through does not hold up the others.** A note created in a folder you may not write to,
   for example, waits and is tried again on the next connection. You are told once per connection.
+- **One change to a live note can be up to 1 MB.** A larger one, such as a new note with more text than that, stays on
+  this computer with a notice.
 - **Windows line breaks become plain ones** (`CRLF` to `LF`) in a live note when someone who may write opens it in the
   editor. Obsidian's editor counts a line break as one character, so typing would otherwise land in the wrong place.
 - **Per-keystroke merging needs the note open in your editor.** A device with the room merely mounted still
@@ -237,6 +255,8 @@ Vault Rooms never grants permission to run someone else's plugin code.
   video, Office documents, anything unlisted) syncs as binary. File and storage limits count real bytes. The bytes
   travel as they are when both the plugin and the relay support that, and as base64, which adds about 33% in
   transit, with an older one. A device predating this widening never sees a file outside the old whitelist at all.
+- A file added while Obsidian is closed, under the name of a file that was deleted from the room, is not shared until you
+  save it again in Obsidian.
 - A new version of a binary file is written over the old one, after a check that nothing changed it. A save by another
   program in the instant between that check and the write is overwritten; Obsidian offers no way to rule it out.
 - File identity uses Unicode NFC and case-insensitive keys on every platform; original spelling is retained.

@@ -430,7 +430,7 @@ describe("CRDT two-client: a rename while text is on its way", () => {
       expect([...a.conflictCopies(), ...b.conflictCopies()]).toEqual([]);
     });
 
-  it.each(["deletes", "renames", "edits"] as const)("gives a deleted note's name to another note when a teammate %s the deleted one too", { timeout: 30_000 }, async (change) => {
+  it.each(["deletes", "renames"] as const)("gives a deleted note's name to another note when a teammate %s the deleted one too", { timeout: 30_000 }, async (change) => {
     const { a: first, b } = await sharedNoteClosedOnB();
     const a = await first.restart();
     a.connect();
@@ -445,13 +445,9 @@ describe("CRDT two-client: a rename while text is on its way", () => {
     if (change === "deletes") {
       await a.deleteNote("taken.md");
       delete a.room.files["taken.md"];
-    } else if (change === "renames") {
+    } else {
       await a.vault.rename(`${MOUNT}/taken.md`, `${MOUNT}/theirs.md`);
       await a.crdt.renameSession(a.room.roomId, "taken.md", "theirs.md");
-    } else {
-      a.vault.files.set(`${MOUNT}/taken.md`, "theirs\nmore\n");
-      await a.crdt.ensureSession(a.room.roomId, "taken.md");
-      await waitFor(async () => (await a.serverTextAt("taken.md")) === "theirs\nmore\n", "relay to hold A's edit");
     }
     await settle(500);
     b.connect();
@@ -463,6 +459,35 @@ describe("CRDT two-client: a rename while text is on its way", () => {
     expect(await a.serverTextAt("taken.md")).toBe(BASE);
     expect(b.vault.files.get(`${MOUNT}/taken.md`)).toBe(BASE);
     expect(b.refusedNames).toEqual([]);
+    expect(b.pendingOperationIds()).toEqual([]);
+    expect([...a.conflictCopies(), ...b.conflictCopies()]).toEqual([]);
+  });
+
+  it("keeps a deleted note that a teammate edited, and tells that its name is taken for the note renamed to it", { timeout: 30_000 }, async () => {
+    const { a: first, b } = await sharedNoteClosedOnB();
+    const a = await first.restart();
+    a.connect();
+    await waitFor(() => a.socket.getState() === "connected", "A to reconnect");
+    await a.createNote("taken.md", "theirs\n");
+    await waitFor(() => b.vault.files.get(`${MOUNT}/taken.md`) === "theirs\n", "B to have the other note");
+    await settle(2_500);
+    b.socket.disconnect();
+    await settle(100);
+    await b.recordOfflineDelete("taken.md");
+    await b.recordOfflineRename(NOTE, "taken.md");
+    a.vault.files.set(`${MOUNT}/taken.md`, "theirs\nmore\n");
+    await a.crdt.ensureSession(a.room.roomId, "taken.md");
+    await waitFor(async () => (await a.serverTextAt("taken.md")) === "theirs\nmore\n", "relay to hold A's edit");
+    await settle(2_500);
+    b.connect();
+    await waitFor(() => b.refusedNames.length > 0, "B to hear that the name is taken");
+    expect(b.refusedNames).toEqual(["taken.md"]);
+    expect(await a.serverTextAt("taken.md")).toBe("theirs\nmore\n");
+    expect(b.vault.files.get(`${MOUNT}/taken.md`)).toBe(BASE);
+    await b.recordOfflineRename("taken.md", "mine.md");
+    await waitFor(() => a.vault.files.get(`${MOUNT}/mine.md`) === BASE, "A to receive the rename");
+    await waitFor(() => b.vault.files.get(`${MOUNT}/taken.md`) === "theirs\nmore\n", "B to get the note back");
+    expect((await a.serverPaths()).sort()).toEqual(["mine.md", "taken.md"]);
     expect(b.pendingOperationIds()).toEqual([]);
     expect([...a.conflictCopies(), ...b.conflictCopies()]).toEqual([]);
   });

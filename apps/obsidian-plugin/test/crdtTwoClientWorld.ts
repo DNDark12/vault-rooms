@@ -30,7 +30,7 @@ import { CrdtOperationJournal } from "../src/crdtOperationJournal.js";
 import { CrdtSessionManager } from "../src/crdtSession.js";
 import { migrateVaultRoomsSettings, type ServerConnection } from "../src/settings.js";
 import { RoomPushCoordinator } from "../src/pushCoordinator.js";
-import { VaultSyncEngine, documentFollowsFile, getMountedFileEntry, isNoteFileAway, markDocumentSaved, markTyped, moveNoteTracking, sharedNoteIdentity, isConflictCopyPath, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
+import { VaultSyncEngine, canBeRestoredNote, documentFollowsFile, getMountedFileEntry, isJournalPathProtected, isNoteFileAway, markDocumentSaved, markTextShared, markTyped, moveNoteTracking, sharedNoteIdentity, isConflictCopyPath, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
 import { RoomSyncSocket } from "../src/syncWsClient.js";
 
 // RoomSyncSocket's reconnect backoff uses window.setTimeout; jsdom provides window, but the relay side
@@ -348,16 +348,13 @@ export function buildDevice(input: {
       return vault.rename(`${MOUNT}/${oldRelativePath}`, `${MOUNT}/${newRelativePath}`, isCurrent);
     },
     isPathProtectedByJournal: (roomId, relativePath) => journal?.isPathProtected(roomId, relativePath) ?? false,
-    preserveUncachedDiskText: async (_roomId, relativePath, text) => {
-      if (!room.pendingCrdtTextPaths?.includes(relativePath)) return;
-      const lastShared = getMountedFileEntry(room, relativePath)?.[1].serverSha256 ?? null;
-      await syncEngine.preserveRecoveredText(room, relativePath, text, lastShared, server.deviceName);
-    },
+    isPathQueued: (_roomId, relativePath) => isJournalPathProtected(room, relativePath),
     diskBaselineHash: (_roomId, relativePath) => getMountedFileEntry(room, relativePath)?.[1]?.localSha256 ?? undefined,
     preserveRecoveredText: (_roomId, relativePath, text, expectedSha256) =>
       syncEngine.preserveRecoveredText(room, relativePath, text, expectedSha256, server.deviceName),
     documentFollowsFile: (_roomId, relativePath) => documentFollowsFile(getMountedFileEntry(room, relativePath)?.[1]),
-    onDocumentSaved: (_roomId, relativePath, fileSha256) => { markDocumentSaved(getMountedFileEntry(room, relativePath)?.[1], fileSha256); },
+    onDocumentSaved: (_roomId, relativePath, fileSha256) => { markDocumentSaved(room, relativePath, fileSha256); },
+    onTextShared: (_roomId, relativePath, sha256, isCertain, isDeleted) => { markTextShared(room, relativePath, sha256, isCertain, isDeleted); },
     documentFileHash: (_roomId, relativePath) => getMountedFileEntry(room, relativePath)?.[1]?.documentFileSha256,
     isReadOnly: () => !room.canPushLocalEdits,
     typedAs: (_roomId, relativePath) => getMountedFileEntry(room, relativePath)?.[1].typedAs,
@@ -367,7 +364,10 @@ export function buildDevice(input: {
     onAnotherNoteRenamed: (_roomId, oldRelativePath, relativePath) => { misplacedNotes.push(`${oldRelativePath} -> ${relativePath}`); },
     isNoteFileAway: (_roomId, relativePath) => isNoteFileAway(room, relativePath),
     isLocalDeletePending: (_roomId, relativePath) => getMountedFileEntry(room, relativePath)?.[1].localDeleted === true,
-    onNoteRenamed: (_roomId, oldRelativePath, relativePath) => { moveNoteTracking(room, oldRelativePath, relativePath); },
+    onNoteRenamed: (roomId, oldRelativePath, relativePath) => {
+      journal?.noteRenamed(roomId, oldRelativePath, relativePath);
+      moveNoteTracking(room, oldRelativePath, relativePath);
+    },
     requestSnapshot: (roomId) => socket.requestSnapshot(roomId),
     unidentifiedNote: (_roomId, relativePath) => syncEngine.unidentifiedNote(room, relativePath),
     onForeignNoteAdopted: (_roomId, relativePath) => clearPending(relativePath),
@@ -482,13 +482,14 @@ export function buildDevice(input: {
     room, syncEngine, deviceName: input.name, debounceMs: 200, onPersist: () => undefined,
     onError: (_relativePath, error) => {
       const code = (error as { code?: unknown }).code;
-      if (code === "CRDT_DELETE_TARGET_CHANGED") socket.refreshRoom(room.roomId);
+      if (code === "CRDT_DELETE_TARGET_CHANGED" || code === "FILE_DELETED") socket.refreshRoom(room.roomId);
       if (socket.getState() === "connected") pushErrors.push(String(code ?? error));
     },
     onDeleted: (relativePath) => {
       crdt.forgetKnownDocument(room.roomId, relativePath);
       journal.noteRemoteDelete(room.roomId, relativePath);
     },
+    onNewLiveNote: (relativePath) => void journal.recordCreate(room.roomId, relativePath).then(() => clearPending(relativePath)),
     isStillMounted: () => !room.unmounted
   });
   const controller = new CrdtEditorController({
@@ -524,6 +525,7 @@ export function buildDevice(input: {
     onAccessRevoked: () => undefined,
     onStateChange: (state) => {
       if (state !== "connected") journal.markDisconnected();
+      else coordinator.retryPending({ beforeSnapshot: true });
     },
     isCrdtPathProtected: (roomId, relativePath) => journal.isPathProtected(roomId, relativePath),
     onProtectedRemoteDelete: (roomId, relativePath, inSnapshot) => journal.noteRemoteDelete(roomId, relativePath, inSnapshot),
@@ -723,20 +725,29 @@ export function buildDevice(input: {
     },
     recordOfflineCreate: async (relativePath, text) => {
       vault.files.set(`${MOUNT}/${relativePath}`, text);
+      const canBeRestored = canBeRestoredNote(room, relativePath);
       await journal.recordCreate(room.roomId, relativePath);
+      if (!canBeRestored || !await syncEngine.keepRestoredNote(room, relativePath, () => journal.withdrawCreate(room.roomId, relativePath))) return;
+      (room.pendingCrdtTextPaths ??= []).push(relativePath);
+      socket.requestSnapshot(room.roomId);
     },
     recordOfflineRename: async (oldRelativePath, relativePath) => {
-      await vault.rename(`${MOUNT}/${oldRelativePath}`, `${MOUNT}/${relativePath}`);
+      // Obsidian reports a change in the moment it is made, so a replay never sees the file gone first.
+      const renamed = vault.rename(`${MOUNT}/${oldRelativePath}`, `${MOUNT}/${relativePath}`);
       await journal.recordRename(room.roomId, oldRelativePath, relativePath);
+      await renamed;
       clearPending(oldRelativePath);
     },
     recordOfflineDelete: async (relativePath) => {
-      await vault.delete(`${MOUNT}/${relativePath}`);
+      const deleted = vault.delete(`${MOUNT}/${relativePath}`);
       const disposition = await journal.recordDelete(room.roomId, relativePath);
+      await deleted;
       clearPending(relativePath);
       if (disposition.handled) return;
       await crdt.forgetLocalDelete(room.roomId, disposition.relativePath);
       coordinator.handleLocalChange("delete", disposition.relativePath);
+      journal.deleteSettled(room.roomId, disposition.relativePath);
+      socket.onQueuedOperationsChanged();
       if (disposition.nameReleased) socket.requestSnapshot(room.roomId);
     },
     recordOfflineModify: (relativePath) => {

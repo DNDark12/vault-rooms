@@ -5,7 +5,7 @@ import { BASE, MOUNT, NOTE, settle, sharedNote, sharedNoteClosedOnB, typeOffline
 type Message = { type: string; relativePath?: string };
 type Deps = {
   send: (message: Message) => boolean | void;
-  preserveUncachedDiskText: (...args: unknown[]) => Promise<void>;
+  readDiskText: (roomId: string, relativePath: string) => Promise<string | null>;
   writeDiskText: (...args: unknown[]) => Promise<unknown>;
   writeDiskTextIfUnchanged: (...args: unknown[]) => Promise<unknown>;
   docStore: { adapter: { rename: (from: string, to: string) => Promise<void> } };
@@ -90,12 +90,13 @@ describe("CRDT two-client: the file and the document of a note are not at the sa
           return true;
         };
       } else {
-        const preserve = deps.preserveUncachedDiskText;
-        deps.preserveUncachedDiskText = async (...args) => {
-          await preserve(...args);
-          if (held) return;
+        const read = deps.readDiskText;
+        deps.readDiskText = async (roomId, path) => {
+          const text = await read(roomId, path);
+          if (held || path !== "fresh.md") return text;
           held = true;
           await released;
+          return text;
         };
       }
       (await a.crdt.ensureSession(a.room.roomId, "fresh.md")).ytext.insert(0, "A typed\n");

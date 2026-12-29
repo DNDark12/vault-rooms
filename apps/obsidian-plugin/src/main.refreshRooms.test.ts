@@ -93,11 +93,15 @@ describe("VaultRoomsPlugin.refreshRooms", () => {
     internals.apiFor = () => api as unknown as RelayApiClient;
     internals.saveSettings = saveSettings;
     internals.renderOpenRoomsViews = vi.fn();
+    const retryPending = vi.fn();
+    Object.assign(plugin, { roomCoordinators: new Map([["room_1", { retryPending }]]) });
 
     await plugin.refreshRooms({ notify: false });
 
     expect(settings.mountedRooms.room_1?.crdtEnabled).toBe(true);
     expect(saveSettings).toHaveBeenCalledOnce();
+    // What waited to be sent as whole files now goes through live editing.
+    expect(retryPending).toHaveBeenCalledOnce();
   });
 
   it("[third-hardware-testing-round item 1] mirrors each visible room's sync:push-derived canPushLocalEdits flag onto its persisted MountedRoomState and saves settings", async () => {

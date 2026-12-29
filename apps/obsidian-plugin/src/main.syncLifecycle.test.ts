@@ -238,6 +238,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     plugin.settings.mountedRooms.r = { roomId: "r", serverId: active.id, mountPath: "Shared", files: {} };
     const list = vi.fn().mockResolvedValue(["Shared/Board.md", "Shared/board.md"]);
     internals.vaultAdapter = { list };
+    Object.assign(internals.vaultAdapter, { exists: vi.fn().mockResolvedValue(true) });
     const order: string[] = [];
     list.mockImplementation(async () => { order.push("scan"); return ["Shared/Board.md", "Shared/board.md"]; });
     internals.handleActiveEditorChanged = vi.fn(() => order.push("bind"));

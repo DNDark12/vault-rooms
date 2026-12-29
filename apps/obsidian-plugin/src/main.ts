@@ -41,7 +41,7 @@ import { InviteMemberModal } from "./modals/InviteMemberModal.js";
 import { JoinTeamModal } from "./modals/JoinTeamModal.js";
 import { RoomSettingsModal } from "./modals/RoomSettingsModal.js";
 import { SetupTeamModal } from "./modals/SetupTeamModal.js";
-import { collisionRecoveryPaths, documentFollowsFile, getMountedFileEntry, isMountedPathBlocked, isNewLocalNote, isNoteFileAway, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, keepRecreatedNote, markDocumentSaved, markTyped, moveNoteTracking, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, sharedNoteIdentity, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation, type RelayDeleteSupport } from "./syncClient.js";
+import { canBeRestoredNote, collisionRecoveryPaths, documentFollowsFile, getMountedFileEntry, isJournalPathProtected, isMountedPathBlocked, isNewLocalNote, isNoteFileAway, isRoomBlockedFileType, isRoomListedFileType, localPortablePathError, isConflictCopyPath, markDocumentSaved, markTextShared, markTyped, moveNoteTracking, mountedPath, resolveCanPushLocalEdits, resolveRoomCrdtEnabled, sharedNoteIdentity, VaultSyncEngine, type MountedRoomState, type PendingCrdtOperation, type RelayDeleteSupport } from "./syncClient.js";
 import { RoomPushCoordinator } from "./pushCoordinator.js";
 import { pausedPathModel, type PausedPathGroup } from "./views/pausedPathModel.js";
 import { RoomSyncSocket, type SyncConnectionState } from "./syncWsClient.js";
@@ -94,6 +94,18 @@ function localCollisionState(room: MountedRoomState): string {
   return JSON.stringify([room.pathLocalCollisionKeys ?? [], room.pathCollisionPaths ?? []]);
 }
 
+type RoomChangeHandler = Parameters<typeof registerMountedRoomWatcher>[2];
+
+/** Another program can delete a file and write it again in one go. Until the delete is recorded, the new file would count
+ *  as an edit of the note that is about to go. `recording`: by portable path key. */
+function afterRecordedDelete(recording: ReadonlyMap<string, Promise<void>>, handle: RoomChangeHandler): RoomChangeHandler {
+  return (event, relativePath, renameHint) => {
+    const recorded = event.type === "delete" ? undefined : recording.get(portablePathKey(relativePath));
+    if (recorded) void recorded.then(() => handle(event, relativePath, renameHint));
+    else handle(event, relativePath, renameHint);
+  };
+}
+
 export default class VaultRoomsPlugin extends Plugin {
   settings: VaultRoomsSettings = DEFAULT_SETTINGS;
   private settingsSaveChain?: Promise<void>;
@@ -134,6 +146,10 @@ export default class VaultRoomsPlugin extends Plugin {
   private syncSocket: RoomSyncSocket | null = null;
   /** Deletes already reported as waiting for a relay upgrade, so each snapshot's retry stays quiet. */
   private deletesAwaitingRelayUpgrade?: Set<string>;
+  private refusedTextNotified?: Set<string>;
+  /** Mounted rooms that were missing from the last list of rooms. */
+  private roomsWithoutAccess?: Set<string>;
+  private readonly roomsSearchedForNewFiles = new WeakSet<MountedRoomState>();
   private syncState: SyncConnectionState = "offline";
   private syncConnectGeneration = 0;
   private crdtRetirementFailed = false;
@@ -202,6 +218,7 @@ export default class VaultRoomsPlugin extends Plugin {
       }
       await manager.ensureSession(roomId, relativePath, { brandNewNote });
     },
+    keepUnsharedEdits: (roomId, state) => self.keepUnsharedEdits(roomId, state),
     stopWatchingRoom: (roomId) => self.stopWatchingRoom(roomId),
     watchMountedRoom: (roomId) => self.watchMountedRoom(roomId),
     subscribeRoom: (roomId) => {
@@ -303,6 +320,13 @@ export default class VaultRoomsPlugin extends Plugin {
         this.syncEngine.releaseCrdtFileTracking(room, oldRelativePath, relativePath);
       },
       onNameReleased: (roomId) => this.syncSocket?.requestSnapshot(roomId),
+      onFileMissing: async (roomId, relativePaths) => {
+        const room = this.settings.mountedRooms[roomId];
+        if (!room) return;
+        for (const relativePath of relativePaths) await this.syncEngine.forgetMissingFile(room, relativePath);
+        await this.saveSettings();
+      },
+      retryLater: (roomId) => this.roomCoordinators.get(roomId)?.retryLater(),
       convertToCas: (roomId, operation, outcome, isCurrent) => this.convertJournalOperationToCas(roomId, operation, outcome, isCurrent),
       onUnsupported: () => {
         new Notice("Vault Rooms: this server must be upgraded before offline Markdown creates or renames can replay safely.", 10000);
@@ -1405,6 +1429,7 @@ export default class VaultRoomsPlugin extends Plugin {
       return withInstalledCapabilities(this.app, fresh);
     });
     await this.persistRoomFlagsForMountedRooms();
+    this.subscribeToReturnedRooms(server.id);
     await this.scanMountedRoomLocalCollisions(server.id);
     if (options.notify ?? true) {
       new Notice(`Loaded ${this.visibleRooms.length} room(s).`);
@@ -1425,6 +1450,15 @@ export default class VaultRoomsPlugin extends Plugin {
     }
   }
 
+  /** The relay refused the subscription of a mounted room while the user had no access to it. */
+  private subscribeToReturnedRooms(serverId: string): void {
+    for (const room of Object.values(this.settings.mountedRooms)) {
+      if (!this.roomIsLiveUnder(serverId, room)) continue;
+      if (!this.visibleRooms.some(({ id }) => id === room.roomId)) (this.roomsWithoutAccess ??= new Set()).add(room.roomId);
+      else if (this.roomsWithoutAccess?.delete(room.roomId)) this.syncSocket?.refreshRoom(room.roomId);
+    }
+  }
+
   /** Persists the latest CRDT mode and push permission for startup routing. */
   private async persistRoomFlagsForMountedRooms(): Promise<void> {
     let changed = false;
@@ -1434,7 +1468,9 @@ export default class VaultRoomsPlugin extends Plugin {
       const roomState = this.settings.mountedRooms[room.id];
       if (!roomState) continue;
       if (roomState.crdtEnabled !== room.crdtEnabled) {
+        if (!room.crdtEnabled) await this.leaveLiveEditing(room.id, roomState);
         roomState.crdtEnabled = room.crdtEnabled;
+        if (room.crdtEnabled) this.roomCoordinators.get(room.id)?.retryPending({ beforeSnapshot: true });
         changed = true;
       }
       const policy = setRoomFilePolicy(roomState, Boolean(room.blockExecutables), room.blockedFileExtensions);
@@ -1443,6 +1479,7 @@ export default class VaultRoomsPlugin extends Plugin {
       if (policy === "tightened") tightenedRoomIds.push(room.id);
       const canPushLocalEdits = resolveCanPushLocalEdits(room, roomState);
       if (roomState.canPushLocalEdits !== canPushLocalEdits) {
+        if (roomState.canPushLocalEdits && !canPushLocalEdits) await this.keepUnsharedEdits(room.id, roomState);
         roomState.canPushLocalEdits = canPushLocalEdits;
         changed = true;
       }
@@ -1456,12 +1493,31 @@ export default class VaultRoomsPlugin extends Plugin {
     for (const roomId of tightenedRoomIds) this.crdtOperationJournal?.resume(roomId);
   }
 
+  /** Live editing was switched off while this device was offline. Text that only its documents have goes into the files,
+   *  and is sent with them. */
+  private async leaveLiveEditing(roomId: string, roomState: MountedRoomState): Promise<void> {
+    await this.syncEngine.queueUnsentText(roomState);
+    this.crdtEditorController.unbindRoom(roomId);
+    await this.crdtSessionManager?.disposeRoom(roomId, collisionRecoveryPaths(roomState)).catch((error) => {
+      console.error(`Vault Rooms: couldn't retire CRDT state for room ${roomId}`, error);
+    });
+  }
+
+  /** The user may only view the room from now on. Edits that were not shared are kept as copies. */
+  private async keepUnsharedEdits(roomId: string, roomState: MountedRoomState): Promise<void> {
+    const kept = await this.syncEngine.keepUnsharedEdits(roomState, this.getActiveServer()?.deviceName ?? "this device");
+    this.syncSocket?.refreshRoom(roomId);
+    if (kept.length === 0) return;
+    void this.saveSettings();
+    new Notice(`Vault Rooms: you can only view this room now. Your changes to ${kept.map((path) => `"${path}"`).join(", ")} were not shared yet and were kept as conflict copies.`, 15000);
+  }
+
   /** Pulls files hidden by the old policy and retries held writes. */
   private resumeUnblockedRoom(roomId: string): void {
     void this.crdtSessionManager?.resumeRoom(roomId).catch((error) => {
       console.error(`Vault Rooms: couldn't resume live notes in room ${roomId}`, error);
     });
-    this.roomCoordinators.get(roomId)?.retryPending();
+    this.roomCoordinators.get(roomId)?.retryPending({ beforeSnapshot: true });
     this.syncSocket?.refreshRoom(roomId);
   }
 
@@ -1715,6 +1771,34 @@ export default class VaultRoomsPlugin extends Plugin {
       return { roomId, relativePath };
     }
     return undefined;
+  }
+
+  private async saveOpenTabs(path: string): Promise<void> {
+    const key = portablePathKey(path);
+    for (const { view } of this.app.workspace.getLeavesOfType("markdown")) {
+      if (!(view instanceof MarkdownView) || !view.file || portablePathKey(view.file.path) !== key) continue;
+      const editor = getCmEditorView(view.editor);
+      // What is typed in an attached tab is in the document.
+      if (editor && this.crdtEditorController.isBound(editor)) continue;
+      await view.save();
+    }
+  }
+
+  /** Files that were added to a room's folder while nothing watched it are shared now, and once per start only: whatever
+   *  comes later is reported by the vault. */
+  private async shareFilesAddedUnwatched(roomId: string, files: RoomFileListEntry[]): Promise<void> {
+    const room = this.settings.mountedRooms[roomId];
+    if (!room || room.unmounted || !room.canPushLocalEdits || this.roomsSearchedForNewFiles.has(room)) return;
+    this.roomsSearchedForNewFiles.add(room);
+    const known = new Set([...files.map((file) => file.relativePath), ...Object.keys(room.releasedCrdtFiles ?? {})].map(portablePathKey));
+    const { paths } = await this.roomMountController.findUnsharedFiles(room, known);
+    for (const relativePath of paths) {
+      if (this.settings.mountedRooms[roomId] !== room || room.unmounted || !room.canPushLocalEdits) return;
+      const isLive = room.crdtEnabled === true && isCrdtEligiblePath(relativePath);
+      if (!isNewLocalNote(room, relativePath, isLive && (this.crdtSessionManager?.hasKnownDocument(roomId, relativePath) ?? false))) continue;
+      if (isLive) await this.crdtOperationJournal.recordCreate(roomId, relativePath);
+      else this.roomCoordinators.get(roomId)?.handleLocalChange("create", relativePath);
+    }
   }
 
   /** Reconciles CRDT bindings for every open Markdown pane. */
@@ -2159,7 +2243,19 @@ export default class VaultRoomsPlugin extends Plugin {
         if ((error as { code?: unknown } | null)?.code === "CRDT_DELETE_TARGET_CHANGED") {
           this.syncSocket?.refreshRoom(roomId);
         }
+        if ((error as { code?: unknown } | null)?.code === "FILE_DELETED") {
+          // The snapshot applies the teammate's delete and keeps this edit as a conflict copy.
+          this.syncSocket?.refreshRoom(roomId);
+          return;
+        }
+        if ((error as { code?: unknown } | null)?.code === "CRDT_WRITE_UNSUPPORTED") {
+          // Live editing was switched on meanwhile. The refreshed room sends the note that way.
+          void this.refreshRooms({ notify: false }).catch(() => undefined);
+          return;
+        }
         if ((error as { code?: unknown } | null)?.code === "DELETE_NEEDS_RELAY_UPGRADE") {
+          // Without a connection, nothing is known about the relay. The delete is sent after the next snapshot.
+          if (this.syncState !== "connected") return;
           // Retried after every room snapshot; it goes through once the relay reports guarded deletes.
           const key = `${roomId}\0${portablePathKey(relativePath)}`;
           const reported = (this.deletesAwaitingRelayUpgrade ??= new Set());
@@ -2175,13 +2271,23 @@ export default class VaultRoomsPlugin extends Plugin {
         this.crdtSessionManager?.forgetKnownDocument(roomId, relativePath);
         this.crdtOperationJournal.noteRemoteDelete(roomId, relativePath);
       },
+      onNewLiveNote: (relativePath) => {
+        // The queued create shares the note with its text.
+        void this.crdtOperationJournal.recordCreate(roomId, relativePath).then(() => this.clearPendingCrdtText(roomId, relativePath)).catch((error) => {
+          console.error(`Vault Rooms: couldn't journal CRDT create for "${relativePath}"`, error);
+        });
+      },
       debounceMs: this.settings.debounceMs,
-      isStillMounted: () => this.settings.mountedRooms[roomId] === roomState && !roomState.unmounted
+      isStillMounted: () => this.settings.mountedRooms[roomId] === roomState && !roomState.unmounted,
+      isConnected: () => this.syncState === "connected",
+      onRetry: () => this.crdtOperationJournal.resume(roomId)
     });
+    // Deletes of live notes that are being recorded.
+    const recordingDeletes = new Map<string, Promise<void>>();
     const unsubscribe = registerMountedRoomWatcher(
       this.vaultAdapter,
       roomState,
-      (event, relativePath, renameHint) => {
+      afterRecordedDelete(recordingDeletes, (event, relativePath, renameHint) => {
         if (this.settings.mountedRooms[roomId] !== roomState || roomState.unmounted) {
           return;
         }
@@ -2316,7 +2422,15 @@ export default class VaultRoomsPlugin extends Plugin {
           // write as a create before the file is tracked. Journaling it would crdt_create a second, suffixed note.
           if (changeType === "create" &&
             isNewLocalNote(roomState, relativePath, this.crdtSessionManager?.hasKnownDocument(roomId, relativePath) ?? false)) {
-            void this.crdtOperationJournal.recordCreate(roomId, relativePath).catch((error) => {
+            const canBeRestored = canBeRestoredNote(roomState, relativePath);
+            void this.crdtOperationJournal.recordCreate(roomId, relativePath).then(async () => {
+              if (!canBeRestored || !await this.syncEngine.keepRestoredNote(roomState, relativePath,
+                () => this.crdtOperationJournal.withdrawCreate(roomId, relativePath))) return;
+              // What was saved meanwhile was left to the queued create.
+              this.queuePendingCrdtText(roomId, relativePath);
+              await this.saveSettings();
+              this.syncSocket?.requestSnapshot(roomId);
+            }).catch((error) => {
               console.error(`Vault Rooms: couldn't journal CRDT create for "${relativePath}"`, error);
             });
             return;
@@ -2324,11 +2438,13 @@ export default class VaultRoomsPlugin extends Plugin {
           if (this.crdtOperationJournal.isPathProtected(roomId, relativePath)) {
             return;
           }
-          if (changeType === "create" && keepRecreatedNote(roomState, relativePath)) void this.saveSettings();
           const manager = this.crdtSessionManager;
           if (!manager?.isSessionOpen(roomId, relativePath)) {
             this.queuePendingCrdtText(roomId, relativePath);
           }
+          // Only the next snapshot tells whether a teammate has deleted or renamed the note. Opened now, it would be
+          // made again, without its text.
+          if (sharedNoteIdentity(roomState, relativePath) && !manager?.hasKnownDocument(roomId, relativePath)) return;
           // Create returned above through the durable journal. This remaining modify path is by
           // definition an existing note and adopts whatever document already holds the path.
           void manager
@@ -2354,7 +2470,10 @@ export default class VaultRoomsPlugin extends Plugin {
         // would bind its editor to the old (pre-delete) document until a round trip to the server
         // eventually notices the epoch moved on.
         if (crdtEnabled && changeType === "delete" && isCrdtEligiblePath(relativePath)) {
-          void this.crdtOperationJournal.recordDelete(roomId, relativePath).then(async (disposition) => {
+          const key = portablePathKey(relativePath);
+          let target = relativePath;
+          const recorded = this.crdtOperationJournal.recordDelete(roomId, relativePath).then(async (disposition) => {
+            if (!disposition.handled) target = disposition.relativePath;
             await this.clearPendingCrdtText(roomId, relativePath);
             if (disposition.handled) return;
             // The relay deletes a live note by name without a version check, and a move leaves no receipt that
@@ -2371,7 +2490,12 @@ export default class VaultRoomsPlugin extends Plugin {
             if (disposition.nameReleased) this.syncSocket?.requestSnapshot(roomId);
           }).catch((error) => {
             console.error(`Vault Rooms: failed to journal CRDT delete for "${relativePath}"`, error);
+          }).finally(() => {
+            this.crdtOperationJournal.deleteSettled(roomId, target);
+            this.syncSocket?.onQueuedOperationsChanged();
+            if (recordingDeletes.get(key) === recorded) recordingDeletes.delete(key);
           });
+          recordingDeletes.set(key, recorded);
           return;
         }
         // Third-hardware-testing-round item 1: a room this device can't push to has no legitimate
@@ -2383,7 +2507,7 @@ export default class VaultRoomsPlugin extends Plugin {
           return;
         }
         coordinator.handleLocalChange(changeType, relativePath, renameHint);
-      },
+      }),
       this.app.vault.configDir,
       (mountPath) => this.roomMountController.followMovedFolder(roomId, mountPath)
     );
@@ -2458,6 +2582,7 @@ export default class VaultRoomsPlugin extends Plugin {
         {
           hasDocument: (roomId, path, epoch) => this.crdtSessionManager?.hasDocument(roomId, path, epoch) ?? Promise.resolve(false),
           flushUnsent: (roomId, path) => this.crdtSessionManager?.flushUnsent(roomId, path) ?? Promise.resolve(false),
+          saveOpenTabs: (path) => this.saveOpenTabs(path),
           markUnconfirmed: (roomId) => this.crdtSessionManager?.markUnconfirmed(roomId),
           matchesBaseline: (roomId, path, epoch, text) => this.crdtSessionManager?.matchesDiskBaseline(roomId, path, epoch, text) ?? Promise.resolve(false),
           retireReplacedDocument: async (roomId, path, replacementEpoch, savedEpoch) => {
@@ -2487,12 +2612,6 @@ export default class VaultRoomsPlugin extends Plugin {
           const room = this.settings.mountedRooms[roomId];
           return !room || isMountedPathBlocked(room, relativePath) || isRoomBlockedFileType(room, relativePath);
         },
-        preserveUncachedDiskText: async (roomId, relativePath, text) => {
-          const room = this.settings.mountedRooms[roomId];
-          if (!room || !this.isCrdtTextPending(roomId, relativePath)) return;
-          const lastShared = getMountedFileEntry(room, relativePath)?.[1].serverSha256 ?? null;
-          await this.syncEngine.preserveRecoveredText(room, relativePath, text, lastShared, server.deviceName);
-        },
         preserveRecoveredText: async (roomId, relativePath, text, expectedSha256) => {
           const room = this.settings.mountedRooms[roomId];
           if (room) await this.syncEngine.preserveRecoveredText(room, relativePath, text, expectedSha256, server.deviceName);
@@ -2511,7 +2630,11 @@ export default class VaultRoomsPlugin extends Plugin {
         },
         onDocumentSaved: (roomId, relativePath, fileSha256) => {
           const room = this.settings.mountedRooms[roomId];
-          if (room && markDocumentSaved(getMountedFileEntry(room, relativePath)?.[1], fileSha256)) void this.saveSettings();
+          if (room && markDocumentSaved(room, relativePath, fileSha256)) void this.saveSettings();
+        },
+        onTextShared: (roomId, relativePath, sha256, isCertain, isDeleted) => {
+          const room = this.settings.mountedRooms[roomId];
+          if (room && markTextShared(room, relativePath, sha256, isCertain, isDeleted)) void this.saveSettings();
         },
         isReadOnly: (roomId) => {
           const room = this.settings.mountedRooms[roomId];
@@ -2541,6 +2664,7 @@ export default class VaultRoomsPlugin extends Plugin {
         },
         onNoteRenamed: (roomId, oldRelativePath, relativePath) => {
           const room = this.settings.mountedRooms[roomId];
+          this.crdtOperationJournal.noteRenamed(roomId, oldRelativePath, relativePath);
           if (room && moveNoteTracking(room, oldRelativePath, relativePath)) void this.saveSettings();
         },
         requestSnapshot: (roomId) => this.syncSocket?.requestSnapshot(roomId),
@@ -2550,7 +2674,20 @@ export default class VaultRoomsPlugin extends Plugin {
         },
         onForeignNoteAdopted: (roomId, relativePath) => this.clearPendingCrdtText(roomId, relativePath),
         onUnsentChanged: (roomId, relativePath, unsent) => this.setCrdtTextUnsent(roomId, relativePath, unsent),
+        onTextRefused: (roomId, relativePath, code, message) => {
+          const room = this.settings.mountedRooms[roomId];
+          if (room?.canPushLocalEdits === false) return void this.keepUnsharedEdits(roomId, room);
+          const key = `${roomId}\0${portablePathKey(relativePath)}\0${code}`;
+          const reported = (this.refusedTextNotified ??= new Set());
+          if (reported.has(key)) return;
+          reported.add(key);
+          new Notice(`Vault Rooms: your latest changes to "${relativePath}" are only on this computer - ${userFacingError({ code, message }, "the server rejected the change.")}`, 15000);
+        },
         isPathProtectedByJournal: (roomId, relativePath) => this.crdtOperationJournal.isPathProtected(roomId, relativePath),
+        isPathQueued: (roomId, relativePath) => {
+          const room = this.settings.mountedRooms[roomId];
+          return room !== undefined && isJournalPathProtected(room, relativePath);
+        },
         isLocalDeletePending: (roomId, relativePath) => {
           const room = this.settings.mountedRooms[roomId];
           const tracked = room ? getMountedFileEntry(room, relativePath)?.[1] : undefined;
@@ -2599,6 +2736,11 @@ export default class VaultRoomsPlugin extends Plugin {
           return false;
         });
         localTrackingChanged = await this.syncEngine.queueUnsentText(room) || changed || localTrackingChanged;
+        const deleted = await this.syncEngine.forgetFilesDeletedUnwatched(room);
+        if (deleted.length > 0) {
+          localTrackingChanged = true;
+          this.roomMountController.notifyDeletedUnwatched(room, deleted);
+        }
         if (generation !== this.syncConnectGeneration || server.id !== this.getActiveServer()?.id) return;
       }
       if (localTrackingChanged) await this.saveSettings();
@@ -2639,11 +2781,17 @@ export default class VaultRoomsPlugin extends Plugin {
       },
       isCrdtPathProtected: (roomId, relativePath) => this.crdtOperationJournal.isPathProtected(roomId, relativePath),
       onProtectedRemoteDelete: (roomId, relativePath, inSnapshot) => this.crdtOperationJournal.noteRemoteDelete(roomId, relativePath, inSnapshot),
+      onDeleteWithdrawn: (_roomId, relativePath) => {
+        new Notice(`Vault Rooms: "${relativePath}" is back. A teammate changed it after you deleted it, so it was not deleted for everyone.`, 15000);
+      },
       onRoomSnapshotApplied: (roomId, receiptsSupported, files) => {
         this.crdtOperationJournal.markSnapshotReady(roomId, receiptsSupported);
         this.roomCoordinators.get(roomId)?.retryPending();
         void this.reconcilePendingCrdtText(roomId, files, true);
         this.handleActiveEditorChanged();
+        void this.shareFilesAddedUnwatched(roomId, files).catch((error) => {
+          console.error(`Vault Rooms: couldn't look for new files in room ${roomId}`, error);
+        });
       },
       onSavedDocumentQueued: (roomId, file) => void this.reconcilePendingCrdtText(roomId, [file]),
       onStateChange: (state) => {
@@ -2658,7 +2806,7 @@ export default class VaultRoomsPlugin extends Plugin {
         if (state === "connected") {
           this.connectedServerIdsThisSession.add(server.id);
           for (const coordinator of this.roomCoordinators.values()) {
-            coordinator.retryPending();
+            coordinator.retryPending({ beforeSnapshot: true });
           }
           // Fourth-hardware-testing-round finding: visibleRooms/mountedRooms only ever refresh on
           // this device's own onLayoutReady() startup or a user-triggered action (Refresh button,

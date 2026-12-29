@@ -61,6 +61,8 @@ export type RoomSyncSocketDeps = {
   isCrdtPathProtected?: (roomId: string, relativePath: string) => boolean;
   /** A remote delete, or a rename to another name, skipped because the path is protected. Must not block. */
   onProtectedRemoteDelete?: (roomId: string, relativePath: string, inSnapshot: boolean) => void;
+  /** A file that the user deleted while offline stays, because a teammate changed it meanwhile. */
+  onDeleteWithdrawn?: (roomId: string, relativePath: string) => void;
   /** Fired after epoch registration and CAS reconciliation. Must stay synchronous/non-blocking:
    *  replay waits for later ACK frames, which this socket can only process after this handler returns. */
   onRoomSnapshotApplied?: (roomId: string, crdtOperationReceiptsSupported: boolean, files: RoomFileListEntry[]) => void;
@@ -923,6 +925,11 @@ export class RoomSyncSocket {
         tracked.fileIdentity = remote.fileIdentity;
         this.deps.onApplied();
       }
+      const seen = getMountedFileEntry(room, remote.relativePath)?.[1];
+      if (seen && !awaiting && seen.seenSha256 !== remote.sha256) {
+        seen.seenSha256 = remote.sha256;
+        this.deps.onApplied();
+      }
       await this.deps.crdt.confirmText?.(roomId, remote.relativePath, remote.sha256);
       return;
     }
@@ -1108,6 +1115,11 @@ export class RoomSyncSocket {
           await this.deps.syncEngine.preserveRecoveredLocalFile(room, file, this.server.deviceName);
           if (!isCurrent()) break;
         }
+        const isBack = !recovering && this.deps.syncEngine.withdrawOutdatedDelete?.(room, file) === true;
+        if (isBack) {
+          changed = true;
+          this.deps.onDeleteWithdrawn?.(roomId, file.relativePath);
+        }
         if (this.deps.isCrdtPathProtected?.(roomId, file.relativePath)) {
           if (!file.deleted) {
             // A waiting rename needs the identity. The versions under a name only go up, also from one note to the next.
@@ -1123,7 +1135,9 @@ export class RoomSyncSocket {
         if (!isCurrent()) break;
         if (!recovering && shouldDeferPendingCrdtText(room, file)) continue;
         const local = getMountedFileEntry(room, file.relativePath)?.[1];
-        if (!recovering && (local?.dirty || local?.localDeleted)) {
+        // The relay takes no edit of a file that was deleted, so applying the delete is what keeps the edit, as a copy.
+        const isEditOfDeleted = file.deleted && local?.dirty && !local.localDeleted && local.serverSha256 !== null && file.version > local.serverVersion;
+        if (!recovering && !isEditOfDeleted && (local?.dirty || local?.localDeleted)) {
           // A local edit or delete is pending push; let the normal push/conflict path reconcile
           // this file instead of auto-applying the remote state over it (which would otherwise
           // silently resurrect a file the user just deleted, or clobber an unpushed edit).

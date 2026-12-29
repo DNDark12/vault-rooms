@@ -10,6 +10,7 @@ import {
   completePathRecovery,
   isJournalPathProtected,
   isMountedPathBlocked,
+  mountedPath,
   isRoomBlockedFileType,
   shouldDeferPendingCrdtText,
   updatePathCollisionKeys,
@@ -37,6 +38,8 @@ export type RoomMountControllerDeps = Pick<
   getSyncEngine(): VaultSyncEngine;
   /** Opens/seeds a pre-existing local Markdown note through the CRDT lane during initial mount. */
   ensureCrdtSession(roomId: string, relativePath: string, brandNewNote: boolean): Promise<void>;
+  /** Keeps edits that were not shared as copies, when the user may only view the room from now on. */
+  keepUnsharedEdits?(roomId: string, state: MountedRoomState): Promise<void>;
   handleCrdtRoomSnapshot?: CrdtWsBridge["handleRoomSnapshot"];
   stopWatchingRoom(roomId: string): void;
   watchMountedRoom(roomId: string): void;
@@ -142,6 +145,11 @@ export class RoomMountController {
   ): Promise<void> {
     // Persist current write access before reconciling local files.
     const canPushLocalEdits = room.permissions.includes("sync:push");
+    if (!canPushLocalEdits && state.canPushLocalEdits) {
+      // Edits from before the room became read-only are found and kept while it still counts as writable.
+      await this.deps.getSyncEngine().reconcileLocalEdits(state);
+      await this.deps.keepUnsharedEdits?.(room.id, state);
+    }
     state.canPushLocalEdits = canPushLocalEdits;
     state.crdtEnabled = room.crdtEnabled;
     state.blockExecutables = Boolean(room.blockExecutables);
@@ -207,8 +215,11 @@ export class RoomMountController {
           if (recovering) completePathRecovery(state, file.relativePath);
           continue;
         }
+        // Its folder can have been deleted while the room was not mounted.
+        const isMissing = tracked !== undefined && !tracked.localDeleted && !tracked.renamedToRelativePath &&
+          !await this.deps.vaultAdapter.exists(mountedPath(state, getMountedFileEntry(state, file.relativePath)![0]));
         if (!previousCollisions.has(portablePathKey(file.relativePath)) && !pendingText.has(portablePathKey(file.relativePath)) &&
-            tracked && !tracked.dirty && tracked.serverVersion === file.version) {
+            tracked && !tracked.dirty && !isMissing && tracked.serverVersion === file.version) {
           rememberSyncedFileIdentity(tracked, file);
           continue;
         }
@@ -223,7 +234,7 @@ export class RoomMountController {
           console.warn(`Vault Rooms: "${file.relativePath}" was not downloaded while mounting ${room.name}; it will be tried again.`);
           continue;
         }
-        await syncEngine.applyRemoteChange(state, content, server.deviceName, recovering || pendingText.has(portablePathKey(file.relativePath)), recovering);
+        await syncEngine.applyRemoteChange(state, content, server.deviceName, recovering || isMissing || pendingText.has(portablePathKey(file.relativePath)), recovering);
         if (recovering) completePathRecovery(state, file.relativePath);
       } catch (error) {
         if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
@@ -248,31 +259,8 @@ export class RoomMountController {
     //
     // Never push existing local files into a read-only room.
     if (canPushLocalEdits) {
-      const localPaths = await this.deps.vaultAdapter.list(state.mountPath);
-      const configDir = this.deps.app.vault.configDir.replace(/\/+$/, "");
-      const pushablePaths: string[] = [];
-      for (const localPath of localPaths) {
-        const relativePath = relativePathWithinMount(localPath, state.mountPath);
-        if (relativePath === null || !isSyncableRelativePath(relativePath, configDir) || knownRelativePaths.has(portablePathKey(relativePath)) ||
-          pendingText.has(portablePathKey(relativePath)) || isJournalPathProtected(state, relativePath) || isMountedPathBlocked(state, relativePath)) {
-          continue;
-        }
-        if (isRoomBlockedFileType(state, relativePath)) {
-          blockedFileTypeCount += 1;
-          continue;
-        }
-        const error = localPortablePathError(relativePath);
-        if (error) {
-          const key = `${room.id}\0${relativePath}\0${error.message}`;
-          if (!this.invalidNamesNotified.has(key)) {
-            this.invalidNamesNotified.add(key);
-            if (this.deps.onInvalidLocalPath) this.deps.onInvalidLocalPath(room.id, relativePath, error);
-            else new Notice(`Vault Rooms: couldn't sync "${relativePath}" - ${error.message}`);
-          }
-          continue;
-        }
-        pushablePaths.push(relativePath);
-      }
+      const { paths: pushablePaths, blocked } = await this.findUnsharedFiles(state, knownRelativePaths);
+      blockedFileTypeCount = blocked;
       for (const [index, relativePath] of pushablePaths.entries()) {
         if (!this.canContinueMount(room.id, server.id, attempt)) break;
         try {
@@ -315,6 +303,38 @@ export class RoomMountController {
         10000
       );
     }
+  }
+
+  /** Files in the room's folder that the relay has never had. `known`: portable keys of the files it has or had. */
+  async findUnsharedFiles(state: MountedRoomState, known: ReadonlySet<string>): Promise<{ paths: string[]; blocked: number }> {
+    const localPaths = await this.deps.vaultAdapter.list(state.mountPath);
+    const configDir = this.deps.app.vault.configDir.replace(/\/+$/, "");
+    const pendingText = new Set(state.pendingCrdtTextPaths?.map(portablePathKey));
+    const paths: string[] = [];
+    let blocked = 0;
+    for (const localPath of localPaths) {
+      const relativePath = relativePathWithinMount(localPath, state.mountPath);
+      if (relativePath === null || !isSyncableRelativePath(relativePath, configDir) || known.has(portablePathKey(relativePath)) ||
+        pendingText.has(portablePathKey(relativePath)) || isJournalPathProtected(state, relativePath) || isMountedPathBlocked(state, relativePath)) {
+        continue;
+      }
+      if (isRoomBlockedFileType(state, relativePath)) {
+        blocked += 1;
+        continue;
+      }
+      const error = localPortablePathError(relativePath);
+      if (error) {
+        const key = `${state.roomId}\0${relativePath}\0${error.message}`;
+        if (!this.invalidNamesNotified.has(key)) {
+          this.invalidNamesNotified.add(key);
+          if (this.deps.onInvalidLocalPath) this.deps.onInvalidLocalPath(state.roomId, relativePath, error);
+          else new Notice(`Vault Rooms: couldn't sync "${relativePath}" - ${error.message}`);
+        }
+        continue;
+      }
+      paths.push(relativePath);
+    }
+    return { paths, blocked };
   }
 
   private isActiveServer(serverId: string): boolean {
@@ -525,6 +545,13 @@ export class RoomMountController {
     this.deps.renderOpenRoomsViews();
   }
 
+  /** Files are gone that were deleted while the plugin did not run. */
+  notifyDeletedUnwatched(state: MountedRoomState, paths: string[]): void {
+    const names = paths.slice(0, 3).map((path) => `"${path}"`).join(", ") + (paths.length > 3 ? ` and ${paths.length - 3} more` : "");
+    new Notice(`Vault Rooms: ${names} in ${this.nameOf(state)} ${paths.length === 1 ? "was" : "were"} deleted while Obsidian was closed and will be downloaded again. ` +
+      "To delete a file for everyone, delete it in Obsidian.", 15000);
+  }
+
   private nameOf({ roomId, mountPath }: MountedRoomState): string {
     const name = this.deps.visibleRooms.find((room) => room.id === roomId)?.name;
     return name ? `room "${name}"` : `the room in "${mountPath}"`;
@@ -533,9 +560,17 @@ export class RoomMountController {
   /** The other rooms that sync here with a folder that is inside this one, or that has this one in it. */
   private syncedRoomsAround(roomId: string, mountPath: string): MountedRoomState[] {
     return Object.values(this.deps.settings.mountedRooms).filter((other) =>
-      other.roomId !== roomId && areNested(mountPath, other.mountPath) &&
+      other.roomId !== roomId && areNested(mountPath, other.mountPath) && !this.isGone(other, roomId) &&
       (!other.unmounted || other.pausedForNestedMount || this.mountAttempts.has(other.roomId) ||
         relativePathWithinMount(other.mountPath, mountPath) !== null));
+  }
+
+  /** True for a room of this server that was deleted or that the user lost access to. It cannot sync here any more.
+   *  Known only while the list of rooms is loaded, so while it has the room in question. */
+  private isGone(state: MountedRoomState, roomId: string): boolean {
+    const isVisible = (id: string) => this.deps.visibleRooms.some((room) => room.id === id);
+    return state.unmounted === true && !this.mountAttempts.has(state.roomId) && state.serverId !== undefined &&
+      this.isActiveServer(state.serverId) && isVisible(roomId) && !isVisible(state.roomId);
   }
 
   /** True when the user shares both folders themselves, from where they are, such as a folder and one part of it. */
@@ -543,7 +578,14 @@ export class RoomMountController {
     const { userId } = this.deps.requireActiveServer();
     const other = this.deps.visibleRooms.find((candidate) => candidate.id === state.roomId);
     return room.ownerUserId === userId && other?.ownerUserId === userId &&
-      room.sourcePath === mountPath && other.sourcePath === state.mountPath && !state.pausedForNestedMount;
+      room.sourcePath === this.chosenPath(room.id, mountPath) && other.sourcePath === this.chosenPath(state.roomId, state.mountPath) &&
+      !state.pausedForNestedMount;
+  }
+
+  /** The folder that the room was given, before Obsidian moved it to `mountPath`. */
+  private chosenPath(roomId: string, mountPath: string): string {
+    const state = this.deps.settings.mountedRooms[roomId];
+    return state?.mountPath === mountPath ? state.movedFromMountPath ?? mountPath : mountPath;
   }
 }
 

@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import { isDeepStrictEqual } from "node:util";
 import { describe, expect, it } from "vitest";
-import { keepRecreatedNote } from "../src/syncClient.js";
 import { depsOf, beforeSending, loseAnswerTo, beforeMoving, filesOf, withNotes, renameOnline, edit, holdText, goOffline, renameAfter, expectEverywhere } from "./crdtNotes.js";
 import { MOUNT, NOTE, settle, waitFor, withoutFileIdentities, withoutRenameChecks } from "./crdtTwoClientWorld.js";
 
@@ -353,10 +352,7 @@ describe("CRDT two-client: a name that goes from one note to another", () => {
       const { a, b } = await withNotes({ [NOTE]: "one\n" });
       await goOffline(b);
       await b.recordOfflineDelete(NOTE);
-      // Made again in the same place, as main.ts records it.
-      b.vault.files.set(`${MOUNT}/${NOTE}`, "B's\n");
-      keepRecreatedNote(b.room, NOTE);
-      b.recordOfflineModify(NOTE);
+      await b.recordOfflineCreate(NOTE, "B's\n");
       await a.recordOfflineRename(NOTE, "moved.md");
       await waitFor(async () => (await a.serverPaths()).includes("moved.md"), "A's rename");
       // A's new note is on the relay, and its text is still on the way when B connects.

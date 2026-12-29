@@ -225,12 +225,14 @@ describe("CRDT two-client: one operation that cannot go on", () => {
     b.connect();
     await waitFor(async () => (await a.serverPaths()).sort().join() === "second.md,uno.md", "the other notes to arrive");
     await waitFor(() => filesOf(a)["second.md"] === "second\n", "A to have the new note");
-    expect(b.pendingOperationIds()).toHaveLength(1);
-    expect(errors).toHaveLength(1);
+    // Nothing is left to share of a new note whose file is gone, so it does not keep its name either.
+    const waits = kind === "without its file" ? 0 : 1;
+    expect(b.pendingOperationIds()).toHaveLength(waits);
+    expect(errors).toHaveLength(waits);
     // The permission is given, or the file is back.
     deps.send = send;
-    b.vault.files.set(`${MOUNT}/Locked/first.md`, "first\n");
     b.socket.disconnect();
+    if (waits === 0) await b.recordOfflineCreate("Locked/first.md", "first\n");
     b.connect();
     await expectEverywhere(a, b, { "uno.md": "one\n", "second.md": "second\n", "Locked/first.md": "first\n" });
   });

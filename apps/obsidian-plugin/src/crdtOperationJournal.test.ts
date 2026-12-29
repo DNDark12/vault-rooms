@@ -621,20 +621,129 @@ describe("CrdtOperationJournal", () => {
     expect(h.unsupported).toHaveBeenCalledOnce();
   });
 
-  it("surfaces a terminal local-path error instead of silently dropping the operation", async () => {
+  it.each([true, false])("releases the name of a new note whose file was deleted while nothing watched it (live=%s)", async (live) => {
+    const state = room();
+    state.crdtEnabled = live;
     const onReplayError = vi.fn();
-    const h = harness(room(), { onReplayError });
+    const onNameReleased = vi.fn();
+    const onFileMissing = vi.fn(async () => undefined);
+    const h = harness(state, { onReplayError, onNameReleased, onFileMissing });
     await h.journal.recordCreate("room_1", "Missing.md");
 
     h.journal.markSnapshotReady("room_1", true);
     await h.journal.drain("room_1");
 
-    expect(onReplayError).toHaveBeenCalledWith(
-      "room_1",
-      expect.objectContaining({ operationId: "op_1", relativePath: "Missing.md" }),
-      expect.objectContaining({ code: "LOCAL_PATH_MISSING" })
-    );
-    expect(h.initialRoom.pendingCrdtOperations).toHaveLength(1);
+    expect(h.sends).toEqual([]);
+    expect(state.pendingCrdtOperations).toEqual([]);
+    expect(onFileMissing).toHaveBeenCalledExactlyOnceWith("room_1", ["Missing.md"]);
+    expect(onNameReleased).toHaveBeenCalledWith("room_1");
+    // Nobody else has seen the note.
+    expect(onReplayError).not.toHaveBeenCalled();
+  });
+
+  it("gives up the renames of a file that is gone, says so, and goes on with the others", async () => {
+    const state = room();
+    state.pendingCrdtOperations = [
+      { operationId: "first", kind: "rename", oldRelativePath: "Shared.md", relativePath: "Draft.md", queuedAt: "t0" },
+      { operationId: "other", kind: "create", relativePath: "Plan.md", queuedAt: "t1" },
+      { operationId: "second", kind: "rename", oldRelativePath: "Draft.md", relativePath: "Final.md", queuedAt: "t2" }
+    ];
+    const onReplayError = vi.fn();
+    const onFileMissing = vi.fn(async () => undefined);
+    const h = harness(state, { onReplayError, onFileMissing });
+    h.existingPaths.add("Plan.md");
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(h.sends).toEqual([{ kind: "create", operationId: "other", relativePath: "Plan.md" }]);
+    expect(state.pendingCrdtOperations).toEqual([]);
+    expect(onFileMissing).toHaveBeenCalledExactlyOnceWith("room_1", expect.arrayContaining(["Shared.md", "Draft.md", "Final.md"]));
+    expect(onReplayError).toHaveBeenCalledExactlyOnceWith("room_1", expect.objectContaining({ operationId: "first" }), expect.objectContaining({ code: "LOCAL_PATH_MISSING" }));
+  });
+
+  it("protects the shared name of a renamed note from its delete until that is recorded", async () => {
+    const h = harness();
+    await h.journal.recordRename("room_1", "Shared.md", "Draft.md");
+    const recorded = h.journal.recordDelete("room_1", "Draft.md");
+    expect(h.journal.isPathProtected("room_1", "shared.md")).toBe(true);
+    expect(await recorded).toEqual({ handled: false, relativePath: "Shared.md" });
+    expect(h.journal.isPathProtected("room_1", "Shared.md")).toBe(true);
+    h.journal.deleteSettled("room_1", "Shared.md");
+    expect(h.journal.isPathProtected("room_1", "Shared.md")).toBe(false);
+  });
+
+  it.each([false, true])("deletes a renamed note when the app closed right after the relay's answer (the name was taken: %s)", async (taken) => {
+    const state = room();
+    let saved = "";
+    let answered = () => undefined as void;
+    const answer = new Promise<void>((resolve) => { answered = resolve; });
+    const h = harness(state, {
+      rename: (_roomId, oldRelativePath) => {
+        // The tracking moves to the new name, and the settings are saved before the journal goes on.
+        h.journal.noteRenamed("room_1", oldRelativePath, taken ? "Plan (B).md" : "Plan.md");
+        saved = JSON.stringify(state);
+        answered();
+        return new Promise(() => undefined);
+      }
+    });
+    h.existingPaths.add("Plan.md");
+    await h.journal.recordRename("room_1", "Draft.md", "Plan.md");
+    h.journal.markSnapshotReady("room_1", true);
+    await answer;
+
+    const sent = vi.fn(async () => ({ relativePath: "Plan (B).md" }));
+    const next = harness(JSON.parse(saved) as MountedRoomState, { rename: sent });
+    await next.journal.recordDelete("room_1", "Plan.md");
+    next.journal.markSnapshotReady("room_1", true);
+    await next.journal.drain("room_1");
+    expect(next.deletes).toEqual([taken ? "Plan (B).md" : "Plan.md"]);
+    // Only the relay's answer tells the other name.
+    expect(sent).toHaveBeenCalledTimes(taken ? 1 : 0);
+  });
+
+  it("asks the relay again under the same id when the room was unmounted while the relay worked on it", async () => {
+    let unmounted = true;
+    const ids: string[] = [];
+    const h = harness(room(), {
+      create: async (_roomId, relativePath, operationId) => {
+        ids.push(operationId);
+        if (unmounted) throw new CrdtRejectedError("SESSION_INVALIDATED", "The CRDT document identity changed while opening it.");
+        return { relativePath };
+      }
+    });
+    h.existingPaths.add("Plan.md");
+    await h.journal.recordCreate("room_1", "Plan.md");
+    await h.journal.drain("room_1");
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(h.initialRoom.pendingCrdtOperations).toEqual([expect.objectContaining({ operationId: ids[0], attemptedAt: expect.any(String) })]);
+    unmounted = false;
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(ids).toEqual([ids[0], ids[0]]);
+    expect(h.initialRoom.pendingCrdtOperations).toEqual([]);
+  });
+
+  it("tries again soon when a file could not be read", async () => {
+    const retryLater = vi.fn();
+    let locked = true;
+    const h = harness(room(), {
+      retryLater,
+      onReplayError: () => undefined,
+      create: async (_roomId, relativePath) => {
+        if (locked) throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+        return { relativePath };
+      }
+    });
+    h.existingPaths.add("Plan.md");
+    await h.journal.recordCreate("room_1", "Plan.md");
+    await h.journal.drain("room_1");
+    h.journal.markSnapshotReady("room_1", true);
+    await h.journal.drain("room_1");
+    expect(retryLater).toHaveBeenCalledExactlyOnceWith("room_1");
+    locked = false;
+    h.journal.resume("room_1");
+    await h.journal.drain("room_1");
+    expect(h.initialRoom.pendingCrdtOperations).toEqual([]);
   });
 
   it("replays the same persisted operationId after a restart-style reconstruction", async () => {
@@ -1224,30 +1333,34 @@ describe("CrdtOperationJournal", () => {
     const state = room();
     state.crdtEnabled = live;
     state.pendingCrdtOperations = [
-      { operationId: "missing", kind: "create", relativePath: "Missing.md", queuedAt: "t0" },
-      { operationId: "after", kind: "rename", oldRelativePath: "Missing.md", relativePath: "Later.md", queuedAt: "t1" },
+      { operationId: "locked", kind: "create", relativePath: "Locked.md", queuedAt: "t0" },
       { operationId: "plan", kind: "create", relativePath: "Plan.md", queuedAt: "t2" },
       { operationId: "todo", kind: "create", relativePath: "Todo.md", queuedAt: "t3" }
     ];
     const done: string[] = [];
     const onReplayError = vi.fn();
+    let locked = true;
+    const share = (relativePath: string) => {
+      if (locked && relativePath === "Locked.md") throw Object.assign(new Error("resource busy"), { code: "EBUSY" });
+      done.push(relativePath);
+      return { relativePath };
+    };
     const h = harness(state, {
       onReplayError,
-      create: async (_roomId, relativePath) => { done.push(relativePath); return { relativePath }; },
-      rename: async (_roomId, _old, relativePath) => { done.push(relativePath); return { relativePath }; },
-      convertToCas: async (_roomId, operation) => { done.push(operation.relativePath); }
+      create: async (_roomId, relativePath) => share(relativePath),
+      convertToCas: async (_roomId, operation) => { share(operation.relativePath); }
     });
-    h.existingPaths.add("Plan.md").add("Todo.md");
+    h.existingPaths.add("Locked.md").add("Plan.md").add("Todo.md");
     for (let snapshot = 0; snapshot < 3; snapshot += 1) {
       h.journal.markSnapshotReady("room_1", true);
       await h.journal.drain("room_1");
     }
     expect(done).toEqual(["Plan.md", "Todo.md"]);
-    expect(state.pendingCrdtOperations?.map((operation) => operation.operationId)).toEqual(["missing", "after"]);
+    expect(state.pendingCrdtOperations?.map((operation) => operation.operationId)).toEqual(["locked"]);
     expect(onReplayError).toHaveBeenCalledOnce();
-    expect(onReplayError).toHaveBeenCalledWith("room_1", expect.objectContaining({ operationId: "missing" }), expect.objectContaining({ code: "LOCAL_PATH_MISSING" }));
+    expect(onReplayError).toHaveBeenCalledWith("room_1", expect.objectContaining({ operationId: "locked" }), expect.objectContaining({ code: "EBUSY" }));
 
-    h.existingPaths.add("Later.md");
+    locked = false;
     h.journal.markDisconnected();
     h.journal.markSnapshotReady("room_1", true);
     await h.journal.drain("room_1");
