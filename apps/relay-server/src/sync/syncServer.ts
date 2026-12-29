@@ -759,6 +759,7 @@ async function handleMessage(
             oldRelativePath: result.oldRelativePath,
             relativePath: result.relativePath,
             epoch: result.epoch,
+            ...(result.fileId && { fileIdentity: { fileId: result.fileId, epoch: result.epoch } }),
             renamedBy
           },
           {

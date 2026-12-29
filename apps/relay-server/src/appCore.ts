@@ -6,7 +6,7 @@ import {
   setInterval as setNodeInterval,
   setTimeout as setNodeTimeout
 } from "node:timers";
-import { AppError, PRODUCT_NAME, PRODUCT_VERSION, toApiError, type HealthResponse } from "@vault-rooms/protocol";
+import { AppError, MAX_CRDT_FRAME_BYTES, PRODUCT_NAME, PRODUCT_VERSION, toApiError, type HealthResponse } from "@vault-rooms/protocol";
 import type { RelayDb } from "./db/sqlJsAdapter.js";
 import { registerAuditRoutes } from "./routes/audit.routes.js";
 import { registerAuthRoutes } from "./routes/auth.routes.js";
@@ -138,7 +138,7 @@ export async function createAppWithDb(db: RelayDb, options: CreateAppCoreOptions
     done();
   });
 
-  void app.register(websocket, { options: { maxPayload: Math.max(maxFileBytes * 2, 5 * 1024 * 1024) } });
+  void app.register(websocket, { options: { maxPayload: Math.max(maxFileBytes * 2, MAX_CRDT_FRAME_BYTES) } });
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof AppError) {

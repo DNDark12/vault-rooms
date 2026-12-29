@@ -144,9 +144,24 @@ describe("VaultRoomsPlugin.refreshRooms", () => {
     internals.saveSettings = saveSettings;
     internals.renderOpenRoomsViews = vi.fn();
 
+    const reconcileLocalEdits = vi.fn(async () => undefined);
+    const roomsSearchedForNewFiles = new WeakSet([roomState]);
+    const retryPending = vi.fn();
+    const refreshRoom = vi.fn();
+    Object.assign(plugin, {
+      syncEngine: { reconcileLocalEdits, listLocalPathCollisions: vi.fn(async () => undefined) },
+      roomsSearchedForNewFiles,
+      roomCoordinators: new Map([[roomState.roomId, { retryPending }]]),
+      syncSocket: { refreshRoom }
+    });
+
     await plugin.refreshRooms({ notify: false });
 
     expect(settings.mountedRooms.room_1?.canPushLocalEdits).toBe(true);
+    expect(reconcileLocalEdits).toHaveBeenCalledExactlyOnceWith(roomState);
+    expect(roomsSearchedForNewFiles.has(roomState)).toBe(false);
+    expect(retryPending).toHaveBeenCalledExactlyOnceWith({ beforeSnapshot: true });
+    expect(refreshRoom).toHaveBeenCalledExactlyOnceWith(roomState.roomId);
     expect(saveSettings).toHaveBeenCalledOnce();
   });
 

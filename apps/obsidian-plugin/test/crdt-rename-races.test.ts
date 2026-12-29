@@ -154,9 +154,9 @@ describe("CRDT two-client: a rename while text is on its way", () => {
     await a.createNote("mine.md", "theirs\n");
     await waitFor(async () => (await a.serverTextAt("mine.md")) === "theirs\n", "relay to hold both notes");
     // A slow disk, so that a snapshot can arrive while the note opens under the name the relay gave it.
-    const store = (b.crdt as unknown as { deps: { docStore: { load: (...args: unknown[]) => Promise<unknown> } } }).deps.docStore;
-    const load = store.load.bind(store);
-    store.load = async (...args) => {
+    const store = (b.crdt as unknown as { deps: { docStore: { loadDocument: (...args: unknown[]) => Promise<unknown> } } }).deps.docStore;
+    const load = store.loadDocument.bind(store);
+    store.loadDocument = async (...args) => {
       await settle(60);
       return load(...args);
     };

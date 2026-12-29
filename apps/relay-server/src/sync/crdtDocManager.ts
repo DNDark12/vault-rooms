@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
 import * as Y from "yjs";
-import { AppError, isCrdtEligiblePath } from "@vault-rooms/protocol";
+import { AppError, isCrdtEligiblePath, MAX_CRDT_DOCUMENT_BYTES } from "@vault-rooms/protocol";
 import type { SyncTimerHost } from "./syncServer.js";
 
 /** Shared Y.Text key used by client and relay. */
 export const CRDT_TEXT_KEY = "content";
 
 // Resource limits (contract 1.7).
-export const MAX_CRDT_UPDATE_BYTES = 1 * 1024 * 1024;
-export const MAX_CRDT_DOC_BYTES = 4 * 1024 * 1024;
+export const MAX_CRDT_UPDATE_BYTES = MAX_CRDT_DOCUMENT_BYTES;
+export const MAX_CRDT_DOC_BYTES = MAX_CRDT_DOCUMENT_BYTES;
 export const MAX_CRDT_UPDATES_BEFORE_COMPACT = 200;
 export const MAX_CACHED_DOCS = 500;
 const IDLE_EVICTION_MS = 10 * 60 * 1000;
@@ -191,6 +191,22 @@ export class CrdtDocManager {
 
     const key = this.key(fileId, epoch);
     const cached = this.load(fileId, epoch);
+    const before = Y.encodeStateAsUpdate(cached.doc);
+    if (before.byteLength + updateBytes.byteLength > MAX_CRDT_DOC_BYTES) {
+      const trial = new Y.Doc();
+      try {
+        Y.applyUpdate(trial, before);
+        Y.applyUpdate(trial, updateBytes);
+        if (Y.encodeStateAsUpdate(trial).byteLength > MAX_CRDT_DOC_BYTES) {
+          throw new AppError("FILE_TOO_LARGE", "This live note exceeds the server's document size limit.", 413);
+        }
+      } catch (error) {
+        if (error instanceof AppError) throw error;
+        throw new AppError("CRDT_INVALID_UPDATE", "A live-editing update couldn't be read - reload the note.", 422);
+      } finally {
+        trial.destroy();
+      }
+    }
     try {
       Y.applyUpdate(cached.doc, updateBytes, INBOUND_UPDATE_ORIGIN);
     } catch {
@@ -215,9 +231,9 @@ export class CrdtDocManager {
     cached.lastSeq = seq;
     cached.updatesSinceCompaction += 1;
     cached.lastUpdatedBy = updatedBy;
+    const docSizeBytes = Y.encodeStateAsUpdate(cached.doc).byteLength;
     cached.lastAccessedAt = this.now();
 
-    const docSizeBytes = Y.encodeStateAsUpdate(cached.doc).byteLength;
     if (cached.updatesSinceCompaction >= MAX_CRDT_UPDATES_BEFORE_COMPACT || docSizeBytes >= MAX_CRDT_DOC_BYTES) {
       try {
         this.compact(cached);

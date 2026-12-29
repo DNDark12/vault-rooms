@@ -2381,7 +2381,7 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
     async function withSavedNote(overrides: Partial<CrdtSessionManagerDeps> = {}) {
       const saved = stateOf("mine");
       const docStore = makeDocStore();
-      await docStore.save("room_1", "note.md", 0, saved);
+      await docStore.save("room_1", "note.md", 0, saved, false, NOTE.fileId);
       const preserveRecoveredText = vi.fn(async () => undefined);
       const harness = createHarness({ noteIdentity: () => NOTE, requestSnapshot: () => undefined, preserveRecoveredText, ...overrides }, docStore);
       harness.disk.set("room_1/note.md", "mine");

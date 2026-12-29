@@ -317,6 +317,7 @@ export function registerRoomRoutes(app: FastifyInstance, repo: RelayRepository, 
       pathPattern: body.pathPattern
     });
     revalidateRoomAccess(repo, options.connectionRegistry);
+    options.connectionRegistry?.broadcastToRoom(roomId, { type: "room_permissions_changed", roomId });
     // Live cursors: the room-level revalidation above only re-checks `sync:subscribe`, so a narrowing
     // ACL that revokes `file:read` on one path leaves the room subscription intact and fires no event
     // at all. This path-aware sweep is what actually removes that cursor.
@@ -333,6 +334,7 @@ export function registerRoomRoutes(app: FastifyInstance, repo: RelayRepository, 
     }
     repo.deleteAclRule({ aclId, roomId, actorUserId: principal.userId });
     revalidateRoomAccess(repo, options.connectionRegistry);
+    options.connectionRegistry?.broadcastToRoom(roomId, { type: "room_permissions_changed", roomId });
     // Live cursors: the room-level revalidation above only re-checks `sync:subscribe`, so a narrowing
     // ACL that revokes `file:read` on one path leaves the room subscription intact and fires no event
     // at all. This path-aware sweep is what actually removes that cursor.
@@ -417,6 +419,9 @@ function visibleRoom(repo: RelayRepository, principal: DevicePrincipal, room: Ro
   const matchedRuleIds = [
     ...new Set(sourcePermissions.flatMap((permission) => decisions.get(permission)?.matchedRuleIds ?? []))
   ];
+  const writeRules = aclRules.filter((rule) => rule.permissions.includes("sync:push") &&
+    (rule.subjectType === "user" ? rule.subjectId === principal.userId : teamIds.includes(rule.subjectId)))
+    .map(({ effect, pathPattern }) => ({ effect, pathPattern }));
   type AccessSource =
     | { type: "owner" }
     | { type: "direct" }
@@ -436,6 +441,10 @@ function visibleRoom(repo: RelayRepository, principal: DevicePrincipal, room: Ro
   return {
     ...managedRoomResponse(repo, room),
     permissions,
+    ...(writeRules.some((rule) => !["", "**", "**/*"].includes(rule.pathPattern)) && { writePaths: {
+      owner: room.owner_user_id === principal.userId,
+      rules: writeRules
+    } }),
     accessSummary: {
       level: accessLevel,
       sources: sources.filter(

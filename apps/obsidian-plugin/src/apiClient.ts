@@ -13,6 +13,7 @@ export type RoomSummary = {
   ownerUserId: string;
   conflictPolicy: "keep_both" | "owner_wins";
   permissions: string[];
+  writePaths?: { owner: boolean; rules: Array<{ effect: "allow" | "deny"; pathPattern: string }> };
   capabilities: Array<{ pluginId: string; displayName: string; mode: string; minVersion?: string; installed: boolean | null }>;
   /** Selects CRDT or whole-file sync for eligible files. */
   crdtEnabled: boolean;
@@ -612,10 +613,10 @@ export class RelayApiClient implements RelayFileApi {
     try {
       body = response.json;
     } catch {
-      throw toRelayError(undefined, "Unexpected non-JSON response from relay");
+      throw toRelayError(undefined, response.status, "Unexpected non-JSON response from relay");
     }
     if (response.status < 200 || response.status >= 300) {
-      const error = toRelayError(body);
+      const error = toRelayError(body, response.status);
       if (error.code === "UNAUTHORIZED") {
         this.onUnauthorized?.();
       }
@@ -664,7 +665,7 @@ export class RelayApiClient implements RelayFileApi {
       } catch {
         errorBody = undefined;
       }
-      const error = toRelayError(errorBody);
+      const error = toRelayError(errorBody, response.status);
       if (error.code === "UNAUTHORIZED") {
         this.onUnauthorized?.();
       }
@@ -741,12 +742,13 @@ export function requestUrlWithTimeout(request: RequestUrlParam, timeoutMs: numbe
 
 type RelayErrorBody = { error?: { message?: string; code?: string; details?: Record<string, unknown> } };
 
-function toRelayError(body: unknown, fallbackMessage = "Relay request failed"): Error & { code?: string } {
+function toRelayError(body: unknown, status: number, fallbackMessage = "Relay request failed"): Error & { code?: string } {
   const errorBody = body as RelayErrorBody | undefined;
   const error = new Error(errorBody?.error?.message ?? fallbackMessage) as Error & Record<string, unknown>;
   error.code = errorBody?.error?.code;
   if (errorBody?.error?.details && typeof errorBody.error.details === "object") {
     Object.assign(error, errorBody.error.details);
   }
+  error.httpStatus = status;
   return error;
 }

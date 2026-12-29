@@ -352,9 +352,11 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     const rename = vi.fn().mockResolvedValue(true);
     const handleLocalChange = vi.fn();
     const saveSettings = vi.fn().mockResolvedValue(undefined);
+    const relayText = "the acknowledged note";
+    const relayHash = await VaultSyncEngine.sha256(relayText);
     const internals = plugin as unknown as {
       selfInflictedRenames: Set<string>;
-      vaultAdapter: { rename: typeof rename; exists: (path: string) => Promise<boolean> };
+      vaultAdapter: { rename: typeof rename; exists: (path: string) => Promise<boolean>; read: () => Promise<string> };
       roomCoordinators: Map<string, { handleLocalChange: typeof handleLocalChange }>;
       getActiveServer: () => ServerConnection;
       apiFor: () => { readFile: () => Promise<{ version: number; sha256: string }> };
@@ -366,10 +368,10 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       ) => Promise<void>;
     };
     internals.selfInflictedRenames = new Set();
-    internals.vaultAdapter = { rename, exists: async (path) => path === "Shared/Note.md" || (taken && path === "Shared/Note 1.md") };
+    internals.vaultAdapter = { rename, exists: async (path) => path === "Shared/Note.md" || (taken && path === "Shared/Note 1.md"), read: async () => relayText };
     internals.roomCoordinators = new Map([["room_1", { handleLocalChange }]]);
     internals.getActiveServer = () => active;
-    internals.apiFor = () => ({ readFile: async () => ({ version: 4, sha256: "server-sha" }) });
+    internals.apiFor = () => ({ readFile: async () => ({ version: 4, sha256: relayHash }) });
     internals.saveSettings = saveSettings;
 
     await internals.convertJournalOperationToCas(
@@ -392,7 +394,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     }
     expect(handleLocalChange).toHaveBeenCalledWith("modify", "Note 1.md");
     expect(plugin.settings.mountedRooms.room_1?.files["Note 1.md"]).toEqual(
-      expect.objectContaining({ serverVersion: 4, serverSha256: "server-sha" })
+      expect.objectContaining({ serverVersion: 4, serverSha256: relayHash })
     );
     expect(saveSettings).toHaveBeenCalledOnce();
   });
@@ -421,7 +423,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
       getActiveServer: () => active,
       saveSettings: async () => undefined,
       apiFor: () => ({
-        readFile: async () => ({ version: 1, sha256: "empty" }),
+        readFile: async () => ({ version: 1, sha256: await VaultSyncEngine.sha256("") }),
         deleteJournalFile: async (_roomId: string, relativePath: string) => { deleted.push(relativePath); }
       }),
       vaultAdapter: {
@@ -709,8 +711,8 @@ describe("pending CRDT edits after a room policy change", () => {
     };
     Object.assign(plugin, {
       syncSocket: null, syncState: "offline", crdtSessionManager: null,
-      crdtDocStore: { load: async () => null, save: async () => undefined, withRoomAccess: async (_id: string, cb: () => unknown) => cb() },
-      crdtEditorController: { unbindAll: vi.fn(), unbindTarget: vi.fn() },
+      crdtDocStore: { loadDocument: async () => null, save: async () => undefined, withRoomAccess: async (_id: string, cb: () => unknown) => cb() },
+      crdtEditorController: { unbindAll: vi.fn(), unbindTarget: vi.fn(), capturePendingTyping: async () => false },
       crdtOperationJournal: { isPathProtected: () => false, markDisconnected: vi.fn() },
       roomWatchers: new Map(), roomCoordinators: new Map(),
       vaultAdapter: {
@@ -768,8 +770,8 @@ describe("a Markdown delete waiting to reach the relay", () => {
     };
     Object.assign(plugin, {
       syncSocket: null, syncState: "offline", crdtSessionManager: null,
-      crdtDocStore: { load: async () => null, save: async () => undefined, withRoomAccess: async (_id: string, cb: () => unknown) => cb() },
-      crdtEditorController: { unbindAll: vi.fn(), unbindTarget: vi.fn() },
+      crdtDocStore: { loadDocument: async () => null, save: async () => undefined, withRoomAccess: async (_id: string, cb: () => unknown) => cb() },
+      crdtEditorController: { unbindAll: vi.fn(), unbindTarget: vi.fn(), capturePendingTyping: async () => false },
       crdtOperationJournal: { isPathProtected: () => false, markDisconnected: vi.fn() },
       roomWatchers: new Map(), roomCoordinators: new Map(),
       vaultAdapter: { list: async () => [], exists: async () => false, read: async () => "", write: async () => undefined },

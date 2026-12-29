@@ -106,10 +106,15 @@ export function registerMountedRoomWatcher(
   room: MountedRoomState,
   cb: (event: VaultChangeEvent, relativePath: string, renameHint?: RenameHint) => void,
   configDir: string,
-  onMountMoved?: (mountPath: string) => void
+  onMountMoved?: (mountPath: string) => void,
+  onMountRemoved?: () => void
 ): () => void {
   const movedAlong = new Set<string>();
   return vault.onChange((event) => {
+    if (event.type === "delete" && relativePathWithinMount(event.path, room.mountPath) === "") {
+      onMountRemoved?.();
+      return;
+    }
     const mountPath = onMountMoved && movedMountPath(event, room.mountPath);
     if (mountPath !== undefined && event.type === "rename") {
       movedAlong.clear();
@@ -119,6 +124,8 @@ export function registerMountedRoomWatcher(
     }
     if (event.type === "rename" && movedAlong.delete(event.oldPath)) return;
     if (event.type === "rename") {
+      // Folder renames are followed by individual events for the files inside.
+      if (event.contents) return;
       const classification = classifyRenameEvent(event.oldPath, event.path, room, configDir);
       if (classification.kind === "rename") {
         cb({ type: "delete", path: event.oldPath }, classification.oldRelativePath, { renamedToRelativePath: classification.relativePath });

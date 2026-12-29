@@ -830,7 +830,7 @@ describe("portable push coordination", () => {
       const room = createRoom(), api = new FakeApi(), vault = new FakeVaultAdapter();
       room.files["board.canvas"] = { serverVersion: 1, serverSha256: "old", localSha256: "old", dirty: false };
       await vault.write(`${room.mountPath}/board.canvas`, "edit");
-      return { room, api, ...retrying(room, api, vault) };
+      return { room, api, vault, ...retrying(room, api, vault) };
     }
 
     it("sends the file again, waits longer each time and reports the failure once", async () => {
@@ -850,6 +850,23 @@ describe("portable push coordination", () => {
       expect(onRetry).toHaveBeenCalledTimes(2);
       expect(room.files["board.canvas"]).toMatchObject({ serverVersion: 2, dirty: false });
       expect(timers).toHaveLength(2);
+      coordinator.dispose();
+    });
+
+    it("gives two failing files independent retry delays", async () => {
+      const { room, api, vault, coordinator, timers } = await setUp();
+      api.nextWriteError = refused();
+      coordinator.handleLocalChange("modify", "board.canvas");
+      await pause();
+      api.nextWriteError = refused();
+      timers[0]!.run();
+      await pause();
+
+      await vault.write(`${room.mountPath}/other.canvas`, "another edit");
+      api.nextWriteError = refused();
+      coordinator.handleLocalChange("create", "other.canvas");
+      await pause();
+      expect(timers.map(({ ms }) => ms)).toEqual([5_000, 10_000, 5_000]);
       coordinator.dispose();
     });
 

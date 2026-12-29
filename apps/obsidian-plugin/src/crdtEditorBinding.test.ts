@@ -8,7 +8,7 @@
 // Obsidian runtime (see main.ts's wiring and the gap already recorded for Task 0.2 Step 3).
 
 import { EditorState } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
+import { EditorView, keymap } from "@codemirror/view";
 import { describe, expect, it, vi } from "vitest";
 import type { DataAdapter } from "obsidian";
 import * as Y from "yjs";
@@ -158,15 +158,21 @@ describe("buildCrdtEditorExtension (via a real CrdtSessionManager session)", () 
       if (origin !== RELAY_ORIGIN) Y.applyUpdate(sessionA.doc, update, RELAY_ORIGIN);
     });
     const undoManagerA = new Y.UndoManager(sessionA.ytext);
-    const viewA = new EditorView({ state: EditorState.create({ doc: "", extensions: [buildCrdtEditorExtension(sessionA.ytext, undoManagerA, presenceFor(sessionA))] }) });
+    const localHistory = vi.fn(() => true);
+    const viewA = new EditorView({ state: EditorState.create({ doc: "", extensions: [
+      keymap.of([{ key: "Mod-z", run: localHistory }]),
+      buildCrdtEditorExtension(sessionA.ytext, undoManagerA, presenceFor(sessionA))
+    ] }) });
     const viewB = new EditorView({ state: EditorState.create({ doc: "", extensions: [buildCrdtEditorExtension(sessionB.ytext, new Y.UndoManager(sessionB.ytext), presenceFor(sessionB))] }) });
 
     viewA.dispatch({ changes: { from: 0, to: 0, insert: "X" } });
     viewB.dispatch({ changes: { from: viewB.state.doc.length, to: viewB.state.doc.length, insert: "Y" } });
 
     expect(sessionA.ytext.toString()).toBe("XY");
-    const undone = undoManagerA.undo();
-    expect(undone).not.toBeNull();
+    const undo = viewA.state.facet(keymap).flat().find((binding) => binding.key === "Mod-z")!.run!;
+    expect(undo(viewA)).toBe(true);
+    expect(undo(viewA)).toBe(true);
+    expect(localHistory).not.toHaveBeenCalled();
     expect(sessionA.ytext.toString()).toBe("Y");
 
     viewA.destroy();

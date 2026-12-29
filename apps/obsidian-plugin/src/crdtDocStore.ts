@@ -10,6 +10,34 @@ type RoomCacheAccess = {
  * Anchor the private registry to the public vault adapter so different window globals also share
  * ownership. Keep failed final saves available to the next instance; this is not crash durability. */
 const CACHE_ACCESS_KEY = Symbol.for("vault-rooms.crdt-cache-access.v1");
+// A v1 update ends with a varuint whose final byte has no high bit. Put the metadata after the
+// update so the previous plugin can still read this same file with its v1 decoder.
+const DOC_TRAILER = [0x56, 0x52, 1, 0xff];
+type CachedDocument = { state: Uint8Array; fileId?: string };
+
+function decodeDocument(bytes: Uint8Array): CachedDocument {
+  const marker = bytes.length - DOC_TRAILER.length;
+  if (!DOC_TRAILER.every((byte, index) => bytes[marker + index] === byte)) return { state: bytes };
+  const end = marker - 1;
+  const start = end - (bytes[end] ?? 0);
+  if (start <= 0 || end <= start) throw new Error("Invalid CRDT cache trailer.");
+  return { fileId: new TextDecoder().decode(bytes.subarray(start, end)), state: bytes.subarray(0, start) };
+}
+
+function encodeDocument(state: Uint8Array, fileId?: string): ArrayBuffer {
+  const id = fileId ? new TextEncoder().encode(fileId) : undefined;
+  if (id && id.length > 255) throw new Error("Invalid CRDT cache file identity.");
+  const trailerSize = id ? DOC_TRAILER.length + 1 + id.length : 0;
+  const bytes = new Uint8Array(state.byteLength + trailerSize);
+  bytes.set(state);
+  if (id) {
+    bytes.set(id, state.byteLength);
+    const end = state.byteLength + id.length;
+    bytes[end] = id.length;
+    bytes.set(DOC_TRAILER, end + 1);
+  }
+  return bytes.buffer;
+}
 type CacheAccessAdapter = DataAdapter & { readonly [CACHE_ACCESS_KEY]?: Map<string, RoomCacheAccess> };
 
 export type CrdtRoomAccessOptions = { retainFailure?: boolean };
@@ -96,12 +124,16 @@ export class CrdtDocStore {
   /** Loads the persisted full Yjs state for (roomId, relativePath, epoch), or null if nothing is
    *  persisted for this exact epoch (a stale/older epoch's entry, if any, is never returned). */
   async load(roomId: string, relativePath: string, epoch: number): Promise<Uint8Array | null> {
+    return (await this.loadDocument(roomId, relativePath, epoch))?.state ?? null;
+  }
+
+  async loadDocument(roomId: string, relativePath: string, epoch: number): Promise<CachedDocument | null> {
     const { path } = await this.keyFor(roomId, relativePath, epoch);
     await recoverDataAdapterFileReplacement(this.adapter, path);
     if (!(await this.adapter.exists(path))) {
       return null;
     }
-    return new Uint8Array(await this.adapter.readBinary(path));
+    return decodeDocument(new Uint8Array(await this.adapter.readBinary(path)));
   }
 
   /** Quarantine recovery cannot assume the surviving document's epoch identifies an old cache.
@@ -122,7 +154,7 @@ export class CrdtDocStore {
       if (state) documents.push({ epoch, state });
       const { path } = await this.keyFor(roomId, relativePath, epoch);
       if (await this.adapter.exists(`${path}.tmp`)) {
-        documents.push({ epoch, state: new Uint8Array(await this.adapter.readBinary(`${path}.tmp`)) });
+        documents.push({ epoch, state: decodeDocument(new Uint8Array(await this.adapter.readBinary(`${path}.tmp`))).state });
       }
     }
     return documents;
@@ -136,14 +168,13 @@ export class CrdtDocStore {
    * multiple stale generations sitting on disk. Quarantined identities retain prior epochs until
    * recovery has preserved each document's text.
    */
-  async save(roomId: string, relativePath: string, epoch: number, state: Uint8Array, retainPriorEpochs = false): Promise<void> {
+  async save(roomId: string, relativePath: string, epoch: number, state: Uint8Array, retainPriorEpochs = false, fileId?: string): Promise<void> {
     if (state.byteLength > MAX_PERSISTED_CRDT_DOC_BYTES) {
       throw new CrdtDocStoreQuotaExceededError(state.byteLength);
     }
     const { dir, path, prefix } = await this.keyFor(roomId, relativePath, epoch);
     await this.ensureDir(dir);
-    const buffer = new ArrayBuffer(state.byteLength);
-    new Uint8Array(buffer).set(state);
+    const buffer = encodeDocument(state, fileId);
     await replaceDataAdapterFile(this.adapter, path, async (temporaryPath) => {
       await this.adapter.writeBinary(temporaryPath, buffer);
     });
@@ -165,7 +196,8 @@ export class CrdtDocStore {
       await this.adapter.rename(oldPath, newPath);
     } catch (error) {
       if (newPath === oldPath || await this.adapter.exists(newPath)) throw error;
-      await this.save(roomId, newRelativePath, epoch, new Uint8Array(await this.adapter.readBinary(oldPath)), true);
+      const { fileId, state } = decodeDocument(new Uint8Array(await this.adapter.readBinary(oldPath)));
+      await this.save(roomId, newRelativePath, epoch, state, true, fileId);
       // Left behind, the next note to take the old name at this epoch would open with it.
       await this.deleteEpoch(roomId, oldRelativePath, epoch);
     }

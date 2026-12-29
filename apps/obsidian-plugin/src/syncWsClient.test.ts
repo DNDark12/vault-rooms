@@ -541,14 +541,14 @@ describe("RoomSyncSocket reconnect ordering", () => {
     let releaseFirstWrite: (() => void) | undefined;
     let writeCount = 0;
     class SlowFirstWriteVault extends FakeVaultAdapter {
-      override async write(path: string, content: string): Promise<void> {
+      override async recoverFile(...args: Parameters<FakeVaultAdapter["recoverFile"]>): Promise<void> {
         writeCount += 1;
         if (writeCount === 1) {
           await new Promise<void>((resolve) => {
             releaseFirstWrite = resolve;
           });
         }
-        await super.write(path, content);
+        await super.recoverFile(...args);
       }
     }
     const vault = new SlowFirstWriteVault();
@@ -621,14 +621,14 @@ describe("RoomSyncSocket reconnect ordering", () => {
     let releaseFirstWrite: (() => void) | undefined;
     let writeCount = 0;
     class SlowFirstWriteVault extends FakeVaultAdapter {
-      override async write(path: string, content: string): Promise<void> {
+      override async recoverFile(...args: Parameters<FakeVaultAdapter["recoverFile"]>): Promise<void> {
         writeCount += 1;
         if (writeCount === 1) {
           await new Promise<void>((resolve) => {
             releaseFirstWrite = resolve;
           });
         }
-        await super.write(path, content);
+        await super.recoverFile(...args);
       }
     }
     const vault = new SlowFirstWriteVault();

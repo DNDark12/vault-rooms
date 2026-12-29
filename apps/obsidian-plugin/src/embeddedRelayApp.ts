@@ -3,6 +3,7 @@ import { createServer as createHttpsServer, type Server as HttpsServer } from "n
 import type { Socket } from "node:net";
 import {
   AppError,
+  MAX_CRDT_FRAME_BYTES,
   PRODUCT_NAME,
   PRODUCT_VERSION,
   toApiError,
@@ -94,7 +95,6 @@ type Route = {
   handler: RouteHandler;
 };
 
-const MIN_WEBSOCKET_PAYLOAD_BYTES = 5 * 1024 * 1024;
 const SOCKET_CLOSE_GRACE_MS = 500;
 const windowSyncTimerHost: SyncTimerHost = {
   setInterval: (callback, delayMs) => window.setInterval(callback, delayMs),
@@ -321,7 +321,7 @@ export class EmbeddedRelayApp {
   ) {
     this.webSocketServer = new WebSocketServer({
       noServer: true,
-      maxPayload: Math.max(maxFileBytes * 2, MIN_WEBSOCKET_PAYLOAD_BYTES),
+      maxPayload: Math.max(maxFileBytes * 2, MAX_CRDT_FRAME_BYTES),
       perMessageDeflate: false
     });
     this.webSocketServer.on("connection", (webSocket, request) => {

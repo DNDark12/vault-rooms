@@ -257,11 +257,7 @@ describe("plugin sync core", () => {
     expect(await vault.read("Vault Rooms/demo/Projects Demo/Board (conflict B laptop 2026-07-06T120000).md")).toBe("# local draft\n");
   });
 
-  it("applyRemoteChange never forks a conflict copy for a room this device can't push to, even when `dirty` is (incorrectly) true from stale pre-fix state", async () => {
-    // Third-hardware-testing-round item 1: a real user's device may already have a persisted
-    // `dirty: true` entry from before this fix landed (the original bug marked read-only members'
-    // local divergence dirty unconditionally). Once canPushLocalEdits is known to be false, that
-    // stale flag must never cause a conflict-copy fork - the remote content just applies silently.
+  it("keeps changed local content when a read-only room applies a newer revision", async () => {
     const vault = new FakeVaultAdapter();
     const api = new FakeApi();
     const engine = new VaultSyncEngine(vault, api, () => new Date("2026-07-06T12:00:00Z"));
@@ -278,7 +274,7 @@ describe("plugin sync core", () => {
     await engine.applyRemoteChange(room, { relativePath: "Board.md", version: 3, sha256: "newer", content: "# server wins\n" }, "B laptop");
 
     expect(await vault.read("Vault Rooms/demo/Projects Demo/Board.md")).toBe("# server wins\n");
-    expect(await vault.exists("Vault Rooms/demo/Projects Demo/Board (conflict B laptop 2026-07-06T120000).md")).toBe(false);
+    expect(await vault.read("Vault Rooms/demo/Projects Demo/Board (conflict B laptop 2026-07-06T120000).md")).toBe("# local edit that should never have been tracked as dirty\n");
     expect(room.files["Board.md"]).toMatchObject({ serverVersion: 3, serverSha256: "newer", dirty: false });
   });
 
@@ -322,6 +318,22 @@ describe("plugin sync core", () => {
     expect([...vault.files.values()]).toEqual([Buffer.from("local 2").toString("base64"), Buffer.from("local 4").toString("base64")]);
   });
 
+  it("recognizes different content placed under a deleted name while the watcher is off", async () => {
+    const vault = new FakeVaultAdapter();
+    const engine = new VaultSyncEngine(vault, new FakeApi());
+    const hash = await VaultSyncEngine.sha256("old");
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, files: {
+      "note.md": { serverVersion: 1, serverSha256: hash, localSha256: hash, dirty: false }
+    } };
+    await vault.write("Room/note.md", "old");
+    await engine.applyRemoteDelete(room, { relativePath: "note.md", version: 2 }, "B");
+
+    await vault.write("Room/note.md", "old");
+    expect(await engine.isUnwatchedReplacement(room, "note.md")).toBe(false);
+    await vault.write("Room/note.md", "new");
+    expect(await engine.isUnwatchedReplacement(room, "note.md")).toBe(true);
+  });
+
   it("preserves a file created in an app bundle between the initial disk check and a remote write", async () => {
     const vault = new FakeVaultAdapter();
     const engine = new VaultSyncEngine(vault, new FakeApi(), () => new Date("2026-07-06T12:00:00Z"));
@@ -337,7 +349,7 @@ describe("plugin sync core", () => {
     expect(vault.files.get("Room/Tool.app/example.txt")).toBe("remote");
   });
 
-  it("avoids conflict copies for identical untracked scripts, clean tracked updates and read-only copies", async () => {
+  it("avoids unnecessary copies and preserves untracked local content in read-only rooms", async () => {
     const vault = new FakeVaultAdapter();
     const engine = new VaultSyncEngine(vault, new FakeApi());
     const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, files: {} };
@@ -352,7 +364,8 @@ describe("plugin sync core", () => {
     room.canPushLocalEdits = false;
     room.files = {};
     await engine.applyRemoteChange(room, { relativePath, version: 3, sha256: await VaultSyncEngine.sha256(content), content }, "B");
-    expect([...vault.files.values()]).toEqual([content]);
+    expect(await vault.read("Room/new.sh")).toBe(content);
+    expect([...vault.files.values()]).toContain(next);
   });
 
   it("ignores remote changes and deletes that are not newer than tracked state", async () => {
@@ -1241,7 +1254,7 @@ describe("binary content carried as bytes", () => {
         expect(room.files).toEqual(before);
       });
 
-      it("routes FILE_DELETED the same way", async () => {
+      it("waits for a remote tombstone before retrying a rejected upload", async () => {
         const { relay, engine, room, vault, before } = await pushSetup(encoding);
         relay.files.get("photo.png")!.deleted = true;
         const error: unknown = await engine.pushLocalChange(room, "photo.png", "B").catch((reason: unknown) => reason);
@@ -1249,7 +1262,9 @@ describe("binary content carried as bytes", () => {
         expect(isTerminalSyncError(error)).toBe(false);
         expect(relay.calls).toEqual([`PUT ${encoding} photo.png@1`]);
         expect(disk(vault)).toEqual({ "Room/photo.png": base64(OLD) });
-        expect(room.files).toEqual(before);
+        expect(room.files).toEqual({ "photo.png": { ...before["photo.png"], awaitingRemoteDelete: true } });
+        await engine.pushLocalChange(room, "photo.png", "B");
+        expect(relay.calls).toEqual([`PUT ${encoding} photo.png@1`]);
       });
 
       it("bases the write on tracking that changed while the file was read", async () => {

@@ -65,11 +65,13 @@ async function pinnedRequestBytes(
 ): Promise<{ status: number; bytes: Buffer; headers: Record<string, string> }> {
   assertPinMaterial(info);
   return new Promise((resolve, reject) => {
+    const timeoutMs = req.timeoutMs ?? 10_000;
     const request = httpsRequest(
       req.url,
       {
         method: req.method ?? "GET",
         headers: req.headers,
+        timeout: timeoutMs,
         agent: false,
         ca: certDerBase64UrlToPem(info.identityCertificateDer),
         servername: info.tlsName,
@@ -94,11 +96,11 @@ async function pinnedRequestBytes(
         const chunks: Buffer[] = [];
         response.on("data", (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
         response.once("end", () => {
-          window.clearTimeout(timeout);
+          connected();
           resolve({ status: response.statusCode ?? 0, bytes: Buffer.concat(chunks), headers: flattenHeaders(response.headers) });
         });
         response.once("error", (error) => {
-          window.clearTimeout(timeout);
+          connected();
           reject(error);
         });
       }
@@ -106,12 +108,14 @@ async function pinnedRequestBytes(
     // The `code` is load-bearing, not decoration: a bare "Request timed out." is prose, so
     // `isTransportFailure` reads it as a real relay answer and no transport recovery is offered for
     // the commonest LAN failure of all - an address that is routable but blackholed.
-    const timeout = window.setTimeout(
-      () => request.destroy(timedOutError()),
-      req.timeoutMs ?? 10_000
-    );
+    const expire = () => request.destroy(timedOutError());
+    const timeout = window.setTimeout(expire, timeoutMs);
+    const connected = () => window.clearTimeout(timeout);
+    request.once("socket", (socket) => socket.once("secureConnect", connected));
+    // The request's timeout tracks socket inactivity after TLS connects.
+    request.once("timeout", expire);
     request.once("error", (error: unknown) => {
-      window.clearTimeout(timeout);
+      connected();
       reject(error instanceof Error ? error : new Error(String(error)));
     });
     if (req.body !== undefined) {

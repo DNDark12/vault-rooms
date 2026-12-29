@@ -198,3 +198,18 @@ export function isBlockedFileType(path: string, extensions: ReadonlySet<string>)
 export function isExecutableFileType(path: string): boolean {
   return isBlockedFileType(path, EXECUTABLE_EXTENSION_SET);
 }
+/** Matches a room ACL's portable path pattern on the relay and on the client. */
+export function pathMatches(pattern: string, relativePath: string): boolean {
+  pattern = portablePathKey(pattern);
+  relativePath = portablePathKey(relativePath);
+  if (pattern === "**/*" || pattern === "**" || pattern === "") return true;
+  if (pattern.endsWith("/**/*")) return relativePath.startsWith(pattern.slice(0, -"**/*".length));
+  if (pattern.includes("*")) {
+    const escaped = pattern
+      .split("**")
+      .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", "[^/]*"))
+      .join(".*");
+    return new RegExp(`^${escaped}$`).test(relativePath);
+  }
+  return pattern === relativePath;
+}

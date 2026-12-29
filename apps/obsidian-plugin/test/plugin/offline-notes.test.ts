@@ -16,8 +16,8 @@ const pathsOnRelay = async (w: World, roomId: string): Promise<string[]> => {
 // it; without that delay it depends on the speed of the disk.
 for (const slow of [false, true]) it(`a new note keeps its text once when its name was taken meanwhile and the note is open${slow ? ", one slow read" : ""}`, { timeout: 60_000 }, async () => {
   const { w, a, b } = await shared({ "k.md": "k\n" });
-  const { docStore } = b.plugin.crdtSessionManager.deps, load = docStore.load.bind(docStore); let reads = 0;
-  docStore.load = async (roomId: string, path: string, epoch: number) => { if (slow && path.startsWith("Untitled (") && ++reads === 2) await settle(30); return load(roomId, path, epoch); };
+  const { docStore } = b.plugin.crdtSessionManager.deps, load = docStore.loadDocument.bind(docStore); let reads = 0;
+  docStore.loadDocument = async (roomId: string, path: string, epoch: number) => { if (slow && path.startsWith("Untitled (") && ++reads === 2) await settle(30); return load(roomId, path, epoch); };
   b.offline(); await settle(300);
   await a.write("Untitled.md", "Ann's list\n"); await settle(1_500);
   await b.write("Untitled.md", ""); const tab = b.open("Untitled.md"); await settle(300);
@@ -165,4 +165,30 @@ it("in a room without live editing the open tab stays on the shared note after a
   a.type(tabA, 0, "from A "); b.type(tabB, 0, "from B ");
   await settle(8_000);
   expect(tabB.file.path).toBe(b.path("one.md"));
+});
+
+it("keeps the text if Obsidian crashes just after moving a new note to its assigned name", { timeout: 60_000 }, async () => {
+  const { w, a, b } = await shared({ "k.md": "k\n" });
+  b.offline();
+  await settle(300);
+  await a.write("Untitled.md", "A's text\n");
+  await b.write("Untitled.md", "B's draft at the assigned name\n");
+  await until(async () => (await w.relayTexts())["Untitled.md"] === "A's text\n", "A's note to take the original name");
+  const rename = b.vault.rename.bind(b.vault);
+  let assigned: string | undefined;
+  b.vault.rename = async (file, path) => {
+    const original = file.path;
+    await rename(file, path);
+    if (original === b.path("Untitled.md") && path !== original) {
+      assigned = path.slice(b.mount.length + 1);
+      b.crash();
+    }
+  };
+  b.online();
+  await until(() => assigned !== undefined, "B to move the note to the assigned name");
+  await b.start();
+  await settle(6_000);
+  const relay = await w.relayTexts();
+  expect(relay["Untitled.md"]).toBe("A's text\n");
+  expect(relay[assigned!]).toBe("B's draft at the assigned name\n");
 });

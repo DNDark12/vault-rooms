@@ -19,6 +19,7 @@ import {
   originalOfConflictCopy,
   isConflictCopyPath,
   normalizeFolderPath,
+  resolveCanPushLocalEdits,
   resolveRoomMountPath,
   type MountedRoomState,
   type VaultAdapter,
@@ -41,6 +42,7 @@ export type RoomMountControllerDeps = Pick<
   ensureCrdtSession(roomId: string, relativePath: string, brandNewNote: boolean): Promise<void>;
   /** Keeps edits that were not shared as copies, when the user may only view the room from now on. */
   keepUnsharedEdits?(roomId: string, state: MountedRoomState): Promise<void>;
+  flushOldMount?(state: MountedRoomState, room: RoomSummary): Promise<void>;
   handleCrdtRoomSnapshot?: CrdtWsBridge["handleRoomSnapshot"];
   stopWatchingRoom(roomId: string): void;
   watchMountedRoom(roomId: string): void;
@@ -105,6 +107,10 @@ export class RoomMountController {
       ? settings.forgottenRoomFolders?.find((entry) => entry.roomId === room.id)?.mountPath
       : undefined;
     const requested = previousFolder ?? configured;
+    if (!normalizeFolderPath(requested)) {
+      new Notice("Vault Rooms: choose a folder inside the vault. The entire vault cannot be mounted as a room.");
+      return;
+    }
     const mountPath = await this.avoidFilesOfGoneRoom(room, requested);
     if (mountPath === undefined || !this.isActiveServer(server.id)) return;
     const staysInPlace = mounted && !mounted.unmounted && isSameFolder(mounted.mountPath, mountPath);
@@ -118,6 +124,22 @@ export class RoomMountController {
       return;
     }
     if (mountPath !== configured) settings.roomMountPaths[room.id] = mountPath || "/";
+    if (mounted && !isSameFolder(mounted.mountPath, mountPath)) {
+      try {
+        await this.deps.flushOldMount?.(mounted, room);
+      } catch (error) {
+        console.warn(`Vault Rooms: could not share every pending edit in "${mounted.mountPath}".`, error);
+        new Notice(`Vault Rooms: the room still uses "${mounted.mountPath}" so its unsynced work can be shared. Try mounting again when the relay is available.`, 15000);
+        return;
+      }
+      if (!this.isActiveServer(server.id) || settings.mountedRooms[room.id] !== mounted) return;
+      this.deps.stopWatchingRoom(room.id);
+      this.deps.unsubscribeRoom(room.id);
+      this.deps.unbindCrdtRoom(room.id);
+      await this.deps.disposeCrdtRoom?.(room.id);
+      if (!this.isActiveServer(server.id) || settings.mountedRooms[room.id] !== mounted) return;
+      delete settings.mountedRooms[room.id];
+    }
     const state = (settings.mountedRooms[room.id] = settings.mountedRooms[room.id] ?? {
       roomId: room.id,
       serverId: server.id,
@@ -152,13 +174,14 @@ export class RoomMountController {
     attempt: MountAttempt
   ): Promise<void> {
     // Persist current write access before reconciling local files.
-    const canPushLocalEdits = room.permissions.includes("sync:push");
+    const canPushLocalEdits = resolveCanPushLocalEdits(room, state);
     if (!canPushLocalEdits && state.canPushLocalEdits) {
       // Edits from before the room became read-only are found and kept while it still counts as writable.
       await this.deps.getSyncEngine().reconcileLocalEdits(state);
       await this.deps.keepUnsharedEdits?.(room.id, state);
     }
     state.canPushLocalEdits = canPushLocalEdits;
+    state.writePaths = room.writePaths;
     state.crdtEnabled = room.crdtEnabled;
     state.blockExecutables = Boolean(room.blockExecutables);
     if (room.blockedFileExtensions) state.blockedFileExtensions = room.blockedFileExtensions;
@@ -199,7 +222,7 @@ export class RoomMountController {
       // Also when it was mounted at the start and lost its watcher since, for example with its access.
       attempt.watched = false;
     }
-    const knownRelativePaths = new Set(files.files.map((file) => portablePathKey(file.relativePath)));
+    const knownRelativePaths = new Set(files.files.filter((file) => !file.deleted).map((file) => portablePathKey(file.relativePath)));
     // Leave unsynced Markdown on disk for the next CRDT handshake, as the socket snapshot does.
     const pendingText = new Set(state.pendingCrdtTextPaths?.map(portablePathKey));
     const liveKeys = new Set(files.files.filter((file) => !file.deleted).map((file) => portablePathKey(file.relativePath)));
@@ -262,8 +285,7 @@ export class RoomMountController {
     // device, mountPath is the real sourcePath folder, which typically already has real content
     // before the room ever existed - without this, that pre-existing content would just sit there
     // forever, since the local file watcher only reacts to *future* edits. Push anything under
-    // mountPath the server has never heard of (skips anything it already knows about, including
-    // tombstoned/deleted paths - those are intentional server-side deletions, not "missing" files).
+    // mountPath with no live entry. A new file can reuse a tombstoned name.
     //
     // Never push existing local files into a read-only room.
     if (canPushLocalEdits) {
@@ -293,9 +315,11 @@ export class RoomMountController {
     }
 
     if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
-    // Finished: an attempt that starts while the settings are saved must not take this one's result back.
-    this.mountAttempts.delete(room.id);
     this.deps.watchMountedRoom(room.id);
+    // A file downloaded early can be edited while the rest of the room is still mounting.
+    await syncEngine.reconcileLocalEdits(state);
+    if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
+    this.mountAttempts.delete(room.id);
     this.deps.subscribeRoom(room.id);
     await this.deps.saveSettings();
     this.deps.renderOpenRoomsViews();
@@ -322,7 +346,7 @@ export class RoomMountController {
     let blocked = 0;
     for (const localPath of localPaths) {
       const relativePath = relativePathWithinMount(localPath, state.mountPath);
-      if (relativePath === null || !isSyncableRelativePath(relativePath, configDir) || known.has(portablePathKey(relativePath)) ||
+      if (relativePath === null || !resolveCanPushLocalEdits(undefined, state, relativePath) || !isSyncableRelativePath(relativePath, configDir) || known.has(portablePathKey(relativePath)) ||
         pendingText.has(portablePathKey(relativePath)) || isJournalPathProtected(state, relativePath) || isMountedPathBlocked(state, relativePath)) {
         continue;
       }
@@ -340,6 +364,7 @@ export class RoomMountController {
         }
         continue;
       }
+      if (await this.deps.getSyncEngine().isUnwatchedReplacement?.(state, relativePath) === false) continue;
       paths.push(relativePath);
     }
     return { paths, blocked };
@@ -618,7 +643,7 @@ export class RoomMountController {
    *  Known only while the list of rooms is loaded, so while it has the room in question. */
   private isGone(state: MountedRoomState, roomId: string): boolean {
     const isVisible = (id: string) => this.deps.visibleRooms.some((room) => room.id === id);
-    return state.unmounted === true && !this.mountAttempts.has(state.roomId) && state.serverId !== undefined &&
+    return !this.mountAttempts.has(state.roomId) && state.serverId !== undefined &&
       this.isActiveServer(state.serverId) && isVisible(roomId) && !isVisible(state.roomId);
   }
 

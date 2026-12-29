@@ -1,5 +1,5 @@
-import { Compartment, EditorState, Text, type Extension } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
+import { Compartment, EditorState, Prec, Text, Transaction, type Extension } from "@codemirror/state";
+import { EditorView, keymap } from "@codemirror/view";
 import * as Y from "yjs";
 import { yCollab } from "y-codemirror.next";
 import type { CrdtSession, CrdtSessionManager } from "./crdtSession.js";
@@ -26,7 +26,14 @@ export function buildCrdtEditorExtension(
   undoManager: Y.UndoManager,
   presence: CrdtPresenceAdapter
 ): Extension {
-  return [EditorState.lineSeparator.of("\n"), yCollab(ytext, presence, { undoManager })];
+  const undo = () => { undoManager.undo(); return true; };
+  const redo = () => { undoManager.redo(); return true; };
+  // Consume the key even with an empty Yjs history. The host history may contain remote edits.
+  return [EditorState.lineSeparator.of("\n"), yCollab(ytext, presence, { undoManager }), Prec.highest(keymap.of([
+    { key: "Mod-z", run: undo, preventDefault: true },
+    { key: "Mod-y", run: redo, preventDefault: true },
+    { key: "Mod-Shift-z", run: redo, preventDefault: true }
+  ]))];
 }
 
 export type CrdtEditorTarget = { roomId: string; relativePath: string };
@@ -36,6 +43,7 @@ export type CrdtEditorControllerDeps = {
   getSessionManager: () => CrdtSessionManager | undefined;
   /** Resolves a vault path to its mounted CRDT room target. */
   resolveCrdtTarget: (vaultPath: string) => CrdtEditorTarget | undefined;
+  getViewPath?: (view: EditorView) => string | undefined;
   onDraftPreserved?: (relativePath: string) => void;
 };
 
@@ -246,6 +254,7 @@ export class CrdtEditorController {
     // with the document this same device had just made (see ensureSessionIfKnown). When the document
     // isn't established yet, leave the view unbound and let the next reconcile pass pick it up.
     const session = await sessionManager.ensureSessionIfKnown(target.roomId, target.relativePath);
+    if (!this.isCurrentTarget(view, target)) return;
     if (draft) {
       let preserved = false;
       while (draft.current || draft.pendingCopies.size > 0) {
@@ -278,7 +287,7 @@ export class CrdtEditorController {
     // unbound/rebound it onto a different target. Reference equality against the exact target this
     // call started with (not sameTarget's value equality) - only the bindView call that actually owns
     // the current map entry should be allowed to apply its result.
-    if (!current || current.target !== target) {
+    if (!current || !this.isCurrentTarget(view, target)) {
       return;
     }
     sessionManager.bindToEditor(target.roomId, target.relativePath);
@@ -290,6 +299,7 @@ export class CrdtEditorController {
       const changes = textEdits(view.state.doc.toString(), session.ytext.toJSON());
       view.dispatch({
         changes: changes.map(({ from, to, insert }) => ({ from, to, insert: Text.of(insert.split("\n")) })),
+        annotations: Transaction.addToHistory.of(false),
         effects: this.compartment.reconfigure(buildCrdtEditorExtension(session.ytext, undoManager, presence))
       });
       this.detachedEdits.delete(view);
@@ -313,7 +323,7 @@ export class CrdtEditorController {
   /** The document's text is about to replace the editor's. Hands over what was typed before, or keeps it as a copy when
    *  it is not known which text it was typed in. */
   private async takeTypedText(view: EditorView, target: CrdtEditorTarget, sessionManager: CrdtSessionManager, session: CrdtSession): Promise<void> {
-    while (this.bound.get(view)?.target === target) {
+    while (this.isCurrentTarget(view, target)) {
       const edits = this.detachedEdits.get(view);
       if (edits?.current !== view.state.doc) return;
       const text = edits.current.toString();
@@ -327,6 +337,25 @@ export class CrdtEditorController {
       this.detachedEdits.delete(view);
       return;
     }
+  }
+
+  private isCurrentTarget(view: EditorView, target: CrdtEditorTarget): boolean {
+    if (this.bound.get(view)?.target !== target) return false;
+    if (!this.deps.getViewPath) return true;
+    const path = this.deps.getViewPath(view);
+    return path !== undefined && sameTarget(this.deps.resolveCrdtTarget(path), target);
+  }
+
+  async capturePendingTyping(session: CrdtSession): Promise<boolean> {
+    const manager = this.deps.getSessionManager();
+    if (!manager) return false;
+    let waiting = false;
+    for (const [view, binding] of this.bound) {
+      if (binding.presence || !sameTarget(binding.target, session) || !this.isCurrentTarget(view, binding.target)) continue;
+      await this.takeTypedText(view, binding.target, manager, session);
+      waiting ||= this.isCurrentTarget(view, binding.target);
+    }
+    return waiting;
   }
 
   private unbindView(view: EditorView): void {

@@ -7,14 +7,14 @@ function holdOpening(device: Device, step: "load" | "handshake"): () => void {
   let release!: () => void;
   const released = new Promise<void>((resolve) => { release = resolve; });
   const deps = (device.crdt as unknown as { deps: {
-    docStore: { load: (...args: unknown[]) => Promise<unknown> };
+    docStore: { loadDocument: (...args: unknown[]) => Promise<unknown> };
     send: (message: { type: string }) => boolean | void;
   } }).deps;
   if (step === "load") {
     // The first load only asks whether a document was saved.
-    const load = deps.docStore.load.bind(deps.docStore);
+    const load = deps.docStore.loadDocument.bind(deps.docStore);
     let loads = 0;
-    deps.docStore.load = async (...args) => {
+    deps.docStore.loadDocument = async (...args) => {
       const state = await load(...args);
       if (loads++ > 0) await released;
       return state;

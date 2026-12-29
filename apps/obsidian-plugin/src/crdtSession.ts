@@ -1,8 +1,8 @@
 import * as Y from "yjs";
-import { assertPortablePath, isCrdtEligiblePath, portablePathKey, type FileIdentity, type SyncClientMessage, type SyncServerMessage } from "@vault-rooms/protocol";
+import { assertPortablePath, isCrdtEligiblePath, MAX_CRDT_DOCUMENT_BYTES, portablePathKey, type FileIdentity, type SyncClientMessage, type SyncServerMessage } from "@vault-rooms/protocol";
 import { CRDT_TEXT_KEY } from "vault-rooms-relay/embedded-core";
 import type { CrdtDocStore, CrdtRoomAccessOptions } from "./crdtDocStore.js";
-import { addsNothingTo, applyTextEdits, mergeTexts, reconcileYTextWithDiskText, typedBy, type OwnTyping, type TextEdit } from "./crdtReconcile.js";
+import { addsNothingTo, applyTextEdits, mergeTexts, reconcileYTextWithDiskText, textEdits, typedBy, type OwnTyping, type TextEdit } from "./crdtReconcile.js";
 import { CrdtPresenceSession } from "./crdtPresence.js";
 
 /** Origin tag applied when hydrating a Y.Doc from persisted state (contract 1.12) - never sent
@@ -149,6 +149,11 @@ export type CrdtSession = {
   roomId: string;
   relativePath: string;
   epoch: number;
+  fileId?: string;
+  /** The cached update predates identity metadata and needs shared Yjs history to prove its origin. */
+  unidentifiedCache?: boolean;
+  /** A replacement took this path before the old file could be reconciled. */
+  foreignDiskBase?: boolean;
   doc: Y.Doc;
   ytext: Y.Text;
   /** Whether this session is currently bound to an open CM6 editor (crdtEditorBinding.ts). While
@@ -275,7 +280,7 @@ export type CrdtSessionManagerDeps = {
    *  the last changes when that is not certain. */
   onTextShared?: (roomId: string, relativePath: string, sha256: string, isCertain: boolean, isDeleted: boolean) => void;
   /** Whether this device may only read the room. */
-  isReadOnly?: (roomId: string) => boolean;
+  isReadOnly?: (roomId: string, relativePath: string) => boolean;
   /** The Yjs client id that this device last typed in the note as; see `onTyped`. */
   typedAs?: (roomId: string, relativePath: string) => number | undefined;
   /** This device has typed in the note as this Yjs client. Returns whether that is kept, so that it need not be told again. */
@@ -329,6 +334,7 @@ export type CrdtSessionManagerDeps = {
   onSessionRetiring?: (roomId: string, relativePath: string) => void;
   /** Lets the editor controller attach open views after a replacement/new session becomes live. */
   onSessionOpened?: (roomId: string, relativePath: string) => void;
+  beforeMaterializingEditor?: (session: CrdtSession) => Promise<boolean>;
   /** A local create confirmed by the relay, before its first materialized update. */
   onDocumentCreated?: (roomId: string, relativePath: string, baseline: NonNullable<ResolvedCrdtCreate["baseline"]> & { epoch: number }) => void;
   /** Called when the server assigned this device's brand-new note a different path than the one it
@@ -337,6 +343,7 @@ export type CrdtSessionManagerDeps = {
    *  file has already been moved to `relativePath` by the time this fires - main.ts uses it to tell
    *  the user why the note they just made is now called something else. */
   onPathReassigned?: (roomId: string, requestedRelativePath: string, relativePath: string) => void;
+  onBeforePathReassigned?: (roomId: string, operationId: string, requestedPath: string, relativePath: string, identity: FileIdentity) => Promise<void>;
   createRequestId?: () => string;
   schedule?: (fn: () => void, ms: number) => number;
   cancel?: (id: number) => void;
@@ -374,7 +381,8 @@ export interface CrdtWsBridge {
   /** Records a document's epoch learned from a `remote_file_change` announce/materialize, so the disk
    *  write it triggers can't make this device try to create a document the server already has - see
    *  the implementation's doc comment for the feedback loop this prevents. */
-  registerKnownEpoch(roomId: string, relativePath: string, epoch: number): void;
+  registerKnownEpoch(roomId: string, relativePath: string, epoch: number, fileId?: string): void;
+  rememberSharedRename?(roomId: string, relativePath: string, identity: FileIdentity): void;
   /** Call with every snapshot, after `handleRoomSnapshot`: documents that waited for it reconnect now, except
    *  those of `replacedPaths`, whose name the relay has given to another note. Those send nothing until
    *  `forgetLocalDelete` retires them. */
@@ -411,6 +419,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
   private readonly syncWaiters = new Set<(reason: Error) => void>();
   private readonly knownEpoch = new Map<string, number>();
   private readonly knownPaths = new Map<string, string>();
+  private readonly knownFileIds = new Map<string, { epoch: number; fileId: string }>();
   private readonly collisionKeys = new Set<string>();
   private readonly collisionPaths = new Map<string, Set<string>>();
   private readonly recoveringCollisionKeys = new Set<string>();
@@ -431,7 +440,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
    *  see `renameSession`. */
   private readonly pendingRename = new Map<
     string,
-    { resolve: (acked: AckedRename) => void; reject: (error: Error) => void; isSourceKnown?: () => boolean }
+    { roomId: string; resolve: (acked: AckedRename) => void; reject: (error: Error) => void; isSourceKnown?: () => boolean }
   >();
   /** Requests for the relay's whole document at a path that this device does not have open; see `requestDocument`. */
   private readonly pendingDocuments = new Map<
@@ -464,7 +473,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
   /** Open documents whose name the relay does not know. See `missingDocuments`. */
   private readonly missingKeys = new Set<string>();
   /** Per room, the keys of the notes in the last snapshot, by file identity where the relay sends it. */
-  private readonly snapshotNames = new Map<string, { keys: Set<string>; byIdentity: Map<string, string>; identified: boolean }>();
+  private readonly snapshotNames = new Map<string, { keys: Set<string>; byIdentity: Map<string, string>; paths: Map<string, string>; identified: boolean }>();
   /** Notes this device has just created, while they open. The relay has them empty, and that must not reach the file
    *  before its text is in the document. */
   private readonly creatingKeys = new Set<string>();
@@ -486,7 +495,9 @@ export class CrdtSessionManager implements CrdtWsBridge {
   /** True when this device keeps a document for the note at this epoch, open or saved. */
   async hasDocument(roomId: string, relativePath: string, epoch: number): Promise<boolean> {
     if (this.sessions.get(sessionKey(roomId, relativePath))?.epoch === epoch) return true;
-    return await this.withCacheAccess(roomId, () => this.deps.docStore.load(roomId, relativePath, epoch)) !== null;
+    const cached = await this.withCacheAccess(roomId, () => this.deps.docStore.loadDocument(roomId, relativePath, epoch));
+    const fileId = this.deps.noteIdentity?.(roomId, relativePath)?.fileId;
+    return cached !== null && (!cached.fileId || !fileId || cached.fileId === fileId);
   }
 
   private async reportSharedText(session: CrdtSession, isDeleted = false): Promise<void> {
@@ -506,16 +517,18 @@ export class CrdtSessionManager implements CrdtWsBridge {
   /** Compare the exact tracked epoch without opening a session or sending traffic. */
   async matchesDiskBaseline(roomId: string, relativePath: string, epoch: number, text: string): Promise<boolean> {
     const session = this.sessions.get(sessionKey(roomId, relativePath));
-    if (session?.epoch === epoch) return session.diskText === text || session.baseText === text || session.ytext.toJSON() === text;
+    if (session?.epoch === epoch) return session.synced === true && !session.unproven &&
+      (session.diskText === text || session.baseText === text || session.ytext.toJSON() === text);
     return await this.readSaved(roomId, relativePath, epoch, (saved) => saved.toJSON()) === text;
   }
 
   private async readSaved<T>(roomId: string, relativePath: string, epoch: number, read: (saved: Y.Text) => T): Promise<T | undefined> {
-    const persisted = await this.withCacheAccess(roomId, () => this.deps.docStore.load(roomId, relativePath, epoch));
-    if (!persisted) return undefined;
+    const cached = await this.withCacheAccess(roomId, () => this.deps.docStore.loadDocument(roomId, relativePath, epoch));
+    const fileId = this.deps.noteIdentity?.(roomId, relativePath)?.fileId;
+    if (!cached || (cached.fileId && fileId && cached.fileId !== fileId)) return undefined;
     const doc = new Y.Doc();
     try {
-      Y.applyUpdate(doc, persisted, HYDRATE_ORIGIN);
+      Y.applyUpdate(doc, cached.state, HYDRATE_ORIGIN);
       return read(doc.getText(CRDT_TEXT_KEY));
     } finally {
       doc.destroy();
@@ -541,6 +554,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     this.snapshotNames.set(roomId, {
       identified: live.every((file) => file.crdtEpoch === undefined || file.fileIdentity !== undefined),
       keys: liveKeys,
+      paths: new Map(live.map((file) => [sessionKey(roomId, file.relativePath), file.relativePath])),
       byIdentity: new Map(live.flatMap((file) => file.fileIdentity ? [[identityKey(file.fileIdentity), sessionKey(roomId, file.relativePath)]] : []))
     });
     for (const file of files) {
@@ -555,8 +569,11 @@ export class CrdtSessionManager implements CrdtWsBridge {
       if (file.deleted && !this.sessions.has(key) && !this.pendingSessionOpen.has(key)) {
         this.knownEpoch.delete(key);
         this.knownPaths.delete(key);
+        this.knownFileIds.delete(key);
       }
       if (!file.deleted && file.crdtEpoch !== undefined && !this.deps.isPathProtectedByJournal?.(roomId, file.relativePath)) {
+        if (file.fileIdentity) this.knownFileIds.set(key, file.fileIdentity);
+        else this.knownFileIds.delete(key);
         this.knownEpoch.set(sessionKey(roomId, file.relativePath), file.crdtEpoch);
         this.knownPaths.set(sessionKey(roomId, file.relativePath), file.relativePath);
       }
@@ -628,6 +645,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
       for (const saved of persisted) await this.deps.docStore.deleteEpoch(roomId, saved.path, saved.epoch);
       this.knownEpoch.delete(key);
       this.knownPaths.delete(key);
+      this.knownFileIds.delete(key);
       this.collisionPaths.delete(key);
       this.collisionKeys.delete(key);
     } finally {
@@ -745,7 +763,10 @@ export class CrdtSessionManager implements CrdtWsBridge {
     const { roomId, relativePath } = session;
     const text = await this.deps.readDiskText(roomId, relativePath);
     if (text !== null && !this.disposed && session.boundToEditor && session.relativePath === relativePath &&
-        this.sessions.get(sessionKey(roomId, relativePath)) === session && session.ytext.toJSON() === text) this.noteBaseText(session, text);
+        this.sessions.get(sessionKey(roomId, relativePath)) === session && session.ytext.toJSON() === text) {
+      this.noteBaseText(session, text);
+      if (session.savedRevision !== session.revision) this.schedulePersist(session, true);
+    }
   }
 
   /** An editor takes over a note whose file has an edit that cannot be compared yet. The editor would show the
@@ -984,11 +1005,12 @@ export class CrdtSessionManager implements CrdtWsBridge {
    * `ensureSession` adopt the existing document instead. Never downgrades a newer epoch, and never
    * touches an already-open session (that path has its own epoch/handshake handling).
    */
-  registerKnownEpoch(roomId: string, relativePath: string, epoch: number): void {
+  registerKnownEpoch(roomId: string, relativePath: string, epoch: number, fileId?: string): void {
     if (this.isPathBlocked(roomId, relativePath) || !isCrdtEligiblePath(relativePath) || !this.deps.isRoomCrdtEnabled(roomId)) {
       return;
     }
     const key = sessionKey(roomId, relativePath);
+    if (fileId && (this.knownEpoch.get(key) ?? epoch) <= epoch) this.knownFileIds.set(key, { epoch, fileId });
     if (this.sessions.has(key)) {
       return;
     }
@@ -1049,7 +1071,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
   }
 
   private replaceLineBreaks(session: CrdtSession): boolean {
-    if (this.deps.isReadOnly?.(session.roomId)) return false;
+    if (this.deps.isReadOnly?.(session.roomId, session.relativePath)) return false;
     const edits: TextEdit[] = [...session.ytext.toJSON().matchAll(/\r(\n?)/g)].map(({ index, 1: lineFeed }) => ({ from: index, to: index + 1, insert: lineFeed ? "" : "\n" }));
     if (edits.length > 0) applyTextEdits(session.ytext, edits, LOCAL_ORIGIN);
     return edits.length > 0;
@@ -1428,7 +1450,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     const requestId = this.createRequestId();
     const fileIdentity = this.renameIdentity(roomId, oldRelativePath);
     return new Promise((resolve, reject) => {
-      this.pendingRename.set(requestId, { resolve, reject, isSourceKnown });
+      this.pendingRename.set(requestId, { roomId, resolve, reject, isSourceKnown });
       // A dropped send never produces a reply, so waiting on one would hang this promise - and with it the
       // room's rename chain and every later ensureSession for the destination path.
       if (this.deps.send({ type: "crdt_rename", requestId, operationId, roomId, oldRelativePath, relativePath, ...(fileIdentity && { fileIdentity }) }) === false) {
@@ -1557,6 +1579,9 @@ export class CrdtSessionManager implements CrdtWsBridge {
 
     this.knownEpoch.delete(oldKey);
     this.knownPaths.delete(oldKey);
+    const knownIdentity = this.knownFileIds.get(oldKey);
+    this.knownFileIds.delete(oldKey);
+    if (knownIdentity) this.knownFileIds.set(newKey, knownIdentity);
     this.knownEpoch.set(newKey, epoch);
     this.knownPaths.set(newKey, newRelativePath);
     await this.withCacheAccess(roomId, async () => {
@@ -1618,12 +1643,15 @@ export class CrdtSessionManager implements CrdtWsBridge {
     requestedPath: string,
     requestedKey: string,
     requestedGeneration: number,
-    { resent = false, isFileAway = () => false, moveToFreeName }: OpenOptions
+    { resent = false, isFileAway = () => false, moveToFreeName, operationId }: OpenOptions
   ): Promise<CrdtSession> {
     this.assertOpenCurrent(roomId, requestedPath, requestedKey, requestedGeneration);
     const epoch = created.epoch;
     const relativePath = created.relativePath;
     const key = sessionKey(roomId, relativePath);
+    const trackedId = this.deps.noteIdentity?.(roomId, relativePath)?.fileId;
+    const fileId = created.fileId ?? trackedId;
+    let foreignDiskBase = Boolean(created.fileId && trackedId && created.fileId !== trackedId);
     const assignedGeneration = this.identityGenerations.get(key) ?? 0;
     this.assertOpenCurrent(roomId, relativePath, key, assignedGeneration);
     // Case/normalization aliases still name this document. The vault rename journal owns any
@@ -1643,6 +1671,9 @@ export class CrdtSessionManager implements CrdtWsBridge {
       }
       const isCurrent = () => !isFileAway();
       let newPath: string | undefined;
+      if (isCurrent() && operationId && created.fileId) {
+        await this.deps.onBeforePathReassigned?.(roomId, operationId, requestedPath, relativePath, { fileId: created.fileId, epoch });
+      }
       if (isCurrent() && await this.deps.renameDiskFile(roomId, requestedPath, relativePath, { isCurrent })) newPath = relativePath;
       // Whatever has the assigned name now is another file. The queued rename of the note's own one goes on from there.
       else isAway = true;
@@ -1655,7 +1686,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
       if (newPath) this.deps.onPathReassigned?.(roomId, requestedPath, newPath);
     }
     const existing = this.sessions.get(key);
-    if (existing && existing.epoch === epoch) {
+    if (existing && existing.epoch === epoch && (!fileId || !existing.fileId || existing.fileId === fileId)) {
       if (!existing.boundToEditor) {
         // An already-open session that isn't bound to a live editor got here via a repeat
         // create/modify watcher event - the only way that happens is something wrote to disk
@@ -1678,7 +1709,19 @@ export class CrdtSessionManager implements CrdtWsBridge {
       this.sessions.delete(key);
     }
 
-    const persisted = await this.withCacheAccess(roomId, () => this.deps.docStore.load(roomId, relativePath, epoch));
+    const cached = await this.withCacheAccess(roomId, async () => {
+      const candidate = await this.deps.docStore.loadDocument(roomId, relativePath, epoch);
+      if (!candidate || (candidate.fileId && candidate.fileId === fileId) ||
+          (!created.documentCreatedNow && (!candidate.fileId || !fileId))) return candidate;
+      foreignDiskBase = true;
+      if (this.deps.preserveRecoveredText) {
+        const text = textOf(candidate.state);
+        if (text) await this.deps.preserveRecoveredText(roomId, relativePath, text, null);
+      }
+      return null;
+    });
+    const persisted = cached?.state;
+    const unidentifiedCache = Boolean(cached && (!cached.fileId || cached.fileId !== created.fileId) && this.deps.noteIdentity);
     this.assertOpenCurrent(roomId, requestedPath, requestedKey, requestedGeneration);
     this.assertOpenCurrent(roomId, relativePath, key, assignedGeneration);
     const diskText = isAway || isFileAway(relativePath) ? null : await this.deps.readDiskText(roomId, relativePath);
@@ -1721,6 +1764,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
       roomId,
       relativePath,
       epoch,
+      fileId,
+      ...(foreignDiskBase && !created.documentCreatedNow && { foreignDiskBase: true }),
       doc,
       ytext,
       boundToEditor: existing?.boundToEditor ?? false,
@@ -1730,7 +1775,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
       ...(unsettled && { unsettled }),
       ...(persisted && !seeded ? { savedRevision: 0 } : {}),
       // The answer to a create that was sent again can be older than what the relay has under this name now.
-      ...(resent || (persisted && this.needsProof(roomId, relativePath, created.fileId)) ? { unproven: true } : {}),
+      ...(unidentifiedCache && { unidentifiedCache: true, unsent: true }),
+      ...(resent || unidentifiedCache || (persisted && this.needsProof(roomId, relativePath, created.fileId)) ? { unproven: true } : {}),
       ...(created.documentCreatedNow && { createdHere: true }),
       updateHandler: () => undefined,
       initialSync,
@@ -1781,6 +1827,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
       if (this.isPathBlocked(session.roomId, session.relativePath) || this.isAwaitingVerification(session.roomId, session.relativePath)) {
         return this.setUnsent(session, true);
       }
+      if (this.rejectLargeUpdate(session, update)) return;
       const sent = this.deps.send({
         type: "crdt_update",
         requestId: this.createRequestId(),
@@ -1948,6 +1995,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     const fileHash = this.deps.documentFileHash?.(roomId, relativePath);
     const baselineHash = this.deps.diskBaselineHash?.(roomId, relativePath);
     if (tracked || diskText === relayText) return "none";
+    if (session.foreignDiskBase) return "unknown";
     const relayClocks = Y.decodeStateVector(Y.encodeStateVector(relay));
     const clocks = Y.decodeStateVector(Y.encodeStateVector(doc));
     if (relayClocks.size === 0 && clocks.size === 0) {
@@ -1971,7 +2019,15 @@ export class CrdtSessionManager implements CrdtWsBridge {
       if (typed && addsNothingTo(diskText, relayText, { base: text, typed: { text: typed.newer } })) return "relay";
       // With some of what was sent in the file, whole or changed since, the edit did not start from the document. Taken
       // from there, it would add that text a second time.
-      const fromDocument = typed ? "unknown" : "document";
+      const relayInserts = textEdits(text, relayText).filter((edit) => edit.insert.trim());
+      const sharesNewText = relayInserts.length > 0 && textEdits(text, diskText).some((edit) => {
+        const inserted = edit.insert.trim();
+        return inserted.length > 0 && relayInserts.some((remote) => {
+          const received = remote.insert.trim();
+          return remote.from === edit.from && inserted.length >= 8 && received.startsWith(inserted.slice(0, 8));
+        });
+      });
+      const fromDocument = typed || sharesNewText ? "unknown" : "document";
       if (startedFromDocument) return fromDocument;
       // Saved from an editor whose later text the document has. Whether another program deleted that text instead
       // cannot be told, so it stays.
@@ -2062,6 +2118,27 @@ export class CrdtSessionManager implements CrdtWsBridge {
     return !identity || this.snapshotNames.get(roomId)?.byIdentity.get(identityKey(identity)) !== sessionKey(roomId, renamedTo);
   }
 
+  /** The current name of the same tracked document, if the relay identifies it elsewhere. */
+  sharedRenameDestination(roomId: string, relativePath: string): string | undefined {
+    const identity = this.deps.noteIdentity?.(roomId, relativePath);
+    if (!identity) return;
+    const names = this.snapshotNames.get(roomId);
+    const key = names?.byIdentity.get(identityKey(identity));
+    if (key && key !== sessionKey(roomId, relativePath)) return names?.paths.get(key);
+  }
+
+  rememberSharedRename(roomId: string, relativePath: string, identity: FileIdentity): void {
+    const names = this.snapshotNames.get(roomId);
+    if (!names) return;
+    const key = sessionKey(roomId, relativePath);
+    names.byIdentity.set(identityKey(identity), key);
+    names.paths.set(key, relativePath);
+  }
+
+  hasSharedIdentity(roomId: string, relativePath: string, identity: FileIdentity): boolean {
+    return this.snapshotNames.get(roomId)?.byIdentity.get(identityKey(identity)) === sessionKey(roomId, relativePath);
+  }
+
   /** The note this device renamed is gone from the relay, so its file becomes a new note under the new name. Moves
    *  text that only the document has into the file, then drops the document. */
   async releaseRenamedNote(roomId: string, oldRelativePath: string, relativePath: string): Promise<void> {
@@ -2118,7 +2195,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
         let revision: number;
         do {
           revision = session.revision;
-          await this.deps.docStore.save(roomId, session.relativePath, session.epoch, Y.encodeStateAsUpdate(session.doc), true);
+          await this.deps.docStore.save(roomId, session.relativePath, session.epoch, Y.encodeStateAsUpdate(session.doc), true, session.unproven ? undefined : session.fileId);
         } while (session.revision !== revision);
       }
       for (const session of sessions) {
@@ -2129,6 +2206,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
         if (key.startsWith(`${roomId}\0`)) {
           this.knownEpoch.delete(key);
           this.knownPaths.delete(key);
+          this.knownFileIds.delete(key);
         }
       }
       if (!paused) await this.deps.docStore.deleteRoom(roomId, keepPaths);
@@ -2161,7 +2239,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
         if (this.sessions.get(sessionKey(roomId, session.relativePath)) !== session) continue;
         let savedLatestRevision: boolean;
         do {
-          await this.deps.docStore.save(roomId, session.relativePath, session.epoch, snapshot.state, snapshot.retainPriorEpochs);
+          await this.deps.docStore.save(roomId, session.relativePath, session.epoch, snapshot.state, snapshot.retainPriorEpochs, session.unproven ? undefined : session.fileId);
           savedLatestRevision = session.revision === snapshot.revision;
           if (!savedLatestRevision) {
             snapshot.revision = session.revision;
@@ -2211,6 +2289,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
         const key = sessionKey(message.roomId, message.relativePath);
         this.knownEpoch.set(key, message.epoch);
         this.knownPaths.set(key, message.relativePath);
+        this.knownFileIds.set(key, { epoch: message.epoch, fileId: message.documentId });
         this.pendingCreate.delete(message.requestId);
         // `adopted` decides whether the local disk copy is this document's only content (created now)
         // or a duplicate of what the server already holds - see openSession's seeding branch.
@@ -2324,13 +2403,17 @@ export class CrdtSessionManager implements CrdtWsBridge {
             return;
           }
           const identity = this.deps.noteIdentity?.(session.roomId, session.relativePath);
-          const isStillEmpty = isEmpty && (session.createdHere === true || (!this.doubtedKeys.has(key) && identity !== undefined &&
+          const isStillEmpty = isEmpty && !session.unidentifiedCache && (session.createdHere === true || (!this.doubtedKeys.has(key) && identity !== undefined &&
             this.snapshotNames.get(session.roomId)?.byIdentity.get(identityKey(identity)) === key));
-          if (!isStillEmpty && !sharesHistory(session.doc, relayUpdate)) {
+          if (!isStillEmpty && !(isEmpty && session.ytext.length === 0) && !sharesHistory(session.doc, relayUpdate)) {
             await this.leaveForeignNote(session, relayUpdate);
             return;
           }
           session.unproven = false;
+          if (session.unidentifiedCache) {
+            session.unidentifiedCache = false;
+            this.schedulePersist(session);
+          }
           // The document may have moved on from its file while it was not allowed to write. An edit in the file is
           // then of the older text, and compared with the document it would delete the rest.
           this.materializeIfBehind(session);
@@ -2345,8 +2428,17 @@ export class CrdtSessionManager implements CrdtWsBridge {
           // Obsidian's autosave is allowed to lag behind its CM6/Y.Doc content, so reconciling that
           // stale disk snapshot here would emit a real local delete and clear the editor/server.
           if (!session.boundToEditor) {
-            await this.adoptSettledDisk(session);
-            await this.reconcileAgainstDisk(session, session.roomId, session.relativePath, LOCAL_ORIGIN);
+            rememberIncluded(session, session.settledDiskText);
+            if (await this.deps.beforeMaterializingEditor?.(session)) {
+              // The waiting editor takes the merged document directly after initialSync. Giving
+              // Obsidian a disk change first would merge its outstanding typing into the tab again.
+              session.diskText = session.settledDiskText ?? session.diskText;
+              session.settledDiskText = undefined;
+              this.materializeIfBehind(session);
+            } else {
+              await this.adoptSettledDisk(session);
+              await this.reconcileAgainstDisk(session, session.roomId, session.relativePath, LOCAL_ORIGIN);
+            }
           }
         } catch (error) {
           this.retryHandshake(session, error instanceof Error ? error : new Error(String(error)));
@@ -2371,6 +2463,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
         if (!session || session.unproven || session.unsettled || session.epoch !== message.epoch || this.isHeldForSnapshot(session.roomId, session.relativePath)) return;
         const remoteSv = fromBase64(message.stateVector);
         const diff = Y.encodeStateAsUpdate(session.doc, remoteSv);
+        if (this.rejectLargeUpdate(session, diff)) return;
         const sent = this.deps.send({
           type: "crdt_sync_step2",
           requestId: this.createRequestId(),
@@ -2399,6 +2492,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
         // Either way the handshake that follows brings this update.
         if (session && (session.unblockReconcile || this.isAwaitingVerification(message.roomId, message.relativePath))) return;
         if (!session) {
+          // A read-only editor keeps its local draft separate. The relay's materialized file still arrives.
+          if (this.deps.isReadOnly?.(message.roomId, message.relativePath)) return;
           // Under a name that a queued operation holds, the saved document can be of another note than this update.
           if (this.deps.isLocalDeletePending?.(message.roomId, message.relativePath) ||
               this.deps.isPathProtectedByJournal?.(message.roomId, message.relativePath)) return;
@@ -2447,7 +2542,9 @@ export class CrdtSessionManager implements CrdtWsBridge {
     if (known !== undefined && !operationId) {
       // An epoch we already knew (room snapshot, announce, earlier open) always describes a document
       // that exists server-side, so its content comes from the handshake - never from seeding.
-      return { epoch: known, relativePath: this.knownPaths.get(key) ?? relativePath, documentCreatedNow: false };
+      const identity = this.knownFileIds.get(key);
+      return { epoch: known, relativePath: this.knownPaths.get(key) ?? relativePath, documentCreatedNow: false,
+        ...(identity?.epoch === known && { fileId: identity.fileId }) };
     }
     // Only ever called from openSession, which ensureSession's pendingSessionOpen already
     // serializes per key - so there is no concurrent-caller case to coalesce here.
@@ -2476,6 +2573,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     if (this.sessions.has(key)) return;
     this.knownEpoch.delete(key);
     this.knownPaths.delete(key);
+    this.knownFileIds.delete(key);
   }
 
   /**
@@ -2506,6 +2604,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     }
     this.knownEpoch.delete(key);
     this.knownPaths.delete(key);
+    this.knownFileIds.delete(key);
     await reported;
     if (oldEpoch !== undefined) {
       await this.withCacheAccess(roomId, () => this.deps.docStore.deleteEpoch(roomId, relativePath, oldEpoch));
@@ -2627,6 +2726,11 @@ export class CrdtSessionManager implements CrdtWsBridge {
   }
 
   private invalidateRoomOpens(roomId: string): void {
+    for (const [requestId, pending] of this.pendingRename) {
+      if (pending.roomId !== roomId) continue;
+      this.pendingRename.delete(requestId);
+      pending.reject(new CrdtRejectedError("SESSION_INVALIDATED", "The room was unmounted before the rename was answered."));
+    }
     const keys = new Set([...this.sessions.keys(), ...this.knownEpoch.keys(), ...this.pendingSessionOpen.keys(), ...[...this.pendingCreate.values()].map(({ key }) => key)]);
     for (const key of keys) if (key.startsWith(`${roomId}\0`)) this.invalidateOpen(key);
   }
@@ -2676,29 +2780,39 @@ export class CrdtSessionManager implements CrdtWsBridge {
 
   private sendWholeDocument(session: CrdtSession): void {
     const { roomId, relativePath, epoch, doc } = session;
+    const update = Y.encodeStateAsUpdate(doc);
+    if (this.rejectLargeUpdate(session, update)) return;
     const sent = this.deps.send({
-      type: "crdt_update", requestId: this.createRequestId(), roomId, relativePath, epoch, update: toBase64(Y.encodeStateAsUpdate(doc))
+      type: "crdt_update", requestId: this.createRequestId(), roomId, relativePath, epoch, update: toBase64(update)
     });
     if (sent === false) return;
     this.setUnsent(session, false);
     session.sentSinceConnect = true;
   }
 
-  private schedulePersist(session: CrdtSession): void {
+  private rejectLargeUpdate(session: CrdtSession, update: Uint8Array): boolean {
+    if (update.byteLength <= MAX_CRDT_DOCUMENT_BYTES) return false;
+    this.setUnsent(session, true);
+    this.deps.onTextRefused?.(session.roomId, session.relativePath, "FILE_TOO_LARGE", "This live note exceeds the document size limit.");
+    return true;
+  }
+
+  private schedulePersist(session: CrdtSession, justSaved = false): void {
     const key = sessionKey(session.roomId, session.relativePath);
     if (this.disposed || this.roomDisposals.has(session.roomId) || this.recoveringCollisionKeys.has(key)) return;
     const existingTimer = this.persistTimers.get(key);
     const now = Date.now();
     if (existingTimer === undefined) session.unsavedSince = now;
     else this.cancel(existingTimer);
-    const delay = Math.min(PERSIST_DEBOUNCE_MS, Math.max(0, (session.unsavedSince ?? now) + PERSIST_MAX_WAIT_MS - now));
+    const delay = justSaved ? 0 : Math.min(PERSIST_DEBOUNCE_MS, Math.max(0, (session.unsavedSince ?? now) + PERSIST_MAX_WAIT_MS - now));
     const timer = this.schedule(() => {
       this.persistTimers.delete(key);
       if (this.disposed || this.roomDisposals.has(session.roomId) || this.recoveringCollisionKeys.has(key) || this.sessions.get(key) !== session) return;
       const state = Y.encodeStateAsUpdate(session.doc);
       const { relativePath, revision } = session;
       const retainPriorEpochs = this.isPathBlocked(session.roomId, relativePath);
-      const writing = this.withCacheAccess(session.roomId, () => this.deps.docStore.save(session.roomId, relativePath, session.epoch, state, retainPriorEpochs || this.isPathBlocked(session.roomId, relativePath)));
+      const fileId = session.unproven ? undefined : session.fileId;
+      const writing = this.withCacheAccess(session.roomId, () => this.deps.docStore.save(session.roomId, relativePath, session.epoch, state, retainPriorEpochs || this.isPathBlocked(session.roomId, relativePath), fileId));
       void writing.then(() => {
         session.savedRevision = Math.max(session.savedRevision ?? 0, revision);
         if (this.sessions.get(key) === session) return this.reportDocumentSaved(session);

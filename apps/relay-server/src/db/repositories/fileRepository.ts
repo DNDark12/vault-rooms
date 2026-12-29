@@ -295,6 +295,7 @@ export class RelayFileRepository {
         throw new AppError("CRDT_STALE_EPOCH", "The original note is no longer at this path.", 409);
       }
       const markdown = isCrdtEligiblePath(existing.relative_path);
+      if (existing.deleted_at && !markdown) throw new AppError("FILE_DELETED", "This file has already been deleted.", 404);
       const liveNote = markdown && Boolean(this.getRoom(input.roomId)?.crdt_enabled);
       if (!input.identity && !input.receipt) {
         // A stale request without identity may target the file that held this name before an old rename.

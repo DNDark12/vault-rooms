@@ -1,4 +1,5 @@
-import { portablePathKey, type AclRule, type Permission } from "@vault-rooms/protocol";
+import { pathMatches, type AclRule, type Permission } from "@vault-rooms/protocol";
+export { pathMatches } from "@vault-rooms/protocol";
 
 export const READER_PERMISSIONS: Permission[] = ["room:read", "file:read", "sync:subscribe"];
 export const EDITOR_PERMISSIONS: Permission[] = [
@@ -118,24 +119,4 @@ function sortBySpecificity(rules: AclRule[]): AclRule[] {
 
 function specificity(pattern: string): number {
   return pattern.replaceAll("*", "").length;
-}
-
-export function pathMatches(pattern: string, relativePath: string): boolean {
-  pattern = portablePathKey(pattern);
-  relativePath = portablePathKey(relativePath);
-  if (pattern === "**/*" || pattern === "**" || pattern === "") {
-    return true;
-  }
-  if (pattern.endsWith("/**/*")) {
-    const prefix = pattern.slice(0, -"**/*".length);
-    return relativePath.startsWith(prefix);
-  }
-  if (pattern.includes("*")) {
-    const escaped = pattern
-      .split("**")
-      .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", "[^/]*"))
-      .join(".*");
-    return new RegExp(`^${escaped}$`).test(relativePath);
-  }
-  return pattern === relativePath;
 }

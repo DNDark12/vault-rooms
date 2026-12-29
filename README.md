@@ -121,7 +121,8 @@ name teammates see and the folder used on this computer can be changed under **M
 
 You can also rename or move a room's folder, or a folder it is in, inside Obsidian. The room follows it on this
 computer, with a notice, and nothing changes for your teammates. Move it in Obsidian, not in Finder or Explorer:
-to the plugin, a folder moved by another program looks like deleted files, and the deletion is shared.
+to the plugin, a folder moved by another program looks like deleted files, and the deletion is shared. If Obsidian reports
+that the room folder itself was removed, the plugin shows a warning.
 
 Keep the folders of two rooms apart. When a move in Obsidian makes room folders overlap, the plugin pauses the
 affected rooms before syncing the moved files. Move the folders apart, then mount the rooms again. You can mount
@@ -171,10 +172,12 @@ file comes back with their text, with a notice. If you edited a file that a team
 conflict copy.
 
 **While Obsidian is closed.** Files that you put into a room's folder are shared at the next start. Files that you
-delete are downloaded again, with a notice. To delete a file for everyone, delete it in Obsidian.
+delete are downloaded again, with a notice. A file with different content can reuse a name that the room already
+deleted. To delete a file for everyone, delete it in Obsidian.
 
 **When you may only view a room from now on**, edits that were not shared yet are kept as conflict copies, and the files
-take the room's text.
+take the room's text. Typing in a shared note you can only view stays local. Your local text is kept as a conflict copy
+when a teammate's version takes its place.
 
 An edit that could not be sent because the network failed or another program held the file is tried again by itself for
 about five minutes, and then with the next connection.
@@ -199,6 +202,7 @@ room. Two people typing in the same note merge deterministically instead of one 
 - **Turning it on or off is non-destructive.** Existing notes are seeded from their current content; disabling
   just returns to whole-file sync. Text written offline before the switch is sent in the new way.
 - **Renames move the note**, keeping its content and history - even with the note open on both devices.
+- **Live documents have a 4 MiB encoded size limit.** Oversized updates stay local and show a notice. Other notes keep syncing.
 - **Creating or renaming a note while disconnected is not lost.** The intent is written to disk, survives an
   Obsidian restart, and is replayed once the connection is back - the note keeps its identity and history, and a
   dropped acknowledgement can never produce a duplicate. Replay needs the relay to be on 0.2.6 or newer; against

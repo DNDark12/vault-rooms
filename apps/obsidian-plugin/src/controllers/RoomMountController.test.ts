@@ -263,7 +263,7 @@ describe("RoomMountController", () => {
     expect(notices.filter((message) => message.includes("stays on this computer only"))).toHaveLength(2);
   });
 
-  it("keeps root-mounted relative paths intact and skips the Obsidian config folder", async () => {
+  it("does not mount or publish the entire vault", async () => {
     const pushes: string[] = [];
     const settings: { mountedRooms: Record<string, MountedRoomState>; roomMountPaths: Record<string, string>; mountRoot: string } = {
       mountedRooms: {},
@@ -333,7 +333,8 @@ describe("RoomMountController", () => {
 
     await new RoomMountController(deps).mountRoom(room);
 
-    expect(pushes).toEqual(["Notes/A.md", "Notes/diagram.docx"]);
+    expect(pushes).toEqual([]);
+    expect(settings.mountedRooms).toEqual({});
   });
 
   it("routes pre-existing Markdown through CRDT while attachments use whole-file sync", async () => {

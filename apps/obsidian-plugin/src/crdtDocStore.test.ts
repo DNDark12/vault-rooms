@@ -3,6 +3,7 @@ import { buildSync } from "esbuild";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import type { DataAdapter } from "obsidian";
+import * as Y from "yjs";
 import { CrdtDocStore, CrdtDocStoreQuotaExceededError, MAX_PERSISTED_CRDT_DOC_BYTES } from "./crdtDocStore.js";
 
 /** Minimal in-memory stand-in for Obsidian's DataAdapter - same pattern as obsidianSqlJsDb.test.ts's
@@ -83,6 +84,34 @@ function storeClassInAnotherWindow(): typeof CrdtDocStore {
 }
 
 describe("CrdtDocStore", () => {
+  it("leaves a saved document readable by the previous plugin", async () => {
+    const disk = new FakeDataAdapter();
+    const store = new CrdtDocStore(asDataAdapter(disk), "vault-rooms/crdt");
+    const original = new Y.Doc();
+    const loaded = new Y.Doc();
+    try {
+      original.getText("content").insert(0, "a saved edit");
+      await store.save("r", "note.md", 0, Y.encodeStateAsUpdate(original), false, "fil_original");
+      const raw = [...disk.store.values()][0]!;
+      // The previous plugin reads the complete .ydoc and passes it straight to Yjs.
+      Y.applyUpdate(loaded, new Uint8Array(raw));
+      expect(loaded.getText("content").toJSON()).toBe("a saved edit");
+    } finally {
+      original.destroy();
+      loaded.destroy();
+    }
+  });
+  it("keeps the file identity with its cached bytes when the path changes", async () => {
+    const adapter = asDataAdapter(new FakeDataAdapter());
+    const store = new CrdtDocStore(adapter, "vault-rooms/crdt");
+    const state = new Uint8Array([1, 2, 3]);
+    await store.save("r", "old.md", 0, state, false, "fil_old");
+    await store.rename("r", "old.md", "moved.md", 0);
+    await store.save("r", "old.md", 0, state, false, "fil_replacement");
+
+    expect(await store.loadDocument("r", "moved.md", 0)).toEqual({ state, fileId: "fil_old" });
+    expect(await store.loadDocument("r", "old.md", 0)).toEqual({ state, fileId: "fil_replacement" });
+  });
   it("shares pending cache ownership with a module evaluated in another window", async () => {
     const adapter = asDataAdapter(new FakeDataAdapter());
     const old = new CrdtDocStore(adapter, "vault-rooms/crdt");

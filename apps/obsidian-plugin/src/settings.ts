@@ -274,10 +274,22 @@ function sanitizePendingCrdtOperation(value: unknown): PendingCrdtOperation | nu
     ...(typeof value.attemptedAt === "string" ? { attemptedAt: value.attemptedAt } : {}),
     ...sanitizedAcknowledgement(value),
     ...(value.deleteAfterAck === true ? { deleteAfterAck: true as const } : {}),
+    ...(value.deleteAfterAck === true && Array.isArray(value.deleteExpectedHashes) && {
+      deleteExpectedHashes: value.deleteExpectedHashes.filter((hash): hash is string => typeof hash === "string" && /^[a-f\d]{64}$/.test(hash))
+    }),
     ...sanitizedHeldDelete(value)
   };
   if (value.kind === "create") {
-    return { ...common, kind: "create", ...(value.adoptIfExists === true ? { adoptIfExists: true as const } : {}) };
+    const assigned = value.assignedFile;
+    const path = isRecord(assigned) ? sanitizedJournalPath(assigned.relativePath) : null;
+    const identity = isRecord(assigned) ? assigned.identity : undefined;
+    const assignedFile = typeof value.attemptedAt === "string" && path && isRecord(assigned) &&
+      typeof assigned.sha256 === "string" && /^[a-f\d]{64}$/.test(assigned.sha256) && isRecord(identity) &&
+      typeof identity.fileId === "string" && identity.fileId.length > 0 && identity.fileId.length <= 200 &&
+      typeof identity.epoch === "number" && Number.isSafeInteger(identity.epoch) && identity.epoch >= 0
+      ? { relativePath: path, sha256: assigned.sha256, identity: { fileId: identity.fileId, epoch: identity.epoch } }
+      : undefined;
+    return { ...common, kind: "create", ...(value.adoptIfExists === true ? { adoptIfExists: true as const } : {}), ...(assignedFile && { assignedFile }) };
   }
   if (value.kind === "rename") {
     const oldRelativePath = sanitizedJournalPath(value.oldRelativePath);

@@ -81,6 +81,9 @@ per-path ACL checks.
   for a note bound to an editor the plugin never reconciles the older on-disk copy back into the shared document -
   doing so would turn "not saved yet" into a real deletion for everyone. Notes with no editor open are still
   reconciled, which is what recovers offline or external edits.
+- **A cached CRDT document belongs to a file identity.** Reusing a path does not reuse its cached document.
+  Legacy caches without a file ID need shared history before the client can merge them into a note.
+  Uncertain local text is preserved as a local conflict copy.
 - **Unmounting a room is one atomic teardown**: inbound traffic gated, subscription dropped, that room's editors
   unbound, and its in-memory and persisted documents disposed before it returns.
 - **Forgetting a room or server retains local folder history.** The plugin keeps the room ID and vault-relative

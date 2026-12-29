@@ -162,6 +162,7 @@ export type SyncServerMessage =
       type: "room_snapshot";
       requestId: string;
       roomId: string;
+      crdtEnabled?: boolean;
       files: Array<{ relativePath: string; version: number; sha256: string | null; deleted: boolean; crdtEpoch?: number; pathCollision?: boolean; fileId?: string; fileIdentity?: FileIdentity }>;
     }
   | { type: "file_change_ack"; requestId: string; roomId: string; relativePath: string; version: number; sha256: string }
@@ -187,6 +188,7 @@ export type SyncServerMessage =
   | { type: "revoked"; message: string }
   | { type: "room_deleted"; roomId: string }
   | { type: "room_access_revoked"; roomId: string }
+  | { type: "room_permissions_changed"; roomId: string }
   | { type: "security_upgrade_available"; httpsUrl: string; wssUrl: string }
   // CRDT sync.
   | {
@@ -216,9 +218,13 @@ export type SyncServerMessage =
       oldRelativePath: string;
       relativePath: string;
       epoch: number;
+      fileIdentity?: FileIdentity;
       renamedBy: { userId: string; displayName: string };
     }
   // Presence requires advertised support and file read access.
   | PresenceSnapshot
   | RemotePresence
   | PresenceRejected;
+/** Bound a complete live document and its largest accepted update before base64 encoding. */
+export const MAX_CRDT_DOCUMENT_BYTES = 4 * 1024 * 1024;
+export const MAX_CRDT_FRAME_BYTES = Math.ceil(MAX_CRDT_DOCUMENT_BYTES / 3) * 4 + 4096;
