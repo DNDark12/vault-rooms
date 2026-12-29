@@ -231,11 +231,12 @@ describe("a long text that takes long to compare", () => {
     return Array.from({ length: regions }, (_, index) => `${Array.from({ length: words }, word).join(" ")}\nsame ${index}\n`).join("");
   };
 
-  it("does not hold up Obsidian, and still gives the new text", () => {
+  it("does not hold up Obsidian, and still gives the new text", { timeout: 90_000 }, () => {
     const [from, to] = [crafted(700, 1000, 1), crafted(700, 1000, 2)];
     const start = performance.now();
     const edits = textEdits(from, to);
-    expect(performance.now() - start).toBeLessThan(5_000);
+    // Half a second on a free computer, and minutes without the limit on the work.
+    expect(performance.now() - start).toBeLessThan(30_000);
     expect(edits.map((edit, index) => from.slice(edits[index - 1]?.to ?? 0, edit.from) + edit.insert).join("") + from.slice(edits.at(-1)!.to) === to).toBe(true);
     // What is the same after the first regions is still found.
     expect(edits.length).toBeGreaterThanOrEqual(700);

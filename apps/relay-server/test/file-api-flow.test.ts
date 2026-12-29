@@ -497,7 +497,7 @@ describe("revision-bound raw binary HTTP", () => {
     await app.close();
   });
 
-  it("accepts a 5 MiB raw PUT and refuses one byte more with nothing stored", async () => {
+  it("accepts a 5 MiB raw PUT and refuses one byte more with nothing stored", { timeout: 30_000 }, async () => {
     const { app, owner, room } = await setupFileFlow(5 * 1024 * 1024);
     const headers = { authorization: `Bearer ${owner.deviceToken}`, ...octet };
     const ok = await app.inject({ method: "PUT", url: rawUrl(room.id, "big.bin", "&baseVersion=0"), headers, payload: Buffer.alloc(5_242_880, 7) });

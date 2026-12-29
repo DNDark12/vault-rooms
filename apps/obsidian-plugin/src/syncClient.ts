@@ -500,7 +500,12 @@ export function mountPathForRoom(input: {
   mountName: string;
   sourcePath: string;
 }): string {
-  return input.owner ? stripSlashes(input.sourcePath) : [stripSlashes(input.mountRoot), input.mountName].map(stripSlashes).join("/");
+  return input.owner ? stripSlashes(input.sourcePath) : normalizeFolderPath(`${normalizeFolderPath(input.mountRoot)}/${input.mountName}`);
+}
+
+/** One spelling per folder, the one that Obsidian finds its files under. `Rooms\\Team` and `Rooms//Team` are `Rooms/Team`. */
+export function normalizeFolderPath(path: string): string {
+  return stripSlashes(path.replace(/[\\/]+/g, "/").replace(/[\u00a0\u202f]/g, " "));
 }
 
 /**
@@ -523,7 +528,7 @@ export function resolveRoomMountPath(input: {
   if (!input.owner) {
     const configured = input.configuredOverride?.trim();
     if (configured) {
-      return configured;
+      return normalizeFolderPath(configured);
     }
   }
   return mountPathForRoom({

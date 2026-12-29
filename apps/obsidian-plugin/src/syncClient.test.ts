@@ -139,6 +139,12 @@ describe("plugin sync core", () => {
     ).toBe("My Custom Folder");
   });
 
+  it.each([["Rooms\\\\Team\\\\Sub"], ["/Rooms//Team/Sub/"], ["Rooms/Team/Sub"]])("writes a folder the way Obsidian does (%s)", (path) => {
+    const input = { owner: false, mountRoot: "Rooms", mountName: "Team", sourcePath: "X" };
+    expect(resolveRoomMountPath({ ...input, configuredOverride: path })).toBe("Rooms/Team/Sub");
+    expect(resolveRoomMountPath({ ...input, mountRoot: path, configuredOverride: undefined })).toBe("Rooms/Team/Sub/Team");
+  });
+
   it("falls back to the default mount path for a non-owner with no override", () => {
     expect(
       resolveRoomMountPath({

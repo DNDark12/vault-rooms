@@ -3,7 +3,12 @@ import { expect, it, vi } from "vitest";
 vi.mock("obsidian", () => import("./obsidian.js"));
 vi.mock("../../src/serverManager.js", () => ({ EmbeddedRelayServer: class { getStatus() { return { running: false }; } async stop() {} } }));
 import { disk, notices } from "./obsidian.js";
-import { liveText, post, settle, shared, times, until } from "./world.js";
+import { liveText, post, settle, shared, times, until, type World } from "./world.js";
+
+const pathsOnRelay = async (w: World, roomId: string): Promise<string[]> => {
+  const response = await fetch(`${w.baseUrl}/api/rooms/${roomId}/files`, { headers: { authorization: `Bearer ${w.owner.deviceToken}` } });
+  return ((await response.json()) as any).files.filter((file: any) => !file.deleted).map((file: any) => file.relativePath);
+};
 
 
 // The tab opens the note under its new name as soon as Obsidian reports the rename. The create that asked for the rename
@@ -60,8 +65,33 @@ it("a room made again with the same name can be added after the old one was dele
   await post(w, "POST", `/api/rooms/${room.id}/acl`, { subjectType: "user", subjectId: w.members[0].user.id, effect: "allow", preset: "editor", pathPattern: "**/*" });
   await b.plugin.refreshRooms({ notify: false });
   notices.length = 0;
-  await b.plugin.mountRoom(b.plugin.visibleRooms.find((candidate: any) => candidate.id === room.id));
+  const newRoom = b.plugin.visibleRooms.find((candidate: any) => candidate.id === room.id);
+  await b.plugin.mountRoom(newRoom);
   expect(b.plugin.isRoomMounted(room.id)).toBe(true);
+  // The files of the old room were not meant for the members of the new one.
+  await settle(2_000);
+  expect(await pathsOnRelay(w, room.id)).toEqual([]);
+  expect(b.texts()["a.md"]).toBe("one\n");
+  expect(b.plugin.settings.mountedRooms[room.id].mountPath).toBe("Shared/Room 2");
+  expect(notices.join()).toContain('uses the folder "Shared/Room 2"');
+  // It keeps that folder, and shares what is written there.
+  await b.plugin.unmountRoom(room.id);
+  await b.plugin.mountRoom(newRoom);
+  expect(b.plugin.settings.mountedRooms[room.id].mountPath).toBe("Shared/Room 2");
+  await b.vault.createFolder("Shared/Room 2");
+  await b.vault.create("Shared/Room 2/new.md", "new\n");
+  await until(async () => (await pathsOnRelay(w, room.id)).join() === "new.md", "the new file on the relay");
+});
+
+it.each(["Shared//Room/Sub", "Shared\\Room\\Sub"])("a folder inside another room is refused however it is written (%s)", { timeout: 60_000 }, async (path) => {
+  const { w, b } = await shared({ "Sub/a.md": "one\n" });
+  const { room } = await post(w, "POST", "/api/rooms", { name: "Two", type: "folder", sourcePath: "Room2", mountName: "Two", capabilities: [] });
+  await post(w, "POST", `/api/rooms/${room.id}/acl`, { subjectType: "user", subjectId: w.members[0].user.id, effect: "allow", preset: "editor", pathPattern: "**/*" });
+  await b.plugin.refreshRooms({ notify: false });
+  b.plugin.settings.roomMountPaths[room.id] = path;
+  await b.plugin.mountRoom(b.plugin.visibleRooms.find((candidate: any) => candidate.id === room.id));
+  await settle(1_000);
+  expect([b.plugin.isRoomMounted(room.id), await pathsOnRelay(w, room.id)]).toEqual([false, []]);
 });
 
 it("a folder that B may write to but not read does not hold up B's other notes", { timeout: 60_000 }, async () => {

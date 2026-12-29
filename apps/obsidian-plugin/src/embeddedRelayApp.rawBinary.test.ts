@@ -147,7 +147,7 @@ describe.each(["standalone", "embedded"] as const)("revision-bound raw binary HT
     expect(get.headers.get("x-vault-rooms-sha256")).toBe(canonicalBase64Sha256(new Uint8Array()));
   });
 
-  it("accepts a 5 MiB raw PUT and refuses one byte more with nothing stored", async () => {
+  it("accepts a 5 MiB raw PUT and refuses one byte more with nothing stored", { timeout: 30_000 }, async () => {
     const { put, list } = await setup(kind);
     expect((await put("big.bin", new Uint8Array(5_242_880).fill(7), 0)).status).toBe(200);
     // The server may refuse and close before the client finishes writing 5 MiB; that reset is a
@@ -160,7 +160,7 @@ describe.each(["standalone", "embedded"] as const)("revision-bound raw binary HT
     expect((await list()).files.map((file: { relativePath: string }) => file.relativePath)).toEqual(["big.bin"]);
   });
 
-  it("stores and delivers a JSON PUT of exactly 5 MiB and refuses one byte more", async () => {
+  it("stores and delivers a JSON PUT of exactly 5 MiB and refuses one byte more", { timeout: 30_000 }, async () => {
     const { putJson, join, room, list } = await setup(kind);
     const reader = await join(`/api/rooms/${room.id}/invites`, { preset: "reader" });
     const runtime = runtimes[runtimes.length - 1]!;

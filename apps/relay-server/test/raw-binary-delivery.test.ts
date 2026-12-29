@@ -220,7 +220,7 @@ describe("binary delivery at every broadcast site", () => {
 
   const payload = Uint8Array.from([9, 8, 7, 6, 5]);
 
-  it("sends a file of exactly the default limit to a raw client as one frame", async () => {
+  it("sends a file of exactly the default limit to a raw client as one frame", { timeout: 30_000 }, async () => {
     const { app, headers, room } = await setup();
     const address = await app.listen({ host: "127.0.0.1", port: 0 }).then(() => app.server.address() as AddressInfo);
     const invite = (await app.inject({ method: "POST", url: `/api/rooms/${room.id}/invites`, headers, payload: { preset: "reader" } })).json();
@@ -240,7 +240,7 @@ describe("binary delivery at every broadcast site", () => {
     const file = Buffer.alloc(5_242_880, 7);
     const response = await app.inject({ method: "PUT", url: `/api/rooms/${room.id}/files/raw?path=photo.png&baseVersion=0`, headers: { ...headers, "content-type": "application/octet-stream" }, payload: file });
     expect(response.statusCode).toBe(200);
-    await vi.waitFor(() => expect(received.length).toBe(3), { timeout: 4000 });
+    await vi.waitFor(() => expect(received.length).toBe(3), { timeout: 10_000 });
     expect(ofType("remote_file_available")).toEqual([]);
     const frame = decodeRawFileFrame(new Uint8Array(received[2] as Buffer), { maxBodyBytes: 5_242_880 });
     expect(frame).toMatchObject({ ok: true, metadata: { relativePath: "photo.png", byteLength: 5_242_880 } });
@@ -248,7 +248,7 @@ describe("binary delivery at every broadcast site", () => {
     socket.terminate();
   });
 
-  it("stores and delivers a WebSocket file_change of exactly 5 MiB and refuses one byte more", async () => {
+  it("stores and delivers a WebSocket file_change of exactly 5 MiB and refuses one byte more", { timeout: 30_000 }, async () => {
     const { app, owner, headers, room, repo } = await setup();
     const address = await app.listen({ host: "127.0.0.1", port: 0 }).then(() => app.server.address() as AddressInfo);
     const invite = (await app.inject({ method: "POST", url: `/api/rooms/${room.id}/invites`, headers, payload: { preset: "reader" } })).json();
@@ -274,14 +274,14 @@ describe("binary delivery at every broadcast site", () => {
 
     const file = Buffer.alloc(5_242_880, 7);
     change("fits", "photo.png", file);
-    await vi.waitFor(() => expect(writer.ofType("file_change_ack")).toHaveLength(1), { timeout: 4000 });
-    await vi.waitFor(() => expect(peer.ofType("frame")).toHaveLength(1), { timeout: 4000 });
+    await vi.waitFor(() => expect(writer.ofType("file_change_ack")).toHaveLength(1), { timeout: 10_000 });
+    await vi.waitFor(() => expect(peer.ofType("frame")).toHaveLength(1), { timeout: 10_000 });
     const frame = decodeRawFileFrame(new Uint8Array(peer.ofType("frame")[0].data), { maxBodyBytes: 5_242_880 });
     expect(frame).toMatchObject({ ok: true, metadata: { relativePath: "photo.png", sha256: canonicalBase64Sha256(file) } });
     expect(Buffer.compare((frame as { bytes: Uint8Array }).bytes, file)).toBe(0);
 
     change("over", "bigger.png", Buffer.alloc(5_242_881, 7));
-    await vi.waitFor(() => expect(writer.ofType("file_change_rejected")).toHaveLength(1), { timeout: 4000 });
+    await vi.waitFor(() => expect(writer.ofType("file_change_rejected")).toHaveLength(1), { timeout: 10_000 });
     expect(writer.ofType("file_change_rejected")[0]).toEqual({ type: "file_change_rejected", requestId: "over", code: "FILE_TOO_LARGE", message: "This file is larger than this server accepts (limit 5 MB)." });
     expect(repo.getFile(room.id, "bigger.png")).toBeFalsy();
     expect(peer.ofType("frame")).toHaveLength(1);

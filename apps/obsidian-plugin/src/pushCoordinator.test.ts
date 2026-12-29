@@ -762,15 +762,14 @@ describe("portable push coordination", () => {
     coordinator.handleLocalChange("create", "CON.md");
     coordinator.handleLocalChange("modify", "CON.md");
     coordinator.retryPending();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, 100));
     expect(onError).toHaveBeenCalledTimes(1);
     expect(room.files["CON.md"]).toBeUndefined();
     expect(api.writes).toEqual([]);
     expect(vault.files.get(`${room.mountPath}/CON.md`)).toBe("keep me");
     await vault.rename(`${room.mountPath}/CON.md`, `${room.mountPath}/Okay.md`);
     coordinator.handleLocalChange("create", "Okay.md");
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(api.writes[0]?.relativePath).toBe("Okay.md");
+    await vi.waitFor(() => expect(api.writes[0]?.relativePath).toBe("Okay.md"), 5_000);
     coordinator.dispose();
   });
 
@@ -791,7 +790,7 @@ describe("portable push coordination", () => {
       onPersist: () => undefined, onError: () => undefined, debounceMs: 1, isStillMounted: () => true });
     coordinator.handleLocalChange("delete", "Note.md", { renamedToRelativePath: "note.md" });
     coordinator.handleLocalChange("create", "note.md", { renamedFromRelativePath: "Note.md" });
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await vi.waitFor(() => expect(Object.keys(room.files)).toEqual(["note.md"]), 5_000);
     expect(order).toEqual(["delete:Note.md", "create:note.md"]);
     expect(api.writes[0]?.baseVersion).toBe(0);
     expect(Object.keys(room.files)).toEqual(["note.md"]);
@@ -823,7 +822,8 @@ describe("portable push coordination", () => {
         cancel: (id) => clearTimeout(id) });
       return { coordinator, timers, errors, onRetry, disconnect: () => { connected = false; } };
     }
-    const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
+    // Long enough for a slow computer, whose timers can be 15 ms late each.
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 100));
     const refused = () => Object.assign(new Error("net::ERR_CONNECTION_REFUSED"), { code: "ECONNREFUSED" });
 
     async function setUp() {
@@ -898,8 +898,7 @@ describe("portable push coordination", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(api.deletes).toEqual([]);
     coordinator.retryPending();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(api.deletes).toHaveLength(1);
+    await vi.waitFor(() => expect(api.deletes).toHaveLength(1), 5_000);
     coordinator.dispose();
   });
 });

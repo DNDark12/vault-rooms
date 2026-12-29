@@ -394,7 +394,9 @@ describe("CRDT two-client: a name that goes from one note to another", () => {
     await waitFor(async () => await a.serverTextAt(NOTE) === "one\ntwo\nA's\n", "the relay to have A's text");
     b.connect();
     await waitFor(() => b.editorBound(), "the editor to be attached");
-    expect([b.editorText(), b.conflictCopies()]).toEqual(["oNE\ntwo\nA's\n", []]);
+    // A's text can arrive after that.
+    await waitFor(() => b.editorText() === "oNE\ntwo\nA's\n", "the editor to have both");
+    expect(b.conflictCopies()).toEqual([]);
     await waitFor(async () => await a.serverTextAt(NOTE) === "oNE\ntwo\nA's\n", "the relay to have both");
   });
 

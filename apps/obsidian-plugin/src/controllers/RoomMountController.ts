@@ -11,6 +11,7 @@ import {
   isJournalPathProtected,
   isMountedPathBlocked,
   mountedPath,
+  mountPathForRoom,
   isRoomBlockedFileType,
   shouldDeferPendingCrdtText,
   updatePathCollisionKeys,
@@ -18,6 +19,7 @@ import {
   pullRemoteFile,
   originalOfConflictCopy,
   isConflictCopyPath,
+  normalizeFolderPath,
   resolveRoomMountPath,
   type MountedRoomState,
   type VaultAdapter,
@@ -96,11 +98,12 @@ export class RoomMountController {
       new Notice(`"${room.name}" is a single-file room, which is no longer supported - recreate it as a folder room.`);
       return;
     }
+    await this.avoidFilesOfGoneRoom(room);
     const server = this.deps.requireActiveServer();
     const settings = this.deps.settings;
     const mountPath = this.roomMountPathFor(room);
     const mounted = settings.mountedRooms[room.id];
-    const staysInPlace = mounted && !mounted.unmounted && portablePathKey(mounted.mountPath) === portablePathKey(mountPath);
+    const staysInPlace = mounted && !mounted.unmounted && isSameFolder(mounted.mountPath, mountPath);
     const other = this.syncedRoomsAround(room.id, mountPath).find((candidate) => {
       if (this.isOwnFolderChoice(room, mountPath, candidate)) return false;
       return !staysInPlace || mounted.pausedForNestedMount || candidate.pausedForNestedMount;
@@ -117,7 +120,7 @@ export class RoomMountController {
       files: {},
       unmounted: true
     });
-    if (portablePathKey(mountPath) !== portablePathKey(state.mountPath)) delete state.movedFromMountPath;
+    if (!isSameFolder(mountPath, state.mountPath)) delete state.movedFromMountPath;
     state.mountPath = mountPath;
     state.serverId = server.id;
     delete state.pausedForNestedMount;
@@ -509,7 +512,8 @@ export class RoomMountController {
     });
     const state = this.deps.settings.mountedRooms[room.id];
     // Mounted where the folder was, the room would be downloaded again next to the one the user has moved.
-    return state?.movedFromMountPath === configured ? state.mountPath : configured;
+    return state?.movedFromMountPath !== undefined && normalizeFolderPath(state.movedFromMountPath) === normalizeFolderPath(configured)
+      ? state.mountPath : configured;
   }
 
   /** The user has moved the room's folder, with its files, inside the vault. */
@@ -565,6 +569,25 @@ export class RoomMountController {
         relativePathWithinMount(other.mountPath, mountPath) !== null));
   }
 
+  /** Mounting shares what is in the folder. Files left by a room that is gone were meant for the members of that room,
+   *  so this one gets a folder of its own next to them. The owner has picked the folder to share, with what is in it. */
+  private async avoidFilesOfGoneRoom(room: RoomSummary): Promise<void> {
+    const { mountedRooms, roomMountPaths } = this.deps.settings;
+    if (room.ownerUserId === this.deps.requireActiveServer().userId) return;
+    const mountPath = this.roomMountPathFor(room);
+    const mounted = mountedRooms[room.id];
+    if (mounted && isSameFolder(mounted.mountPath, mountPath)) return;
+    const isUsed = Object.values(mountedRooms).some((other) =>
+      other.roomId !== room.id && this.isGone(other, room.id) && areNested(mountPath, other.mountPath));
+    if (!isUsed || (await this.deps.vaultAdapter.list(mountPath)).length === 0) return;
+    const base = mountPath || mountPathForRoom({ owner: false, mountRoot: this.deps.settings.mountRoot, mountName: room.mountName, sourcePath: "" });
+    let number = 2;
+    while (await this.deps.vaultAdapter.exists(`${base} ${number}`) || this.syncedRoomsAround(room.id, `${base} ${number}`).length > 0) number += 1;
+    roomMountPaths[room.id] = `${base} ${number}`;
+    new Notice(`Vault Rooms: "${room.name}" uses the folder "${base} ${number}", because "${mountPath || "/"}" still has files of a room that was deleted ` +
+      "or that you can no longer open. Those files are not shared.", 15000);
+  }
+
   /** True for a room of this server that was deleted or that the user lost access to. It cannot sync here any more.
    *  Known only while the list of rooms is loaded, so while it has the room in question. */
   private isGone(state: MountedRoomState, roomId: string): boolean {
@@ -589,8 +612,12 @@ export class RoomMountController {
   }
 }
 
+function isSameFolder(one: string, other: string): boolean {
+  return portablePathKey(normalizeFolderPath(one)) === portablePathKey(normalizeFolderPath(other));
+}
+
 function areNested(one: string, other: string): boolean {
-  const [a, b] = [one, other].map((path) => path.replace(/^\/+|\/+$/g, "")) as [string, string];
+  const [a, b] = [normalizeFolderPath(one), normalizeFolderPath(other)];
   return relativePathWithinMount(a, b) !== null || relativePathWithinMount(b, a) !== null;
 }
 
