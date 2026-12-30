@@ -881,6 +881,28 @@ describe("a name whose note was deleted", () => {
     return { vault, engine, room, retireReplacedDocument };
   }
 
+  // An open live document keeps the hash the file was downloaded with; `seenSha256` follows the relay.
+  it.each([
+    ["the relay's last text", "last\n", true],
+    ["nothing yet", "", false],
+    ["the text it was downloaded with", "first\n", false],
+    ["other text", "other\n", false]
+  ])("takes the delete back only for a file with the relay's last text, not for one with %s", async (_text, text, isKept) => {
+    for (const first of ["first\n", ""]) {
+      const vault = new FakeVaultAdapter();
+      vault.files.set("Notes/note.md", text);
+      const engine = new VaultSyncEngine(vault, new FakeApi());
+      const room: MountedRoomState = { roomId: "room_1", mountPath: "Notes", crdtEnabled: true, canPushLocalEdits: true, files: { "note.md": {
+        serverVersion: 1, serverSha256: await VaultSyncEngine.sha256(first), localSha256: null, dirty: false,
+        seenSha256: await VaultSyncEngine.sha256("last\n"), localDeleted: true
+      } } };
+      const withdrawCreate = vi.fn(() => true);
+      expect(await engine.keepRestoredNote(room, "note.md", withdrawCreate)).toBe(isKept);
+      expect(withdrawCreate).toHaveBeenCalledTimes(isKept ? 1 : 0);
+      expect(room.files["note.md"]!.localDeleted).toBe(!isKept);
+    }
+  });
+
   // Its saved document would open as the next note's, whose epoch can be the same.
   it("loses the deleted note's document before the next note is written there", async () => {
     const { vault, engine, room, retireReplacedDocument } = withTombstone();

@@ -18,6 +18,7 @@ const BY_CODE = {
   CRDT_DISABLED: "Live editing is turned off for this room.",
   CRDT_CAPABILITY_REQUIRED: "This connection doesn't support live editing - reconnect, or update the plugin.",
   CRDT_OPERATION_DEVICE_MISMATCH: "That offline change belongs to another device and was not replayed.",
+  CRDT_DELETE_TARGET_CHANGED: "The shared note changed before it could be deleted. Its current version stays in the room.",
   CRDT_STALE_EPOCH: "This note was reset on the server - reopen it.",
   CRDT_RECEIPT_UNVERIFIABLE: "This server could not confirm which note an earlier offline change named.",
   CRDT_INVALID_UPDATE: "A live-editing update couldn't be applied.",

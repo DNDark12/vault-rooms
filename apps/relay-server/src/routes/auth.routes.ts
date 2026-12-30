@@ -6,6 +6,9 @@ import type { ConnectionRegistry } from "../sync/connectionRegistry.js";
 import type { InviteSecurityContext } from "./inviteResponse.js";
 import { requestTransport } from "./security.routes.js";
 
+/** Names travel with every synced file, and the header of a raw file frame has a limited size. */
+const MAX_NAME_LENGTH = 200;
+
 export function registerAuthRoutes(
   app: FastifyInstance,
   repo: RelayRepository,
@@ -42,6 +45,9 @@ export function registerAuthRoutes(
         !body.deviceName && "a name for this device"
       ].filter((field): field is string => Boolean(field));
       throw new AppError("VALIDATION_ERROR", `This join request needs ${joinWithAnd(missing)}.`, 422);
+    }
+    if (body.displayName.length > MAX_NAME_LENGTH || body.deviceName.length > MAX_NAME_LENGTH) {
+      throw new AppError("VALIDATION_ERROR", `Names can have up to ${MAX_NAME_LENGTH} characters.`, 422);
     }
     let invalidCredentials = false;
     try {

@@ -17,6 +17,7 @@ export type ErrorCode =
   | "CRDT_CAPABILITY_REQUIRED"
   | "CRDT_OPERATION_DEVICE_MISMATCH"
   | "CRDT_STALE_EPOCH"
+  | "CRDT_DELETE_TARGET_CHANGED"
   // A rename receipt written before receipts stored the file ID cannot prove which document it named.
   | "CRDT_RECEIPT_UNVERIFIABLE"
   | "CRDT_INVALID_UPDATE"

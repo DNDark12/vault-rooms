@@ -289,6 +289,30 @@ describe("CrdtEditorController.syncOpenViews", () => {
     }
   });
 
+  it("binds a view that showed another file while the document opened, once it shows the note again", async () => {
+    const manager = makeManager("shared text");
+    manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);
+    let shown: string | undefined = "Rooms/Demo/Board.md";
+    const controller = new CrdtEditorController({
+      getSessionManager: () => manager,
+      resolveCrdtTarget: (path) => (path === "Rooms/Demo/Board.md" ? { roomId: "room_1", relativePath: "Board.md" } : undefined),
+      getViewPath: () => shown
+    });
+    const view = editorViewWithCompartment(controller);
+    const views = [{ vaultPath: "Rooms/Demo/Board.md", view }];
+
+    const binding = controller.syncOpenViews(views);
+    shown = "Private.md";
+    await binding;
+    expect(controller.isBound(view)).toBe(false);
+
+    shown = "Rooms/Demo/Board.md";
+    await controller.syncOpenViews(views);
+    expect(controller.isBound(view)).toBe(true);
+    expect(view.state.doc.toString()).toBe("shared text");
+    view.destroy();
+  });
+
   it("aligns a stale cold-start editor with the merged Y.Text before binding it", async () => {
     const manager = makeManager("merged CRDT text");
     manager.handleRoomSnapshot("room_1", [{ relativePath: "Board.md", crdtEpoch: 0 }]);

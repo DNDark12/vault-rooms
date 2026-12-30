@@ -1186,6 +1186,11 @@ export class RelayRepository {
     return (this.db.prepare("select * from acl_rules where room_id = ? order by created_at asc").all(roomId) as AclRuleRow[]).map(mapAclRule);
   }
 
+  listRoomIdsForTeam(teamId: string): string[] {
+    return (this.db.prepare("select distinct room_id from acl_rules where subject_type = 'team' and subject_id = ?").all(teamId) as Array<{ room_id: string }>)
+      .map((row) => row.room_id);
+  }
+
   listFiles(roomId: string): FileRow[] {
     return this.files.listFiles(roomId);
   }

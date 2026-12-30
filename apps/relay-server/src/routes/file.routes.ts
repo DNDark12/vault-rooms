@@ -92,7 +92,7 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
         try {
           const aclRules = repo.listAclRulesForRoom(room.id);
           const canRead = (recipient: typeof principal, path: string) => hasRoomPermission({ repo, principal: recipient, room: currentRoom, permission: "file:read", relativePath: path, aclRules });
-          options.connectionRegistry?.broadcastToRoom(room.id, { type: "remote_crdt_rename", roomId: room.id, oldRelativePath: before.relative_path, relativePath: file.relative_path, epoch: file.crdt_epoch, renamedBy: { userId: principal.userId, displayName: principal.userDisplayName } }, {
+          options.connectionRegistry?.broadcastToRoom(room.id, { type: "remote_crdt_rename", roomId: room.id, oldRelativePath: before.relative_path, relativePath: file.relative_path, epoch: file.crdt_epoch, fileIdentity: { fileId: file.id, epoch: file.crdt_epoch }, renamedBy: { userId: principal.userId, displayName: principal.userDisplayName } }, {
             canReceive: recipient => canRead(recipient, before.relative_path) && canRead(recipient, file.relative_path),
             connectionFilter: connection => connection.capabilities.crdt
           });
@@ -434,13 +434,16 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
     const body = request.body as Partial<{
       relativePath: string;
       baseVersion: number;
-      guard: { baseVersion: number; operationId?: string; identity?: FileIdentity };
+      guard: { baseVersion: number; operationId?: string; identity?: FileIdentity; expectedHashes?: string[] };
     }>;
     // Guarded requests omit the top-level version so older relays reject them safely.
     const baseVersion = body.guard === undefined ? body.baseVersion : body.guard?.baseVersion;
     const operationId = body.guard?.operationId;
     const identity = body.guard?.identity;
+    const expectedHashes = body.guard?.expectedHashes;
     if (!body.relativePath || typeof baseVersion !== "number" ||
+        (expectedHashes !== undefined && (!Array.isArray(expectedHashes) || expectedHashes.length < 1 || expectedHashes.length > 16 ||
+          expectedHashes.some((hash) => typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)))) ||
         (operationId !== undefined && (typeof operationId !== "string" || !operationId || operationId.length > 200)) ||
         (identity !== undefined && (operationId !== undefined || !identity ||
           typeof identity.fileId !== "string" || !identity.fileId || identity.fileId.length > 200 ||
@@ -462,6 +465,8 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
       receipt: operationId ? { operationId, deviceId: principal.deviceId } : undefined,
       identity,
       legacyDelete: body.guard === undefined,
+      expectedHashes,
+      liveSha256: options.crdtDocManager?.documentSha256.bind(options.crdtDocManager),
       actorUserId: principal.userId
     });
     if (beforeDelete) {

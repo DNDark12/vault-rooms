@@ -24,6 +24,8 @@ import type { CrdtDocManager } from "./crdtDocManager.js";
 import type { PresenceService } from "./presenceService.js";
 import { decodeTransportContent, type ContentWriteService } from "../storage/contentWriteService.js";
 
+const MAX_HELLO_CHARS = 64 * 1024;
+
 export type SyncTimerHost = {
   setInterval(callback: () => void, delayMs: number): unknown;
   clearInterval(handle: unknown): void;
@@ -170,6 +172,7 @@ function helloOkCapabilities(maxFileBytes: number) {
     portablePaths: true,
     guardedJournalDeletes: true,
     guardedMarkdownDeletes: true,
+    guardedCrdtContentDeletes: true,
     guardedRenames: true,
     rawBinarySyncV1: true,
     maxFileBytes
@@ -196,6 +199,11 @@ async function handleMessage(
   },
   raw: string
 ): Promise<void> {
+  // Only a sign-in is taken from a device that is not signed in yet, and it is small.
+  if (!connection.principal && raw.length > MAX_HELLO_CHARS) {
+    connection.socket.close();
+    return;
+  }
   let message: SyncClientMessage;
   try {
     message = JSON.parse(raw) as SyncClientMessage;

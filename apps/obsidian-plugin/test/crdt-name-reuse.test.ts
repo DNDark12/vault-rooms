@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { isDeepStrictEqual } from "node:util";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { depsOf, beforeSending, loseAnswerTo, beforeMoving, filesOf, withNotes, renameOnline, edit, holdText, goOffline, renameAfter, expectEverywhere } from "./crdtNotes.js";
+import { VaultSyncEngine } from "../src/syncClient.js";
 import { MOUNT, NOTE, settle, waitFor, withoutFileIdentities, withoutRenameChecks } from "./crdtTwoClientWorld.js";
 
 describe("CRDT two-client: a name that goes from one note to another", () => {
@@ -45,20 +46,27 @@ describe("CRDT two-client: a name that goes from one note to another", () => {
     await expectEverywhere(a, b, { "else.md": "two\nmore\n", "one.md": "three\n", "tmp.md": "one\n" });
   });
 
-  it("keeps a teammate's new note out of a renamed one that a queued rename has yet to move away", { timeout: 30_000 }, async () => {
+  it.each([false, true])("keeps a teammate's new note out of a renamed one that a queued rename has yet to move away (edited: %s)", { timeout: 30_000 }, async (edited) => {
     const { a, b } = await withNotes({ "one.md": "one\n" });
     await goOffline(b);
+    if (edited) b.vault.files.set(`${MOUNT}/one.md`, "one\nB\n");
     await b.recordOfflineRename("one.md", "mine.md");
     await renameOnline(a, "one.md", "theirs.md");
-    const text = () => b.receivedCrdtTypes().filter((type) => type === "remote_crdt_update").length;
-    const delayed = beforeSending(b, (message) => message.type === "crdt_rename", async () => {
-      const before = text();
+    if (edited) {
+      const text = () => b.receivedCrdtTypes().filter((type) => type === "remote_crdt_update").length;
+      const delayed = beforeSending(b, (message) => message.type.startsWith("crdt_"), async () => {
+        const before = text();
+        await a.createNote("one.md", "new\n");
+        await waitFor(() => text() > before, "B to receive the text of the new note");
+      });
+      b.connect();
+      await waitFor(delayed, "B to go on with its queue");
+    } else {
+      // Without an edit, the file follows the teammate's name and nothing is left to send.
+      b.connect();
       await a.createNote("one.md", "new\n");
-      await waitFor(() => text() > before, "B to receive the text of the new note");
-    });
-    b.connect();
-    await waitFor(delayed, "B to send the rename");
-    await expectEverywhere(a, b, { "mine.md": "one\n", "one.md": "new\n", "theirs.md": "one\n" });
+    }
+    await expectEverywhere(a, b, { ...(edited ? { "mine.md": "one\nB\n" } : {}), "one.md": "new\n", "theirs.md": "one\n" });
   });
 
   it("leaves one file when two devices rename the same note in opposite directions", { timeout: 30_000 }, async () => {
@@ -213,8 +221,8 @@ describe("CRDT two-client: a name that goes from one note to another", () => {
       await a.recordOfflineRename("three.md", "four.md");
       await waitFor(() => a.pendingOperationIds().length === 0, "A to finish");
       await settle(1_500);
-      // The two devices gave the first note different names, so it is there twice.
-      await expectEverywhere(a, b, { "two.md": "one\n", "three.md": "one\n", "four.md": "two\n" });
+      // The two devices gave the first note different names. It keeps the one it has on the relay.
+      await expectEverywhere(a, b, { "three.md": "one\n", "four.md": "two\n" });
     } finally {
       restore();
     }
@@ -242,8 +250,38 @@ describe("CRDT two-client: a name that goes from one note to another", () => {
     await Promise.all([a.recordOfflineDelete("one.md"), renameOnline(b, "one.md", "two.md")]);
     await edit(b, "two.md", "one\nmore\n");
     await waitFor(() => filesOf(a)["two.md"] === "one\nmore\n", "the note to come back to A");
+    // B would keep a copy of text that the relay has not confirmed when the delete arrives.
+    await waitFor(async () => (await b.serverTextAt("two.md")) === "one\nmore\n", "the relay to have B's edit in its file");
     await a.recordOfflineDelete("two.md");
     await expectEverywhere(a, b, {});
+  });
+
+  it("deletes a note that came back under a new name before a snapshot tracked it", { timeout: 30_000 }, async () => {
+    const { a, b } = await withNotes({ "one.md": "one\n" });
+    await b.crdt.ensureSession(b.room.roomId, "one.md");
+    // The refusal of the first delete brings the snapshot that tracks the new name, so it has to come last.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const pushLocalDelete = VaultSyncEngine.prototype.pushLocalDelete;
+    const held = vi.spyOn(VaultSyncEngine.prototype, "pushLocalDelete").mockImplementation(async function (this: VaultSyncEngine, ...args) {
+      if (args[0] === a.room && args[1] === "one.md") await released;
+      return pushLocalDelete.apply(this, args);
+    });
+    await a.recordOfflineDelete("one.md");
+    await renameOnline(b, "one.md", "two.md");
+    await edit(b, "two.md", "one\nmore\n");
+    await waitFor(() => [a, b].every((device) => filesOf(device)["two.md"] === "one\nmore\n"), "the note to come back to A");
+    expect(a.room.files["two.md"]).toBeUndefined();
+    await a.recordOfflineDelete("two.md");
+    await waitFor(async () => (await a.serverPaths()).length === 0, "the note to leave the relay");
+    release();
+    await settle(1_500);
+    held.mockRestore();
+    expect(await a.serverPaths()).toEqual([]);
+    expect(filesOf(a)).toEqual({});
+    // B's edit was not confirmed yet, so B keeps it as a copy.
+    expect(filesOf(b)["two.md"]).toBeUndefined();
+    expect(Object.values(filesOf(b))).toEqual(["one\nmore\n"]);
   });
 
   it.each(["leaves it alone", "deletes the other note", "edits it", "renames it", "deletes it"])(
@@ -546,10 +584,12 @@ describe("CRDT two-client: a name that goes from one note to another", () => {
           await renameOnline(a, "one.md", "moved.md");
           await renameOnline(a, "two.md", "one.md");
         });
-        // Both devices renamed the first note, so it can end up under both names. An old relay has moved the second one
-        // by the time anyone can tell, and cannot be asked to undo exactly that.
-        await expectEverywhere(a, b, relay === "new" ? { "dest.md": "one\n", "moved.md": "one\n", "one.md": "two\n" }
-          : { "dest (B).md": "one\n", "dest.md": "two\n", "moved.md": "one\n" });
+        // Both devices renamed the first note. It keeps the name on the relay, or ends up under both names when this device
+        // cannot tell that it is the same note. An old relay has moved the second one by the time anyone can tell, and
+        // cannot be asked to undo exactly that.
+        const isFollowed = relay !== "unidentified" && !untracked;
+        await expectEverywhere(a, b, relay === "new" ? { ...(isFollowed ? {} : { "dest.md": "one\n" }), "moved.md": "one\n", "one.md": "two\n" }
+          : { ...(isFollowed ? {} : { "dest (B).md": "one\n" }), "dest.md": "two\n", "moved.md": "one\n" });
         expect(b.misplacedNotes).toEqual(relay === "new" ? [] : ["one.md -> dest.md"]);
         expect([a.conflictCopies(), b.conflictCopies()]).toEqual([[], []]);
       }
@@ -576,8 +616,8 @@ describe("CRDT two-client: a name that goes from one note to another", () => {
         await waitFor(delayed, "the rename to be sent");
         await settle(400);
         text.release();
-        await expectEverywhere(a, b, relay === "new" ? { "dest.md": "one\n", "moved.md": "one\n", "one.md": "A's\n" }
-          : { "dest (B).md": "one\n", "dest.md": "A's\n", "moved.md": "one\n" });
+        await expectEverywhere(a, b, relay === "new" ? { "moved.md": "one\n", "one.md": "A's\n" }
+          : { ...(relay === "unidentified" ? { "dest (B).md": "one\n" } : {}), "dest.md": "A's\n", "moved.md": "one\n" });
         expect(b.misplacedNotes).toEqual(relay === "new" ? [] : ["one.md -> dest.md"]);
         expect([a.conflictCopies(), b.conflictCopies()]).toEqual([[], []]);
       }
@@ -609,8 +649,11 @@ describe("CRDT two-client: a name that goes from one note to another", () => {
           await renameOnline(a, "two.md", "one.md");
         });
         const mine = draft ?? text;
-        await expectEverywhere(a, b, relay.startsWith("relay") ? { "dest (B).md": mine, "dest.md": "two\n", "moved.md": text }
-          : { "dest.md": mine, "moved.md": text, "one.md": "two\n" });
+        // Without text of its own, the note keeps the name that it has on the relay. A snapshot can bring its identity back
+        // while its file still is what the relay has, which an empty note does not prove.
+        const isFollowed = !draft && relay !== "relay 0.2.9" && (relay !== "a tracked note without an identity" || text !== "");
+        await expectEverywhere(a, b, relay.startsWith("relay") ? { ...(isFollowed ? {} : { "dest (B).md": mine }), "dest.md": "two\n", "moved.md": text }
+          : { ...(isFollowed ? {} : { "dest.md": mine }), "moved.md": text, "one.md": "two\n" });
       } finally {
         restore();
       }
@@ -691,11 +734,12 @@ describe("CRDT two-client: a name that goes from one note to another", () => {
       b.connect();
       await waitFor(() => Object.values(filesOf(b)).filter((text) => text === "two\n").length === 1 && b.pendingOperationIds().length === 0, "B to have the other note");
       await settle(1_500);
-      const shared = { "dest.md": "two\n", "moved.md": "" };
-      expect(filesOf(a)).toEqual(shared);
       const { "dest.md": dest, "moved.md": moved, ...copies } = filesOf(b);
+      const shared = { "dest.md": "two\n", "moved.md": "" };
       expect({ "dest.md": dest, "moved.md": moved }).toEqual(shared);
       expect(Object.values(copies)).toEqual(draft ? [draft] : []);
+      // Known to be another note, the draft is shared as one. On relay 0.2.9 it stays here as a copy.
+      expect(filesOf(a)).toEqual({ ...shared, ...(draft && relay === "relay 0.3.0" ? { "dest (B).md": draft } : {}) });
     } finally {
       restore();
     }

@@ -1,7 +1,7 @@
 import { isCrdtEligiblePath, portablePathKey } from "@vault-rooms/protocol";
 import type { RenameHint } from "./fileWatcher.js";
 import { userFacingError } from "./errorMessages.js";
-import { getMountedFileEntry, isMountedPathBlocked, isRoomBlockedFileType, localPortablePathError, isConflictCopyPath, resolveCanPushLocalEdits, type MountedRoomState, VaultSyncEngine } from "./syncClient.js";
+import { getMountedFileEntry, knownDeleteHashes, isMountedPathBlocked, isRoomBlockedFileType, localPortablePathError, isConflictCopyPath, resolveCanPushLocalEdits, type MountedRoomState, VaultSyncEngine } from "./syncClient.js";
 import { PANEL_COPY } from "./views/panelCopy.js";
 import { pausedPathModel } from "./views/pausedPathModel.js";
 
@@ -74,7 +74,7 @@ export class RoomPushCoordinator {
   }
 
   /** Handles one already-classified local vault event for this room. */
-  handleLocalChange(type: "create" | "modify" | "delete", relativePath: string, renameHint?: RenameHint): void {
+  handleLocalChange(type: "create" | "modify" | "delete", relativePath: string, renameHint?: RenameHint, deleteHashes?: string[]): void {
     if (this.disposed) return;
     if (relativePath.split("/").some((part) => part.startsWith(".")) || isConflictCopyPath(relativePath) || this.notifyBlockedPath(relativePath)) {
       return;
@@ -104,7 +104,7 @@ export class RoomPushCoordinator {
       return;
     }
     if (type === "delete") {
-      this.handleLocalDelete(relativePath);
+      this.handleLocalDelete(relativePath, deleteHashes);
       return;
     }
     this.handleLocalEdit(relativePath);
@@ -147,6 +147,7 @@ export class RoomPushCoordinator {
       ? { ...tracked, localDeleted: true, syncError: undefined }
       : { ...tracked, dirty: true, localDeleted: false, syncError: undefined };
     if (!pending && held.dirty === tracked.dirty && held.localDeleted === tracked.localDeleted) return;
+    if (type === "delete" && isCrdtEligiblePath(trackedPath) && !tracked.localDeleted) held.deleteExpectedHashes = knownDeleteHashes(tracked);
     room.files[trackedPath] = held;
     this.deps.onPersist();
   }
@@ -227,6 +228,13 @@ export class RoomPushCoordinator {
     }, FIRST_RETRY_MS * 2 ** retry.count);
   }
 
+  /** The room journal drained. A later failure starts its own backoff. */
+  journalRetrySettled(): void {
+    const retry = this.retries.get(undefined);
+    if (retry?.timer !== undefined) this.cancel(retry.timer);
+    this.retries.delete(undefined);
+  }
+
   /** Cancels all pending debounce timers - call on unmount/dispose so nothing fires after teardown. */
   dispose(): void {
     this.disposed = true;
@@ -260,7 +268,7 @@ export class RoomPushCoordinator {
     this.debounce(relativePath, () => this.enqueue(relativePath, () => this.deps.syncEngine.pushLocalChange(room, relativePath, this.deps.deviceName)));
   }
 
-  private handleLocalDelete(relativePath: string): void {
+  private handleLocalDelete(relativePath: string, deleteHashes?: string[]): void {
     const { room } = this.deps;
     const entry = getMountedFileEntry(room, relativePath);
     const trackedPath = entry?.[0] ?? relativePath;
@@ -281,7 +289,10 @@ export class RoomPushCoordinator {
     }
     room.files[trackedPath] = { ...current, localDeleted: true, syncError: undefined };
     // An earlier delete that was given up says nothing about this one.
-    if (!current.localDeleted) delete room.files[trackedPath].deleteSent;
+    if (!current.localDeleted) {
+      delete room.files[trackedPath].deleteSent;
+      if (isCrdtEligiblePath(trackedPath)) room.files[trackedPath].deleteExpectedHashes = deleteHashes ?? knownDeleteHashes(current);
+    }
     this.deps.onPersist();
     this.debounce(relativePath, () => this.enqueue(relativePath, () => this.pushDelete(relativePath)));
   }

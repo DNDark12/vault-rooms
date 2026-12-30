@@ -520,6 +520,8 @@ describe("RoomPushCoordinator", () => {
     await vault.write("Vault Rooms/demo/Projects Demo/Board.md", "# v2\n");
     coordinator.handleLocalChange("modify", "Board.md");
 
+    await vi.waitFor(() => expect(api.writes).toHaveLength(1));
+    // Time for a second push, if there were one.
     await new Promise((resolve) => setTimeout(resolve, 70));
     expect(api.writes).toHaveLength(1);
     expect(api.writes[0]?.content).toBe("# v2\n");
@@ -892,6 +894,16 @@ describe("portable push coordination", () => {
       coordinator.retryPending({ beforeSnapshot: true });
       coordinator.retryLater();
       expect(timers.map(({ ms }) => ms)).toEqual([5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 5_000]);
+      coordinator.dispose();
+    });
+
+    it("starts a new journal retry budget after a completed recovery without reconnecting", async () => {
+      const { coordinator, timers } = await setUp();
+      coordinator.retryLater();
+      timers[0]!.run();
+      coordinator.journalRetrySettled();
+      coordinator.retryLater();
+      expect(timers.map(({ ms }) => ms)).toEqual([5_000, 5_000]);
       coordinator.dispose();
     });
 

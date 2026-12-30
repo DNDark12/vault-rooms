@@ -264,6 +264,9 @@ export class RelayFileRepository {
     identity?: FileIdentity;
     /** Older wire format with no identity or receipt. */
     legacyDelete?: boolean;
+    expectedHashes?: readonly string[];
+    /** Synchronous read under the same transaction as the identity check and epoch bump. */
+    liveSha256?: (fileId: string, epoch: number) => string | undefined;
   }): FileDeleteResult {
     const remove = this.db.transaction(() => {
       const existing = this.getFile(input.roomId, input.relativePath);
@@ -309,6 +312,13 @@ export class RelayFileRepository {
         : existing.version === input.baseVersion || Boolean(liveNote && input.identity);
       if (!versionMatches) {
         throw this.versionConflict(existing);
+      }
+      if (input.expectedHashes) {
+        const liveHash = liveNote ? input.liveSha256?.(existing.id, existing.crdt_epoch) : undefined;
+        const hash = liveHash ?? existing.sha256;
+        if (hash !== null && !input.expectedHashes.includes(hash)) {
+          throw new AppError("CRDT_DELETE_TARGET_CHANGED", "The shared note has text you did not see before deleting it. Its current version stays in the room.", 409);
+        }
       }
       const version = Math.max(existing.version, this.versionFloor(input.roomId, input.relativePath)) + 1;
       const now = new Date().toISOString();

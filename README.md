@@ -124,14 +124,19 @@ computer, with a notice, and nothing changes for your teammates. Move it in Obsi
 to the plugin, a folder moved by another program looks like deleted files, and the deletion is shared. If Obsidian reports
 that the room folder itself was removed, the plugin shows a warning.
 
+A room needs a folder of its own. One that is mounted on the whole vault is paused at the next start, with a notice.
+
 Keep the folders of two rooms apart. When a move in Obsidian makes room folders overlap, the plugin pauses the
 affected rooms before syncing the moved files. Move the folders apart, then mount the rooms again. You can mount
 overlapping folders when you own both rooms and intentionally share both folders in place.
 
 When you forget a room or server, delete a room, or lose access to a room, its files stay on your computer.
-If a teammate's room would mount over files from a previous room, it gets a separate folder such as `Room 2`.
+If a teammate's room would mount over files that another room left behind, it gets a separate folder such as `Room 2`.
+When you give a room another folder, files that were never shared stay in the old one, with a notice.
 Mounting the same room again can reuse its remembered folder. Folder history starts with this update. If you
 forgot a room or server in an older version, move its leftover folder before mounting a different room there.
+When you mount a forgotten room in its old folder again, files that the room deleted meanwhile stay on your computer
+only, with a notice. Edit such a file to share it again.
 
 Access can be withdrawn at four granularities, all enforced by the relay:
 
@@ -165,19 +170,32 @@ short code before the label. The code tells which file the copy belongs to.
 
 Two things soften that for files which autosave constantly (a drawing plugin can save on every stroke): rapid
 edits to one file are coalesced into a single push, and a room can be set to **Owner's version always wins**
-instead of keeping both. The owner's edit then also wins over a teammate's version that arrives while it is being sent.
+instead of keeping both. The owner's edit then also wins over a teammate's version that arrives while it is being sent,
+and that version is not kept as a copy anywhere.
 
 **Deleting while offline.** If a teammate changed the file after you lost the connection, your delete is dropped: the
 file comes back with their text, with a notice. If you edited a file that a teammate deleted, your version stays as a
 conflict copy.
 
+When both the plugin and relay support this check, deleting a live note checks for edits the relay accepted before
+your device saw them. The note stays shared if its current text is new to your device. Upgrade an older relay before
+deleting an empty live note for everyone.
+
 **While Obsidian is closed.** Files that you put into a room's folder are shared at the next start. Files that you
 delete are downloaded again, with a notice. A file with different content can reuse a name that the room already
 deleted. To delete a file for everyone, delete it in Obsidian.
 
-**When you may only view a room from now on**, edits that were not shared yet are kept as conflict copies, and the files
-take the room's text. Typing in a shared note you can only view stays local. Your local text is kept as a conflict copy
+**When you may only view a room, or a folder in it, from now on**, edits that were not shared yet are kept as conflict
+copies, and the files take the room's text. After a rename that you are not allowed to make, for example because you may
+not delete files, the shared file downloads again under its old name, and your renamed one counts as a new file.
+Moving a file between a folder you may edit and one you may only view leaves the shared file where it was, and it
+downloads again. Your moved copy is shared as a new file only where you may edit.
+
+Typing in a shared note you can only view stays local. Your local text is kept as a conflict copy
 when a teammate's version takes its place.
+
+**When the server is restored from an older backup**, a file goes back to the restored version the next time somebody
+changes it. The newer text that a computer still has is kept there as a conflict copy.
 
 An edit that could not be sent because the network failed or another program held the file is tried again by itself for
 about five minutes, and then with the next connection.
@@ -202,13 +220,19 @@ room. Two people typing in the same note merge deterministically instead of one 
 - **Turning it on or off is non-destructive.** Existing notes are seeded from their current content; disabling
   just returns to whole-file sync. Text written offline before the switch is sent in the new way.
 - **Renames move the note**, keeping its content and history - even with the note open on both devices.
-- **Live documents have a 4 MiB encoded size limit.** Oversized updates stay local and show a notice. Other notes keep syncing.
+- **When two people rename the same note**, it keeps the name that reaches the relay first. If the other person also
+  edited it offline, that text is shared as a note of its own under the name they chose.
+- **Live documents have a 4 MiB encoded size limit.** Oversized updates stay local and show a notice. Other notes keep
+  syncing, and a note that is over the limit already can still be made shorter. To share a longer text, split the note or
+  turn live editing off for the room.
 - **Creating or renaming a note while disconnected is not lost.** The intent is written to disk, survives an
   Obsidian restart, and is replayed once the connection is back - the note keeps its identity and history, and a
   dropped acknowledgement can never produce a duplicate. Replay needs the relay to be on 0.2.6 or newer; against
   an older relay the pending change stays queued and you get one notice saying the server must be upgraded.
   Relays up to 0.3.0 cannot check which note a rename means, so a rename made offline can wait there as well.
-  For the same reason, a note that you delete after such a relay left its rename unanswered can come back; delete it again.
+  If you delete a note while its rename is unanswered, the plugin can finish the delete when the server list identifies
+  the note at the requested destination and the relay confirms the original rename receipt. If the note cannot be
+  identified, the delete waits for a later snapshot or a relay upgrade.
 - **A note deleted and made again under the same name is a new note**, unless its text is the same as before.
 - **Two people creating a note at once get two notes.** Every new Obsidian note starts with the same default
   name, so the first to reach the relay keeps it and the other is filed under a name including its creator, with
@@ -217,12 +241,12 @@ room. Two people typing in the same note merge deterministically instead of one 
   so you can choose another.
 - **One change that cannot go through does not hold up the others.** A note created in a folder you may not write to,
   for example, waits and is tried again on the next connection. You are told once per connection.
-- **One change to a live note can be up to 1 MB.** A larger one, such as a new note with more text than that, stays on
-  this computer with a notice.
+- **One change to a live note can be as large as the note itself.** Only the 4 MiB limit above applies.
 - **Windows line breaks become plain ones** (`CRLF` to `LF`) in a live note when someone who may write opens it in the
   editor. Obsidian's editor counts a line break as one character, so typing would otherwise land in the wrong place.
 - **Per-keystroke merging needs the note open in your editor.** A device with the room merely mounted still
-  receives every change, just on the ordinary latency budget above.
+  receives every change, a moment after the typing stops, or about every four seconds while somebody types on. The same
+  goes for people who may only view the note.
 - **Open notes show live cursors.** When authorized teammates have the same CRDT Markdown note open, each sees
   the other's caret and selection with their authenticated display name and a relay-assigned color, unique
   among live users in that room session and tuned to your theme.
@@ -230,6 +254,8 @@ room. Two people typing in the same note merge deterministically instead of one 
   V1 deliberately has no participant bar.
 - **Older plugin versions can read but not write** a note in this mode; they get a clear rejection rather than a
   silent conflict.
+  Update every computer of the team. With 0.3.0 on one of them, a rename made there right after somebody else typed can
+  still lose that text.
 - **No new network surface** - it rides the same authenticated connection.
 
 This is the newest part of the plugin. Keep backups for important content while it continues its soak period. See

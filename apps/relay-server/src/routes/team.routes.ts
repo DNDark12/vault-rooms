@@ -176,6 +176,7 @@ export function registerTeamRoutes(app: FastifyInstance, repo: RelayRepository, 
       throw new AppError("VALIDATION_ERROR", "Choose a person and whether they are a member or an admin.", 422);
     }
     repo.addTeamMember({ teamId, userId: body.userId, role, actorUserId: principal.userId });
+    announcePermissions(options.connectionRegistry, repo.listRoomIdsForTeam(teamId));
     return { ok: true };
   });
 
@@ -191,6 +192,7 @@ export function registerTeamRoutes(app: FastifyInstance, repo: RelayRepository, 
     const body = request.body as Partial<{ reason: string }> | undefined;
     repo.revokeMember({ teamId, userId, actorUserId: principal.userId, reason: body?.reason });
     revalidateRoomAccess(repo, options.connectionRegistry);
+    announcePermissions(options.connectionRegistry, repo.listRoomIdsForTeam(teamId));
     // Live cursors: the room-level revalidation above only re-checks `sync:subscribe`, so a narrowing
     // ACL that revokes `file:read` on one path leaves the room subscription intact and fires no event
     // at all. This path-aware sweep is what actually removes that cursor.
@@ -208,14 +210,21 @@ export function registerTeamRoutes(app: FastifyInstance, repo: RelayRepository, 
     if (!principal.isServerOwner && team.owner_user_id !== principal.userId) {
       throw new AppError("PERMISSION_DENIED", "Only the server owner or team owner can delete the team.", 403);
     }
+    const roomIds = repo.listRoomIdsForTeam(teamId);
     repo.deleteTeam({ teamId, actorUserId: principal.userId });
     revalidateRoomAccess(repo, options.connectionRegistry);
+    announcePermissions(options.connectionRegistry, roomIds);
     // Live cursors: the room-level revalidation above only re-checks `sync:subscribe`, so a narrowing
     // ACL that revokes `file:read` on one path leaves the room subscription intact and fires no event
     // at all. This path-aware sweep is what actually removes that cursor.
     options.presenceService.revalidate();
     return { ok: true };
   });
+}
+
+/** A team gives access to its rooms, so its members' devices have to ask again what they may do there. */
+function announcePermissions(registry: ConnectionRegistry | undefined, roomIds: string[]): void {
+  for (const roomId of roomIds) registry?.broadcastToRoom(roomId, { type: "room_permissions_changed", roomId });
 }
 
 function toTeamResponse(team: TeamRow) {

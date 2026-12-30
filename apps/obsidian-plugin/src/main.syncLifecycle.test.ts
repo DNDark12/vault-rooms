@@ -94,7 +94,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     Object.assign(plugin, {
       getActiveServer: () => active, apiFor: () => ({ readFile: options.readFile, deleteJournalFile }),
       vaultAdapter: { exists: async () => false }, roomCoordinators: new Map([["r", { handleLocalChange }]]),
-      syncSocket: { supportsGuardedJournalDeletes: () => options.guarded },
+      syncSocket: { supportsGuardedJournalDeletes: () => options.guarded, supportsGuardedCrdtContentDeletes: () => false },
       saveSettings
     });
     const internals = plugin as unknown as {
@@ -418,7 +418,7 @@ describe("VaultRoomsPlugin embedded-server sync lifecycle", () => {
     Object.assign(plugin, {
       selfInflictedRenames: new Set(),
       crdtSessionManager: null,
-      syncSocket: { supportsGuardedJournalDeletes: () => true },
+      syncSocket: { supportsGuardedJournalDeletes: () => true, supportsGuardedCrdtContentDeletes: () => false },
       roomCoordinators: new Map([["room_1", { handleLocalChange: (...change: unknown[]) => changes.push(change) }]]),
       getActiveServer: () => active,
       saveSettings: async () => undefined,
@@ -812,7 +812,7 @@ describe("ordinary Markdown deletes and the relay's capabilities", () => {
     // No socket yet: treat the relay as one that cannot check the delete.
     expect(support.guardedDeletes()).toBe(false);
     let guarded = false;
-    Object.assign(plugin, { syncSocket: { supportsGuardedMarkdownDeletes: () => guarded } });
+    Object.assign(plugin, { syncSocket: { supportsGuardedMarkdownDeletes: () => guarded, supportsGuardedCrdtContentDeletes: () => false } });
     expect(support.guardedDeletes()).toBe(false);
     guarded = true;
     expect(support.guardedDeletes()).toBe(true);

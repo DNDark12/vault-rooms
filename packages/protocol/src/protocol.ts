@@ -143,6 +143,8 @@ export type SyncServerMessage =
         guardedJournalDeletes?: boolean;
         /** POST files/delete checks the file ID and epoch on ordinary Markdown deletes. */
         guardedMarkdownDeletes?: boolean;
+        /** The relay compares seen text with the live document before deleting. */
+        guardedCrdtContentDeletes?: boolean;
         /** crdt_rename checks the file ID and epoch it is given. */
         guardedRenames?: boolean;
         /** The relay sends raw binary frames and remote_file_available notices to clients that negotiate them. */

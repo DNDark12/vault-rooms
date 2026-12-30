@@ -47,3 +47,25 @@ GPT-6.1 Terra drove two isolated vaults on macOS 27.3.1 (26C91), with the Phase 
 | Cmd+Z after receiving a teammate's edit | 1.16.2 | Passed. Cmd+Z removed B's local text and kept A's text in both vaults and the relay. Two additional Cmd+Z presses left the converged text intact. A separate note with only A's edit also retained that edit after Cmd+Z in B. |
 
 The R8 harness controlled when the connection returned and advanced the pending reconnect timer. The plugin still ran its normal handshake and merge. The same-tab timing comes from the calibrated repeat. The first attempt released its reply after the editor had moved on to a third note. Windows file locks, LAN behavior, and GitHub CI were outside this desktop run.
+
+## Follow-up review fixes
+
+- A delete carries the text hashes known by the device at the time of the delete. For a live note the relay compares them with the authoritative CRDT text inside the delete transaction, before it clears the epoch. This covers the first update even when the file revision has not materialized. A rejected delete restores the shared note.
+- When a relay without guarded renames loses a rename reply, a later delete uses the original receipt if the snapshot identifies the note at the requested destination. This also protects a replacement at the old path. Unproven operations wait and report why.
+- An unidentified cache is reported as unsent while it waits for the normal history proof. With a verified saved base, distinct checklist lines inserted independently can merge. Ambiguous or partial edits still use the existing recovery path.
+- A room's journal can retry a failed save even with an empty structure queue. Once the journal settles, a later failure gets a fresh retry budget.
+- The view's own undo manager records its detached typing as the plugin hands it over to the CRDT document. Remote edits stay outside that undo history.
+
+The two-client regression covers an unseen first edit before and after relay materialization, including an update reported while the delete intent is being recorded. Controls cover deleting text the same device typed before reconnect, and undoing a draft that crossed the editor attachment boundary. Tests against the actual `0.3.0` relay cover a lost rename reply with and without reuse of the old name, preservation of an empty cached note during plugin upgrade, and a pending empty-note delete when content checks are unavailable. These follow-up runs use simulated Obsidian. Real Obsidian, Windows, LAN, and GitHub CI remain outside their scope.
+
+The final local suite passed 2,753 tests across 139 files, with one test skipped. All four separate checks against the actual `0.3.0` relay passed. TypeScript, the plugin build, the bundle scan, and `git diff --check` passed. The root `main.js` matches the plugin build output.
+
+### Undo after an editor autosaves before attaching
+
+Obsidian saved the detached editor's draft before the editor completed CRDT attachment. Disk reconciliation sent that text as a generic local write, so the pane had no undo entry for it. With no session yet open, the watcher also marked the save pending and a new attachment attempt could replace the pane's undo owner.
+
+Disk reconciliation now uses the pane's undo history when the saved text matches that pane's recorded typing from the same document text. A pending save keeps the same pane's attachment attempt and undo history until sync settles. The editor still waits for the usual attachment checks, and unrelated disk changes follow the ordinary reconciliation path.
+
+The two-client test reproduced the missing undo before the fix. It exercises attachment before autosave, autosave opening a cold session, and autosave with a session already open. In the Obsidian 1.16.2 macOS retest, GPT‑6.1 Terra drove the isolated QA editor through local Electron input. The relay and both vaults had B's draft while the tab was still waiting to attach. The wait was released 17.3 seconds after typing. After the teammate's edit appeared, a trusted Cmd+Z removed only B's draft. The same file ID and epoch and the teammate's text remained on the relay and both vaults. The two vaults used the built plugin with SHA-256 `258a50f90189e5d6d9efb3f667e0cadf8ae60d12722abddd79a6c65a5436aeff`.
+
+All 217 tests in the editor binding, CRDT session, and rename/open-tab suites passed on the final source. TypeScript, the plugin build, the bundle scan, and `git diff --check` passed. The whole-repository run started on the earlier revision and was stopped after the final focused suites completed.

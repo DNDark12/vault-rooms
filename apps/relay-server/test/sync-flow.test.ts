@@ -786,6 +786,69 @@ describe("WebSocket sync", () => {
     expect(await nextMessage(b, "room_access_revoked")).toMatchObject({ roomId: room.id });
     expect(b.readyState).toBe(WebSocket.OPEN);
   });
+
+  it("tells the devices in a room to ask again what they may do when a team with access changes", async () => {
+    const { app, owner, member, room } = await setupSyncFlow();
+    const headers = { authorization: `Bearer ${owner.deviceToken}` };
+    const { team } = (await app.inject({ method: "POST", url: "/api/teams", headers, payload: { name: "Editors" } })).json();
+    await app.inject({ method: "POST", url: `/api/rooms/${room.id}/acl`, headers, payload: { subjectType: "team", subjectId: team.id, effect: "allow", preset: "editor", pathPattern: "**/*" } });
+    const socket = await subscribed(app, member.deviceToken, room.id);
+
+    const changes = [
+      () => app.inject({ method: "POST", url: `/api/teams/${team.id}/members`, headers, payload: { userId: member.user.id, role: "member" } }),
+      () => app.inject({ method: "POST", url: `/api/teams/${team.id}/members/${member.user.id}/revoke`, headers, payload: {} }),
+      () => app.inject({ method: "DELETE", url: `/api/teams/${team.id}`, headers })
+    ];
+    for (const change of changes) {
+      expect((await change()).statusCode).toBe(200);
+      expect(await nextMessage(socket, "room_permissions_changed")).toMatchObject({ roomId: room.id });
+    }
+  });
+
+  it("closes a connection that sends more than a sign-in before it is signed in", async () => {
+    const { app, owner, room } = await setupSyncFlow();
+    const stranger = await connect(app);
+    stranger.sendJson({ type: "hello", requestId: "big", token: "x".repeat(70_000) });
+    await waitForClose(stranger);
+    // The limit is for strangers only.
+    const socket = await subscribed(app, owner.deviceToken, room.id);
+    socket.sendJson({ type: "file_change", requestId: "large", roomId: room.id, relativePath: "Large.md", baseVersion: 0, content: "x".repeat(100_000) });
+    expect(await nextMessage(socket, "file_change_ack")).toMatchObject({ requestId: "large" });
+  });
+
+  it("names a repaired note by its identity, so that devices can follow it", async () => {
+    const { app, owner, room } = await setupSyncFlow();
+    const headers = { authorization: `Bearer ${owner.deviceToken}` };
+    await app.inject({ method: "PATCH", url: `/api/rooms/${room.id}`, headers, payload: { name: "Projects Demo", type: "folder", sourcePath: "Projects/Demo", mountName: "Projects Demo", crdtEnabled: true } });
+    const socket = await subscribed(app, owner.deviceToken, room.id, { crdt: true });
+    const { files } = (await app.inject({ method: "GET", url: `/api/rooms/${room.id}/files`, headers })).json();
+    const { fileIdentity } = files.find((file: { relativePath: string }) => file.relativePath === "Board.md");
+    const renamed = await app.inject({ method: "POST", url: `/api/rooms/${room.id}/files/rename`, headers, payload: { fileId: fileIdentity.fileId, relativePath: "Plan.md" } });
+    expect(renamed.statusCode).toBe(200);
+    expect(await nextMessage(socket, "remote_crdt_rename")).toMatchObject({ oldRelativePath: "Board.md", relativePath: "Plan.md", fileIdentity });
+  });
+
+  it("does not list the write rules of folders that the user may not read", async () => {
+    const { app, owner, member, room } = await setupSyncFlow();
+    const headers = { authorization: `Bearer ${owner.deviceToken}` };
+    const deny = (payload: object) => app.inject({ method: "POST", url: `/api/rooms/${room.id}/acl`, headers, payload: { subjectType: "user", subjectId: member.user.id, effect: "deny", ...payload } });
+    expect((await deny({ preset: "blocked", pathPattern: "Secret plans/**/*" })).statusCode).toBe(200);
+    expect((await deny({ permissions: ["file:write", "file:create", "file:delete", "sync:push"], pathPattern: "Read only/**/*" })).statusCode).toBe(200);
+    const { rooms } = (await app.inject({ method: "GET", url: "/api/rooms", headers: { authorization: `Bearer ${member.deviceToken}` } })).json();
+    expect(rooms[0].writePaths.rules).toContainEqual({ effect: "deny", pathPattern: "Read only/**/*" });
+    expect(JSON.stringify(rooms)).not.toContain("Secret plans");
+  });
+
+  it("limits the length of the names in a join request", async () => {
+    const { app, owner } = await setupSyncFlow();
+    const { inviteToken } = (await app.inject({ method: "POST", url: `/api/teams/${owner.team.id}/invites`, headers: { authorization: `Bearer ${owner.deviceToken}` }, payload: { role: "member", expiresInMinutes: 60, maxUses: 1 } })).json();
+    const join = (names: object) => app.inject({ method: "POST", url: "/api/join", payload: { inviteToken, displayName: "C", deviceName: "C laptop", ...names } });
+    for (const names of [{ displayName: "x".repeat(201) }, { deviceName: "x".repeat(201) }]) {
+      const refused = await join(names);
+      expect([refused.statusCode, refused.json().error?.code ?? refused.json().code]).toEqual([422, "VALIDATION_ERROR"]);
+    }
+    expect((await join({ displayName: "x".repeat(200) })).statusCode).toBe(200);
+  });
 });
 
 describe("WebSocket admission timeout", () => {
@@ -1059,6 +1122,15 @@ class FakeSyncSocket {
   emitClose(): void {
     this.closeListener?.();
   }
+}
+
+async function subscribed(app: Awaited<ReturnType<typeof createApp>>, token: string, roomId: string, capabilities: object = {}): Promise<JsonSocket> {
+  const socket = await connect(app);
+  socket.sendJson({ type: "hello", requestId: "hello", token, client: { kind: "obsidian-plugin", version: "0.3.0", deviceName: "Device" }, capabilities });
+  await nextMessage(socket, "hello_ok");
+  socket.sendJson({ type: "subscribe_room", requestId: "subscribe", roomId });
+  await nextMessage(socket, "room_snapshot");
+  return socket;
 }
 
 type JsonSocket = WebSocket & { sendJson: (payload: unknown) => void };

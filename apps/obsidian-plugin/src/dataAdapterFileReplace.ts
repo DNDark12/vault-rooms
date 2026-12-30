@@ -86,3 +86,16 @@ export async function createDataAdapterFile(
     throw error;
   }
 }
+
+/** An antivirus or a backup program can hold a file for a moment. Tries again for about five seconds in all. */
+export async function retryWhileHeld<T>(run: () => Promise<T>): Promise<T> {
+  for (const delayMs of [200, 600, 1_500, 3_000]) {
+    try {
+      return await run();
+    } catch (error) {
+      if (!["EBUSY", "EPERM", "EACCES"].includes(String((error as { code?: unknown } | null)?.code))) throw error;
+      await new Promise<void>((resolve) => { window.setTimeout(resolve, delayMs); });
+    }
+  }
+  return run();
+}

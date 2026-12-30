@@ -9,6 +9,7 @@ import {
   collisionRecoveryPaths,
   completePathRecovery,
   isJournalPathProtected,
+  indexTrackingPaths,
   isMountedPathBlocked,
   mountedPath,
   isRoomBlockedFileType,
@@ -40,8 +41,8 @@ export type RoomMountControllerDeps = Pick<
   getSyncEngine(): VaultSyncEngine;
   /** Opens/seeds a pre-existing local Markdown note through the CRDT lane during initial mount. */
   ensureCrdtSession(roomId: string, relativePath: string, brandNewNote: boolean): Promise<void>;
-  /** Keeps edits that were not shared as copies, when the user may only view the room from now on. */
-  keepUnsharedEdits?(roomId: string, state: MountedRoomState): Promise<void>;
+  /** Keeps edits that were not shared as copies, when the user may only view the room, or the files in `isLost`, from now on. */
+  keepUnsharedEdits?(roomId: string, state: MountedRoomState, options?: { isLost?: (relativePath: string) => boolean }): Promise<void>;
   flushOldMount?(state: MountedRoomState, room: RoomSummary): Promise<void>;
   handleCrdtRoomSnapshot?: CrdtWsBridge["handleRoomSnapshot"];
   stopWatchingRoom(roomId: string): void;
@@ -54,6 +55,10 @@ export type RoomMountControllerDeps = Pick<
    *  don't need to stub it. */
   disposeCrdtRoom?(roomId: string): Promise<void>;
 };
+
+function someNames(paths: string[]): string {
+  return paths.slice(0, 5).map((path) => `"${path}"`).join(", ") + (paths.length > 5 ? ` and ${paths.length - 5} more` : "");
+}
 
 /** `watched` is false when the room had no watcher at some point of this mount; a failure then unmounts the room. */
 type MountAttempt = { watched: boolean };
@@ -123,6 +128,14 @@ export class RoomMountController {
         "so files would be shared in both rooms. Choose another folder, or move this one in Obsidian.");
       return;
     }
+    // A room the user lost access to while offline still counts as mounted. It would share this folder once access returns.
+    for (const gone of Object.values(settings.mountedRooms)) {
+      if (gone.roomId === room.id || gone.unmounted || !this.isGone(gone, room.id) || !areNested(mountPath, gone.mountPath)) continue;
+      gone.unmounted = true;
+      this.deps.stopWatchingRoom(gone.roomId);
+      this.deps.unsubscribeRoom(gone.roomId);
+      this.deps.unbindCrdtRoom(gone.roomId);
+    }
     if (mountPath !== configured) settings.roomMountPaths[room.id] = mountPath || "/";
     if (mounted && !isSameFolder(mounted.mountPath, mountPath)) {
       try {
@@ -138,6 +151,9 @@ export class RoomMountController {
       this.deps.unbindCrdtRoom(room.id);
       await this.deps.disposeCrdtRoom?.(room.id);
       if (!this.isActiveServer(server.id) || settings.mountedRooms[room.id] !== mounted) return;
+      await this.reportFilesLeftBehind(room, mounted);
+      if (!this.isActiveServer(server.id) || settings.mountedRooms[room.id] !== mounted) return;
+      this.rememberFolder(mounted);
       delete settings.mountedRooms[room.id];
     }
     const state = (settings.mountedRooms[room.id] = settings.mountedRooms[room.id] ?? {
@@ -180,8 +196,11 @@ export class RoomMountController {
       await this.deps.getSyncEngine().reconcileLocalEdits(state);
       await this.deps.keepUnsharedEdits?.(room.id, state);
     }
+    const losesPaths = canPushLocalEdits && state.canPushLocalEdits && JSON.stringify(state.writePaths) !== JSON.stringify(room.writePaths);
+    if (losesPaths) await this.deps.getSyncEngine().reconcileLocalEdits(state);
     state.canPushLocalEdits = canPushLocalEdits;
     state.writePaths = room.writePaths;
+    if (losesPaths) await this.deps.keepUnsharedEdits?.(room.id, state, { isLost: (path) => !resolveCanPushLocalEdits(room, state, path) });
     state.crdtEnabled = room.crdtEnabled;
     state.blockExecutables = Boolean(room.blockExecutables);
     if (room.blockedFileExtensions) state.blockedFileExtensions = room.blockedFileExtensions;
@@ -202,6 +221,15 @@ export class RoomMountController {
     const generation = api.rawBinary?.capability.generation() ?? 0;
     const files = await api.listFiles(room.id);
     if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
+    if (Object.keys(state.files).length === 0 &&
+        this.deps.settings.forgottenRoomFolders?.some((entry) => entry.roomId === room.id && isSameFolder(entry.mountPath, state.mountPath))) {
+      const left = await syncEngine.rememberDeletedLeftovers?.(state, files.files) ?? [];
+      if (!this.canContinueMount(room.id, server.id, attempt)) return this.abandonMount(room, state, attempt);
+      if (left.length > 0) {
+        new Notice(`Vault Rooms: ${someNames(left)} stayed on this computer only, because "${room.name}" deleted ${left.length > 1 ? "these files" : "this file"} meanwhile. Edit a file to share it again, or delete it.`, 15000);
+      }
+    }
+    await syncEngine.adoptNewDocuments?.(state, files.files);
     await syncEngine.listLocalPathCollisions?.(state);
     const previousPaths = collisionRecoveryPaths(state);
     const previousCollisions = new Set(previousPaths.map(portablePathKey));
@@ -289,6 +317,10 @@ export class RoomMountController {
     //
     // Never push existing local files into a read-only room.
     if (canPushLocalEdits) {
+      // A file whose delete could not be applied yet, because another program holds it, is not a new one.
+      for (const { relativePath } of files.files) {
+        if (getMountedFileEntry(state, relativePath)?.[1].serverSha256) knownRelativePaths.add(portablePathKey(relativePath));
+      }
       const { paths: pushablePaths, blocked } = await this.findUnsharedFiles(state, knownRelativePaths);
       blockedFileTypeCount = blocked;
       for (const [index, relativePath] of pushablePaths.entries()) {
@@ -337,8 +369,29 @@ export class RoomMountController {
     }
   }
 
+  /** The room moves to another folder, and its old one can hold files that never reached the relay: they were added while
+   *  the room was removed, or the relay refuses them. */
+  private async reportFilesLeftBehind(room: RoomSummary, old: MountedRoomState): Promise<void> {
+    const refused = Object.entries(old.files).filter(([, file]) => file.dirty && file.syncError && !file.localDeleted).map(([path]) => path);
+    const { paths } = await this.findUnsharedFiles(old, new Set(Object.keys({ ...old.files, ...old.releasedCrdtFiles }).map(portablePathKey)));
+    const left = [...refused, ...paths];
+    if (left.length === 0) return;
+    new Notice(`Vault Rooms: ${someNames(left)} ${left.length > 1 ? "were" : "was"} not shared and stayed in "${old.mountPath}". ` +
+      `Move ${left.length > 1 ? "these files" : "this file"} to the new folder of "${room.name}" to share ${left.length > 1 ? "them" : "it"}.`, 15000);
+  }
+
   /** Files in the room's folder that the relay has never had. `known`: portable keys of the files it has or had. */
   async findUnsharedFiles(state: MountedRoomState, known: ReadonlySet<string>): Promise<{ paths: string[]; blocked: number }> {
+    // Every file is looked up in the tracking, which takes far too long in a large room without this.
+    const releaseIndex = indexTrackingPaths(state);
+    try {
+      return await this.searchUnsharedFiles(state, known);
+    } finally {
+      releaseIndex();
+    }
+  }
+
+  private async searchUnsharedFiles(state: MountedRoomState, known: ReadonlySet<string>): Promise<{ paths: string[]; blocked: number }> {
     const localPaths = await this.deps.vaultAdapter.list(state.mountPath);
     const configDir = this.deps.app.vault.configDir.replace(/\/+$/, "");
     const pendingText = new Set(state.pendingCrdtTextPaths?.map(portablePathKey));
@@ -461,15 +514,20 @@ export class RoomMountController {
     const state = settings.mountedRooms[roomId];
     if (state) {
       state.unmounted = true;
-      const mountPath = normalizeFolderPath(state.mountPath);
-      settings.forgottenRoomFolders = [
-        { roomId, mountPath },
-        ...(settings.forgottenRoomFolders ?? []).filter((entry) =>
-          entry.roomId !== roomId || !isSameFolder(entry.mountPath, mountPath))
-      ];
+      this.rememberFolder(state);
     }
     delete settings.mountedRooms[roomId];
     delete settings.roomMountPaths[roomId];
+  }
+
+  /** The files stay in the folder that the room leaves. Another room that is mounted there must not share them. */
+  private rememberFolder({ roomId, mountPath: path }: MountedRoomState): void {
+    const { settings } = this.deps;
+    const mountPath = normalizeFolderPath(path);
+    settings.forgottenRoomFolders = [
+      { roomId, mountPath },
+      ...(settings.forgottenRoomFolders ?? []).filter((entry) => entry.roomId !== roomId || !isSameFolder(entry.mountPath, mountPath))
+    ];
   }
 
   isRoomMounted(roomId: string): boolean {

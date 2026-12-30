@@ -1,5 +1,5 @@
 import type { DataAdapter } from "obsidian";
-import { recoverDataAdapterFileReplacement, replaceDataAdapterFile } from "./dataAdapterFileReplace.js";
+import { recoverDataAdapterFileReplacement, retryWhileHeld, replaceDataAdapterFile } from "./dataAdapterFileReplace.js";
 
 type RoomCacheAccess = {
   tail: Promise<void>;
@@ -41,17 +41,6 @@ function encodeDocument(state: Uint8Array, fileId?: string): ArrayBuffer {
 type CacheAccessAdapter = DataAdapter & { readonly [CACHE_ACCESS_KEY]?: Map<string, RoomCacheAccess> };
 
 export type CrdtRoomAccessOptions = { retainFailure?: boolean };
-
-/** Per-doc quota (contracts 1.7/1.12) - the client should never accumulate more local persisted
- *  state for one document than the server would ever hold for it. */
-export const MAX_PERSISTED_CRDT_DOC_BYTES = 4 * 1024 * 1024;
-
-export class CrdtDocStoreQuotaExceededError extends Error {
-  constructor(byteLength: number) {
-    super(`Encoded CRDT document is ${byteLength} bytes, exceeding the ${MAX_PERSISTED_CRDT_DOC_BYTES}-byte per-doc quota.`);
-    this.name = "CrdtDocStoreQuotaExceededError";
-  }
-}
 
 async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
@@ -133,7 +122,7 @@ export class CrdtDocStore {
     if (!(await this.adapter.exists(path))) {
       return null;
     }
-    return decodeDocument(new Uint8Array(await this.adapter.readBinary(path)));
+    return decodeDocument(new Uint8Array(await retryWhileHeld(() => this.adapter.readBinary(path))));
   }
 
   /** Quarantine recovery cannot assume the surviving document's epoch identifies an old cache.
@@ -162,16 +151,14 @@ export class CrdtDocStore {
 
   /**
    * Atomic write (temp-then-rename, matching how obsidianSqlJsDb.ts replaces its own database
-   * image) plus the per-doc quota from 1.7/1.12. Also prunes any *other* epoch's persisted entry
+   * image). There is no size limit: a note that is too large for the relay has its text only here, and a save that
+   * always fails would hold up the other notes of the room. Also prunes any *other* epoch's persisted entry
    * for this same path - so a repeated delete/recreate cycle across restarts (when the live
    * epoch-bump cleanup couldn't run because the process was closed in between) never leaves
    * multiple stale generations sitting on disk. Quarantined identities retain prior epochs until
    * recovery has preserved each document's text.
    */
   async save(roomId: string, relativePath: string, epoch: number, state: Uint8Array, retainPriorEpochs = false, fileId?: string): Promise<void> {
-    if (state.byteLength > MAX_PERSISTED_CRDT_DOC_BYTES) {
-      throw new CrdtDocStoreQuotaExceededError(state.byteLength);
-    }
     const { dir, path, prefix } = await this.keyFor(roomId, relativePath, epoch);
     await this.ensureDir(dir);
     const buffer = encodeDocument(state, fileId);

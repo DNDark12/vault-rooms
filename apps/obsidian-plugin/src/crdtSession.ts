@@ -25,6 +25,8 @@ const PERSIST_DEBOUNCE_MS = 800;
 /** Somebody who types on and on still has the document saved this often. */
 const PERSIST_MAX_WAIT_MS = 3_000;
 const MATERIALIZE_DEBOUNCE_MS = 800;
+/** Wait before a document that the relay did not take is sent as a whole, after another edit. */
+const RESEND_DELAY_MS = 1_000;
 /** Longest wait before a file that could not be written is tried again. */
 const MAX_WRITE_RETRY_MS = 60_000;
 /** Waits before a file that could not be renamed after a teammate's rename is tried again. */
@@ -200,6 +202,9 @@ export type CrdtSession = {
   sentSinceConnect?: boolean;
   /** The document holds local changes the relay may not have. */
   unsent?: boolean;
+  /** An earlier edit was refused. The relay cannot use the ones after it by themselves. */
+  hasGap?: boolean;
+  resendScheduled?: boolean;
   /** The revision that was last reported as shared. */
   sharedRevision?: number;
   /** When the first change was made that is not in the saved document yet. */
@@ -335,6 +340,8 @@ export type CrdtSessionManagerDeps = {
   /** Lets the editor controller attach open views after a replacement/new session becomes live. */
   onSessionOpened?: (roomId: string, relativePath: string) => void;
   beforeMaterializingEditor?: (session: CrdtSession) => Promise<boolean>;
+  /** Matches a disk edit to the undo history of the pane that typed it before attaching. */
+  undoForDetachedSave?: (session: CrdtSession, base: string, saved: string) => Y.UndoManager | undefined;
   /** A local create confirmed by the relay, before its first materialized update. */
   onDocumentCreated?: (roomId: string, relativePath: string, baseline: NonNullable<ResolvedCrdtCreate["baseline"]> & { epoch: number }) => void;
   /** Called when the server assigned this device's brand-new note a different path than the one it
@@ -834,7 +841,13 @@ export class CrdtSessionManager implements CrdtWsBridge {
         !await this.isTrackedText(roomId, relativePath, diskText)) {
       await this.deps.preserveRecoveredText?.(roomId, relativePath, diskText, null);
     }
-    await this.replaceDiskText(session, text, diskText ?? undefined, () => true);
+    try {
+      await this.replaceDiskText(session, text, diskText ?? undefined, () => true);
+    } catch (error) {
+      // Another program holds the file. Whoever asked retires the document next, and must not have to wait for that.
+      if (!this.deps.preserveRecoveredText) throw error;
+      await this.deps.preserveRecoveredText(roomId, relativePath, text, null);
+    }
     return true;
   }
 
@@ -1094,7 +1107,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
    * text and the editor has something that the document lacks. The caller then has to keep that text.
    * Obsidian copies text between the panes of a note, and from its file into them, so some of it can be here already.
    */
-  takeTypedText(session: CrdtSession, editorText: string, earlierTexts: readonly EditorText[]): boolean {
+  takeTypedText(session: CrdtSession, editorText: string, earlierTexts: readonly EditorText[], origin: unknown = LOCAL_ORIGIN): boolean {
     const { ytext, baseText, copiedText, earlierBaseTexts = [], takenTexts = [] } = session;
     const text = ytext.toJSON();
     if (editorText === text || editorText === baseText || takenTexts.includes(editorText)) return true;
@@ -1116,7 +1129,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
         addsNothingTo(editorText, taken, { base: start, typed: "both" })) ?? start;
     }
     const hasAll = addsNothingTo(text, base) && addsNothingTo(editorText, text);
-    reconcileYTextWithDiskText(ytext, hasAll ? editorText : mergeTexts(base, text, editorText), LOCAL_ORIGIN);
+    reconcileYTextWithDiskText(ytext, hasAll ? editorText : mergeTexts(base, text, editorText), origin);
     session.takenTexts = [...takenTexts.slice(-4), editorText];
     return true;
   }
@@ -1320,6 +1333,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
     const identity = this.deps.noteIdentity?.(roomId, oldRelativePath) ?? this.deps.noteIdentity?.(roomId, acked.relativePath);
     const movedOn = resent && identity !== undefined && this.hasMovedOn(roomId, identity, acked.relativePath);
     const ackedKey = sessionKey(roomId, acked.relativePath);
+    if (identity && !movedOn) this.rememberOwnRename(roomId, oldRelativePath, acked.relativePath, identity);
     // The document waits under its new name for the snapshot that says where the note went.
     if (movedOn) this.missingKeys.add(ackedKey);
     await this.rekeyLocalState(roomId, oldRelativePath, acked.relativePath, acked.epoch, assertCurrent);
@@ -1605,9 +1619,29 @@ export class CrdtSessionManager implements CrdtWsBridge {
     // docStore write above, in which case teardownSession has already destroyed this doc and swept its pending
     // handshakes - starting another would leak an entry and emit traffic for a room this device no longer has.
     if (session && this.sessions.get(newKey) === session) {
+      if (assertCurrent) {
+        await this.takeSavedTyping(session).catch((error: unknown) => {
+          console.error(`Vault Rooms: could not read "${newRelativePath}"`, error);
+        });
+        if (this.sessions.get(newKey) !== session) return;
+      }
       this.materializeIfBehind(session);
       this.startHandshake(session);
     }
+  }
+
+  /** While a rename waited for the relay, its tab was not attached to the document, and what was typed there is only in
+   *  the file and the tab. Written over the file, the document would take it out of both. */
+  private async takeSavedTyping(session: CrdtSession): Promise<void> {
+    const { roomId, relativePath } = session;
+    if (session.boundToEditor || session.closedEditorText === undefined || session.unsettled || session.unproven || session.settledDiskText !== undefined) return;
+    if (session.editorCloseRead) await session.editorCloseRead;
+    const diskText = await this.deps.readDiskText(roomId, relativePath);
+    if (diskText === null || session.boundToEditor || this.isFileAway(session) || this.sessions.get(sessionKey(roomId, relativePath)) !== session) return;
+    const isKnown = diskText === session.diskText || diskText === session.baseText || this.isEditorSave(session, diskText);
+    if (!isKnown && !this.takeTypedText(session, diskText, [session.closedEditorText])) return;
+    session.diskText = diskText;
+    if (!isKnown) this.noteBaseText(session, diskText);
   }
 
   private async openSession(
@@ -1695,7 +1729,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
         // forwarded to the server, and a later remote update's materialize write-back would
         // overwrite disk with the doc's (stale) text, clobbering the external edit for good.
         // The snapshot can open a pending note while the unblock still owns its disk reconciliation.
-        await (existing.unblockReconcile ?? this.reconcileAgainstDisk(existing, roomId, relativePath, LOCAL_ORIGIN));
+        await (existing.unblockReconcile ?? this.reconcileAgainstDisk(existing, roomId, relativePath));
         this.assertOpenCurrent(roomId, requestedPath, requestedKey, requestedGeneration);
         this.assertOpenCurrent(roomId, relativePath, key, assignedGeneration);
         if (this.sessions.get(key) !== existing) throw new CrdtRejectedError("SESSION_INVALIDATED", "The CRDT document identity changed while opening it.");
@@ -1775,7 +1809,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
       ...(unsettled && { unsettled }),
       ...(persisted && !seeded ? { savedRevision: 0 } : {}),
       // The answer to a create that was sent again can be older than what the relay has under this name now.
-      ...(unidentifiedCache && { unidentifiedCache: true, unsent: true }),
+      ...(unidentifiedCache && { unidentifiedCache: true }),
       ...(resent || unidentifiedCache || (persisted && this.needsProof(roomId, relativePath, created.fileId)) ? { unproven: true } : {}),
       ...(created.documentCreatedNow && { createdHere: true }),
       updateHandler: () => undefined,
@@ -1792,8 +1826,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
       })
     };
     this.sessions.set(key, session);
+    if (unidentifiedCache || seeded) this.setUnsent(session, true);
     if (seeded) {
-      this.setUnsent(session, true);
       // Until this is saved, a teammate's later text cannot be told from text deleted in the file.
       this.schedulePersist(session);
     }
@@ -1827,6 +1861,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
       if (this.isPathBlocked(session.roomId, session.relativePath) || this.isAwaitingVerification(session.roomId, session.relativePath)) {
         return this.setUnsent(session, true);
       }
+      if (session.hasGap) return this.scheduleResend(session);
       if (this.rejectLargeUpdate(session, update)) return;
       const sent = this.deps.send({
         type: "crdt_update",
@@ -1879,7 +1914,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
    * that one needs flushing too before the next read, not just whatever was pending at the very
    * start.
    */
-  private async reconcileAgainstDisk(session: CrdtSession, roomId: string, relativePath: string, origin: unknown): Promise<void> {
+  private async reconcileAgainstDisk(session: CrdtSession, roomId: string, relativePath: string): Promise<void> {
     // The first handshake settles this file; until then its document cannot be compared with it.
     if (session.unsettled || session.settledDiskText !== undefined || session.unproven || isFileUnread(session) || this.isFileAway(session)) return;
     for (let attempt = 0; ; attempt++) {
@@ -1905,11 +1940,18 @@ export class CrdtSessionManager implements CrdtWsBridge {
         this.materializeIfBehind(session);
         return;
       }
-      reconcileYTextWithDiskText(session.ytext, diskText, origin);
+      this.reconcileSavedText(session, diskText);
       session.diskText = diskText;
       this.noteBaseText(session, diskText);
       return;
     }
+  }
+
+  private reconcileSavedText(session: CrdtSession, text: string): void {
+    const base = session.ytext.toJSON();
+    if (base === text) return;
+    const undo = this.deps.undoForDetachedSave?.(session, base, text);
+    reconcileYTextWithDiskText(session.ytext, text, undo ?? LOCAL_ORIGIN);
   }
 
   /** After the first handshake the document holds everything a settled file had, so it replaces the file. An
@@ -1964,6 +2006,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
           return false;
         }
       } while (session.revision !== revision);
+      // A tab can have shown this before what was typed there, and before another program changed the file under it.
+      if (session.ytext.length > 0) rememberIncluded(session, session.ytext.toJSON());
       if (origin === "unknown") {
         if (this.deps.preserveRecoveredText) {
           await this.deps.preserveRecoveredText(roomId, relativePath, diskText!, null);
@@ -1971,9 +2015,9 @@ export class CrdtSessionManager implements CrdtWsBridge {
           session.copiedText = diskText!;
         } else origin = "relay";
       }
-      if (origin === "document") reconcileYTextWithDiskText(session.ytext, diskText!, LOCAL_ORIGIN);
+      if (origin === "document") this.reconcileSavedText(session, diskText!);
       Y.applyUpdate(session.doc, relayUpdate, REMOTE_ORIGIN);
-      if (origin === "relay") reconcileYTextWithDiskText(session.ytext, diskText!, LOCAL_ORIGIN);
+      if (origin === "relay") this.reconcileSavedText(session, diskText!);
       session.unsettled = false;
       session.synced = true;
       for (const update of session.heldUpdates?.splice(0) ?? []) Y.applyUpdate(session.doc, update, REMOTE_ORIGIN);
@@ -2024,7 +2068,17 @@ export class CrdtSessionManager implements CrdtWsBridge {
         const inserted = edit.insert.trim();
         return inserted.length > 0 && relayInserts.some((remote) => {
           const received = remote.insert.trim();
-          return remote.from === edit.from && inserted.length >= 8 && received.startsWith(inserted.slice(0, 8));
+          if (remote.from !== edit.from || inserted.length < 8 || !received.startsWith(inserted.slice(0, 8))) return false;
+          // For a known base, two complete, purely inserted checklist entries can coexist.
+          // Keep the conservative fallback for partial entries and edits of existing text.
+          const checklist = /^[-*+] \[[ xX]\] [^\n]+$/;
+          const isWholeLine = ({ from, to, insert }: TextEdit) => from === to &&
+            (from === 0 || text[from - 1] === "\n" || insert.startsWith("\n")) &&
+            (from === text.length || text[from] === "\n" || insert.endsWith("\n"));
+          const distinctEntries = startedFromDocument && isWholeLine(edit) && isWholeLine(remote) &&
+            checklist.test(inserted) && checklist.test(received) &&
+            !inserted.startsWith(received) && !received.startsWith(inserted);
+          return !distinctEntries;
         });
       });
       const fromDocument = typed || sharesNewText ? "unknown" : "document";
@@ -2127,12 +2181,38 @@ export class CrdtSessionManager implements CrdtWsBridge {
     if (key && key !== sessionKey(roomId, relativePath)) return names?.paths.get(key);
   }
 
+  /** The relay does not announce a rename to the device that made it. Left at the old name, the note would look moved there
+   *  by a teammate as soon as it is renamed again. A teammate's rename that came right after the answer stays. */
+  private rememberOwnRename(roomId: string, oldRelativePath: string, relativePath: string, identity: FileIdentity): void {
+    if (this.snapshotNames.get(roomId)?.byIdentity.get(identityKey(identity)) !== sessionKey(roomId, oldRelativePath)) return;
+    this.rememberSharedRename(roomId, relativePath, identity);
+  }
+
   rememberSharedRename(roomId: string, relativePath: string, identity: FileIdentity): void {
     const names = this.snapshotNames.get(roomId);
     if (!names) return;
     const key = sessionKey(roomId, relativePath);
     names.byIdentity.set(identityKey(identity), key);
     names.paths.set(key, relativePath);
+  }
+
+  /** The relay's identity of the note whose open document has the file at this path. Undefined when that is not certain,
+   *  as for a file of the user's own that a teammate's note shares its name with. */
+  noteInFile(roomId: string, relativePath: string): FileIdentity | undefined {
+    const key = sessionKey(roomId, relativePath);
+    const session = this.sessions.get(key);
+    if (!session?.fileId || !session.synced || session.unproven || session.unsettled || session.baseText === undefined ||
+        this.missingKeys.has(key) || this.replacedKeys.has(key) || this.doubtedKeys.has(key)) return undefined;
+    return { fileId: session.fileId, epoch: session.epoch };
+  }
+
+  /** Text already shown in this pane or read from this file, before the delete is queued. */
+  textSeenAtDelete(roomId: string, relativePath: string): string | undefined {
+    const key = sessionKey(roomId, relativePath);
+    const session = this.sessions.get(key);
+    if (!session?.synced || session.unproven || session.unsettled ||
+        this.missingKeys.has(key) || this.replacedKeys.has(key) || this.doubtedKeys.has(key)) return undefined;
+    return session.boundToEditor ? session.ytext.toJSON() : session.baseText;
   }
 
   hasSharedIdentity(roomId: string, relativePath: string, identity: FileIdentity): boolean {
@@ -2339,6 +2419,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
         if (REFUSED_TEXT_CODES.has(message.code) && !pendingCreateEntry && !pendingRenameEntry && target?.sentSinceConnect) {
           // Which of the sent updates were refused is not known.
           this.setUnsent(target, true);
+          target.hasGap = true;
           this.deps.onTextRefused?.(message.roomId, message.relativePath, message.code, message.message);
         }
         const refusedKey = message.requestId ? this.pendingHandshake.get(message.requestId) : undefined;
@@ -2363,6 +2444,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
         return;
       }
       case "remote_crdt_rename": {
+        // Not known here for a note whose delete under the old name is still on its way. It moves along with the rename.
+        if (message.fileIdentity) this.knownFileIds.set(sessionKey(message.roomId, message.oldRelativePath), message.fileIdentity);
         await this.applyRemoteRename(message.roomId, message.oldRelativePath, message.relativePath, message.epoch);
         return;
       }
@@ -2437,7 +2520,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
               this.materializeIfBehind(session);
             } else {
               await this.adoptSettledDisk(session);
-              await this.reconcileAgainstDisk(session, session.roomId, session.relativePath, LOCAL_ORIGIN);
+              await this.reconcileAgainstDisk(session, session.roomId, session.relativePath);
             }
           }
         } catch (error) {
@@ -2462,7 +2545,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
         const session = this.sessions.get(key);
         if (!session || session.unproven || session.unsettled || session.epoch !== message.epoch || this.isHeldForSnapshot(session.roomId, session.relativePath)) return;
         const remoteSv = fromBase64(message.stateVector);
-        const diff = Y.encodeStateAsUpdate(session.doc, remoteSv);
+        const diff = this.encodeForRelay(session, remoteSv);
         if (this.rejectLargeUpdate(session, diff)) return;
         const sent = this.deps.send({
           type: "crdt_sync_step2",
@@ -2477,6 +2560,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
           this.setUnsent(session, false);
           session.sentSinceConnect = true;
         }
+        if (sent !== false) session.hasGap = false;
         return;
       }
       case "remote_crdt_update": {
@@ -2779,8 +2863,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
   }
 
   private sendWholeDocument(session: CrdtSession): void {
-    const { roomId, relativePath, epoch, doc } = session;
-    const update = Y.encodeStateAsUpdate(doc);
+    const { roomId, relativePath, epoch } = session;
+    const update = this.encodeForRelay(session);
     if (this.rejectLargeUpdate(session, update)) return;
     const sent = this.deps.send({
       type: "crdt_update", requestId: this.createRequestId(), roomId, relativePath, epoch, update: toBase64(update)
@@ -2788,10 +2872,40 @@ export class CrdtSessionManager implements CrdtWsBridge {
     if (sent === false) return;
     this.setUnsent(session, false);
     session.sentSinceConnect = true;
+    session.hasGap = false;
+  }
+
+  /** The document keeps deleted text for undo, which can make it too large to send. A copy drops that text and is still
+   *  the same note with the same history. */
+  private encodeForRelay(session: CrdtSession, remoteState?: Uint8Array): Uint8Array {
+    const update = Y.encodeStateAsUpdate(session.doc, remoteState);
+    if (update.byteLength <= MAX_CRDT_DOCUMENT_BYTES) return update;
+    const copy = new Y.Doc();
+    try {
+      Y.applyUpdate(copy, Y.encodeStateAsUpdate(session.doc));
+      return Y.encodeStateAsUpdate(copy, remoteState);
+    } finally {
+      copy.destroy();
+    }
+  }
+
+  private scheduleResend(session: CrdtSession): void {
+    this.setUnsent(session, true);
+    if (session.resendScheduled) return;
+    session.resendScheduled = true;
+    this.schedule(() => {
+      session.resendScheduled = false;
+      const { roomId, relativePath } = session;
+      if (!session.hasGap || !session.synced || session.unproven || session.unsettled || this.disposed || this.roomDisposals.has(roomId) ||
+          this.sessions.get(sessionKey(roomId, relativePath)) !== session || this.isPathBlocked(roomId, relativePath) ||
+          this.isAwaitingVerification(roomId, relativePath) || this.isHeldForSnapshot(roomId, relativePath)) return;
+      this.sendWholeDocument(session);
+    }, RESEND_DELAY_MS);
   }
 
   private rejectLargeUpdate(session: CrdtSession, update: Uint8Array): boolean {
     if (update.byteLength <= MAX_CRDT_DOCUMENT_BYTES) return false;
+    session.hasGap = true;
     this.setUnsent(session, true);
     this.deps.onTextRefused?.(session.roomId, session.relativePath, "FILE_TOO_LARGE", "This live note exceeds the document size limit.");
     return true;

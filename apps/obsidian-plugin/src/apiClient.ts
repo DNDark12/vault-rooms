@@ -552,18 +552,18 @@ export class RelayApiClient implements RelayFileApi {
   }
 
   /** Keep the version inside the guard so legacy relays cannot silently ignore the precondition. */
-  async deleteJournalFile(roomId: string, relativePath: string, baseVersion: number, operationId?: string): Promise<void> {
+  async deleteJournalFile(roomId: string, relativePath: string, baseVersion: number, operationId?: string, expectedHashes?: readonly string[]): Promise<void> {
     await this.request(`/api/rooms/${roomId}/files/delete`, {
       method: "POST",
-      body: { relativePath, guard: { baseVersion, operationId } }
+      body: { relativePath, guard: { baseVersion, operationId, expectedHashes } }
     });
   }
 
-  async deleteFile(roomId: string, relativePath: string, baseVersion: number, guard?: { identity?: FileIdentity }): Promise<{ ok: true; relativePath: string; version: number }> {
+  async deleteFile(roomId: string, relativePath: string, baseVersion: number, guard?: { identity?: FileIdentity; expectedHashes?: readonly string[] }): Promise<{ ok: true; relativePath: string; version: number }> {
     return this.request(`/api/rooms/${roomId}/files/delete`, {
       method: "POST",
       // A relay that predates guarded deletes rejects the missing top-level version.
-      body: guard ? { relativePath, guard: { baseVersion, identity: guard.identity } } : { relativePath, baseVersion }
+      body: guard ? { relativePath, guard: { baseVersion, ...guard } } : { relativePath, baseVersion }
     });
   }
 

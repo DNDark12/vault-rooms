@@ -3395,3 +3395,40 @@ describe("CRDT collision recovery", () => {
     h.manager.dispose();
   });
 });
+
+it("reports an unidentified saved document as unsent before its handshake", async () => {
+  const store = makeDocStore();
+  const doc = new Y.Doc();
+  doc.getText("content").insert(0, "cache text that has not synced");
+  await store.save("room_1", "note.md", 0, Y.encodeStateAsUpdate(doc), false);
+  doc.destroy();
+  const onUnsentChanged = vi.fn();
+  const h = createHarness({ noteIdentity: () => undefined, onUnsentChanged }, store);
+  h.disk.set("room_1/note.md", "original disk text");
+  const opening = h.manager.ensureSession("room_1", "note.md");
+  await vi.waitFor(() => expect(h.sent.some((message) => message.type === "crdt_create")).toBe(true));
+  const request = h.sent.find((message) => message.type === "crdt_create")!;
+  await ack(h, { type: "crdt_created", requestId: request.requestId, roomId: "room_1", relativePath: "note.md", documentId: "file_1", epoch: 0, adopted: true });
+  expect((await opening).unsent).toBe(true);
+  expect(onUnsentChanged).toHaveBeenCalledExactlyOnceWith("room_1", "note.md", true);
+});
+
+it("merges distinct complete checklist lines inserted from the same saved base", async () => {
+  const base = "heading\n";
+  const doc = new Y.Doc();
+  const ytext = doc.getText(CRDT_TEXT_KEY);
+  ytext.insert(0, base);
+  const relay = new Y.Doc();
+  Y.applyUpdate(relay, Y.encodeStateAsUpdate(doc));
+  const teammate = base + "- [ ] Task from A\n";
+  relay.getText(CRDT_TEXT_KEY).insert(base.length, "- [ ] Task from A\n");
+  const { manager } = createHarness({ documentFileHash: () => createHash("sha256").update(base).digest("hex") });
+  const session = { roomId: "room_1", relativePath: "note.md", doc, ytext } as CrdtSession;
+  try {
+    expect(await manager["findEditOrigin"](session, relay, teammate, base + "- [ ] Task from B\n")).toBe("document");
+    expect(await manager["findEditOrigin"](session, relay, teammate, base + "- [ ] Task from A\nDetails\n")).not.toBe("document");
+  } finally {
+    doc.destroy();
+    relay.destroy();
+  }
+});

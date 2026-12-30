@@ -113,7 +113,7 @@ function startClient(input: {
     apiFor: () => api,
     vaultAdapter: { exists: async (path: string) => input.disk.has(path) },
     roomCoordinators: new Map([[input.actor.roomId, { handleLocalChange: vi.fn() }]]),
-    syncSocket: { supportsGuardedJournalDeletes: () => input.guarded.value, refreshRoom, onQueuedOperationsChanged: () => undefined },
+    syncSocket: { supportsGuardedJournalDeletes: () => input.guarded.value, supportsGuardedCrdtContentDeletes: () => false, refreshRoom, onQueuedOperationsChanged: () => undefined },
     saveSettings: save
   });
   const internals = plugin as unknown as {

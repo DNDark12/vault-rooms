@@ -13,6 +13,8 @@ export const MAX_CRDT_UPDATES_BEFORE_COMPACT = 200;
 export const MAX_CACHED_DOCS = 500;
 const IDLE_EVICTION_MS = 10 * 60 * 1000;
 const MATERIALIZE_DEBOUNCE_MS = 2_000;
+/** Someone who may only view the room reads the file, so it must not wait until a teammate stops typing. */
+const MATERIALIZE_MAX_WAIT_MS = 4_000;
 
 const INBOUND_UPDATE_ORIGIN = Symbol("crdt-inbound-update");
 
@@ -66,7 +68,11 @@ type CachedDoc = {
   lastSeq: number;
   lastAccessedAt: number;
   materializeTimer: unknown;
+  /** Since when text waits to be written to the file. */
+  materializeSince?: number;
   lastUpdatedBy: CrdtUpdatedBy | null;
+  /** The encoded document is not larger than this. Spares encoding the whole note for every keystroke. */
+  maxBytes?: number;
 };
 
 function toBase64(bytes: Uint8Array): string {
@@ -191,13 +197,18 @@ export class CrdtDocManager {
 
     const key = this.key(fileId, epoch);
     const cached = this.load(fileId, epoch);
-    const before = Y.encodeStateAsUpdate(cached.doc);
-    if (before.byteLength + updateBytes.byteLength > MAX_CRDT_DOC_BYTES) {
+    let maxBytes = (cached.maxBytes ?? Infinity) + updateBytes.byteLength;
+    if (maxBytes >= MAX_CRDT_DOC_BYTES) maxBytes = Y.encodeStateAsUpdate(cached.doc).byteLength + updateBytes.byteLength;
+    if (maxBytes > MAX_CRDT_DOC_BYTES) {
+      const before = Y.encodeStateAsUpdate(cached.doc);
       const trial = new Y.Doc();
       try {
         Y.applyUpdate(trial, before);
+        const lengthBefore = trial.getText(CRDT_TEXT_KEY).length;
         Y.applyUpdate(trial, updateBytes);
-        if (Y.encodeStateAsUpdate(trial).byteLength > MAX_CRDT_DOC_BYTES) {
+        maxBytes = Y.encodeStateAsUpdate(trial).byteLength;
+        // A note that is over the limit already can still be opened and made shorter.
+        if (maxBytes > Math.max(MAX_CRDT_DOC_BYTES, before.byteLength) && trial.getText(CRDT_TEXT_KEY).length >= lengthBefore) {
           throw new AppError("FILE_TOO_LARGE", "This live note exceeds the server's document size limit.", 413);
         }
       } catch (error) {
@@ -231,10 +242,10 @@ export class CrdtDocManager {
     cached.lastSeq = seq;
     cached.updatesSinceCompaction += 1;
     cached.lastUpdatedBy = updatedBy;
-    const docSizeBytes = Y.encodeStateAsUpdate(cached.doc).byteLength;
+    cached.maxBytes = maxBytes;
     cached.lastAccessedAt = this.now();
 
-    if (cached.updatesSinceCompaction >= MAX_CRDT_UPDATES_BEFORE_COMPACT || docSizeBytes >= MAX_CRDT_DOC_BYTES) {
+    if (cached.updatesSinceCompaction >= MAX_CRDT_UPDATES_BEFORE_COMPACT || maxBytes >= MAX_CRDT_DOC_BYTES) {
       try {
         this.compact(cached);
       } catch (error) {
@@ -320,6 +331,20 @@ export class CrdtDocManager {
       const updatedBy =
         cached?.lastUpdatedBy ?? (file.updated_by_user_id ? { userId: file.updated_by_user_id, displayName: "" } : fallbackActor);
       await this.landText(file.id, file.crdt_epoch, text, updatedBy);
+    }
+  }
+
+  /** Read the durable live text without waiting for its whole-file revision. */
+  documentSha256(fileId: string, epoch: number): string | undefined {
+    const cached = this.cache.get(this.key(fileId, epoch));
+    if (cached && (cached.lastSeq > 0 || this.repo.getLatestCrdtSnapshot(fileId, epoch))) {
+      return sha256Text(cached.doc.getText(CRDT_TEXT_KEY).toString());
+    }
+    const rebuilt = this.reconstruct(fileId, epoch);
+    try {
+      return rebuilt.hasDurableState ? sha256Text(rebuilt.cached.doc.getText(CRDT_TEXT_KEY).toString()) : undefined;
+    } finally {
+      rebuilt.cached.doc.destroy();
     }
   }
 
@@ -442,7 +467,10 @@ export class CrdtDocManager {
   private scheduleMaterialize(cached: CachedDoc): void {
     if (cached.materializeTimer !== undefined) {
       this.timerHost.clearTimeout(cached.materializeTimer);
+    } else {
+      cached.materializeSince = this.now();
     }
+    const waited = this.now() - (cached.materializeSince ?? this.now());
     cached.materializeTimer = this.timerHost.setTimeout(() => {
       cached.materializeTimer = undefined;
       if (this.withDbAccess) {
@@ -455,7 +483,7 @@ export class CrdtDocManager {
         // materialize() catches and logs its own failures.
         void this.track(this.materialize(cached));
       }
-    }, MATERIALIZE_DEBOUNCE_MS);
+    }, Math.max(0, Math.min(MATERIALIZE_DEBOUNCE_MS, MATERIALIZE_MAX_WAIT_MS - waited)));
   }
 
   private async materialize(cached: CachedDoc): Promise<void> {

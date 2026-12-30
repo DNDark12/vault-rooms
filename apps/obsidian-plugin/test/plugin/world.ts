@@ -236,3 +236,16 @@ export const post = async (w: World, method: string, url: string, payload: unkno
   if (r.statusCode >= 300) throw new Error(`${url} ${r.statusCode} ${r.body}`);
   return r.json();
 };
+
+/** Adds an access rule for B. */
+export const addRule = (w: World, body: object) => post(w, "POST", `/api/rooms/${w.roomId}/acl`, { subjectType: "user", subjectId: w.members[0].user.id, pathPattern: "**/*", ...body });
+export const NO_WRITE = { effect: "deny", permissions: ["file:write", "file:create", "file:delete", "sync:push"] };
+export const setLive = (w: World, crdtEnabled: boolean) => post(w, "PATCH", `/api/rooms/${w.roomId}`, { name: "Room", type: "folder", sourcePath: "Room", mountName: "Room", crdtEnabled });
+/** What a program that holds a file makes of an attempt to use it. */
+export const heldFile = () => Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+export const everywhere = async (w: World) => [await w.relayTexts(), ...w.devs.map((dev) => dev.texts())];
+export const openLive = async (dev: Dev, path: string) => {
+  const tab = dev.open(path);
+  await until(() => dev.isBound(tab), `the tab of ${path} to go live`); await settle(500);
+  return tab;
+};

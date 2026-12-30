@@ -1,3 +1,4 @@
+import type { ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import {
   checkServerIdentity as checkTlsServerIdentity,
@@ -118,14 +119,28 @@ async function pinnedRequestBytes(
       connected();
       reject(error instanceof Error ? error : new Error(String(error)));
     });
-    if (req.body !== undefined) {
-      // ClientRequest#write takes a string or a byte view, never the ArrayBuffer that `requestUrl`
-      // callers build - wrap that one without copying.
-      request.write(typeof req.body === "string" || ArrayBuffer.isView(req.body) ? req.body : Buffer.from(req.body));
-    }
-    request.end();
+    sendBody(request, req.body);
   });
 }
+
+/** Sends the body piece by piece. Written at once, a large body counts as one activity of the socket that ends with its
+ *  last byte, so an upload on a slow network would run into the timeout while it still moves. */
+function sendBody(request: ClientRequest, body: string | ArrayBuffer | Uint8Array | undefined): void {
+  const bytes = body === undefined ? Buffer.alloc(0) : typeof body === "string" ? Buffer.from(body)
+    : ArrayBuffer.isView(body) ? Buffer.from(body.buffer, body.byteOffset, body.byteLength) : Buffer.from(body);
+  let sent = 0;
+  const sendNext = () => {
+    while (sent < bytes.length) {
+      if (request.destroyed) return;
+      const more = request.write(bytes.subarray(sent, sent += BODY_CHUNK_BYTES));
+      if (!more) return void request.once("drain", sendNext);
+    }
+    request.end();
+  };
+  sendNext();
+}
+
+const BODY_CHUNK_BYTES = 64 * 1024;
 
 function timedOutError(): Error {
   return Object.assign(new Error("Request timed out."), { code: "ETIMEDOUT" });

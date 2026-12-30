@@ -130,6 +130,7 @@ export class RoomSyncSocket {
   private crdtOperationReceiptsSupported = false;
   private guardedJournalDeletes = false;
   private guardedMarkdownDeletes = false;
+  private guardedCrdtContentDeletes = false;
   private guardedRenames = false;
 
   private readonly rawBinaryCapability: RawBinaryCapability;
@@ -183,6 +184,10 @@ export class RoomSyncSocket {
     return this.guardedMarkdownDeletes;
   }
 
+  supportsGuardedCrdtContentDeletes(): boolean {
+    return this.guardedCrdtContentDeletes;
+  }
+
   supportsGuardedRenames(): boolean {
     return this.guardedRenames;
   }
@@ -229,6 +234,7 @@ export class RoomSyncSocket {
     this.crdtOperationReceiptsSupported = false;
     this.guardedJournalDeletes = false;
     this.guardedMarkdownDeletes = false;
+    this.guardedCrdtContentDeletes = false;
     this.guardedRenames = false;
     this.resetRawBinary();
     this.setState("offline");
@@ -395,6 +401,7 @@ export class RoomSyncSocket {
       this.crdtOperationReceiptsSupported = false;
       this.guardedJournalDeletes = false;
       this.guardedMarkdownDeletes = false;
+      this.guardedCrdtContentDeletes = false;
       this.guardedRenames = false;
       // The negotiation died with the socket; raw transfer must stay off until the next hello_ok.
       this.resetRawBinary();
@@ -514,6 +521,7 @@ export class RoomSyncSocket {
         this.crdtOperationReceiptsSupported = message.capabilities?.crdtOperationReceipts === true;
         this.guardedJournalDeletes = message.capabilities?.guardedJournalDeletes === true;
         this.guardedMarkdownDeletes = message.capabilities?.guardedMarkdownDeletes === true;
+        this.guardedCrdtContentDeletes = message.capabilities?.guardedCrdtContentDeletes === true;
         this.guardedRenames = message.capabilities?.guardedRenames === true;
         this.rawBinaryNegotiated = message.capabilities?.rawBinarySyncV1 === true;
         this.rawBinaryCapability.setFromHello(this.rawBinaryGeneration, {
@@ -576,6 +584,7 @@ export class RoomSyncSocket {
             if (message.crdtEnabled !== undefined && room.crdtEnabled !== message.crdtEnabled) {
               await this.deps.onRoomModeChanged?.(message.roomId, message.crdtEnabled);
             }
+            await this.deps.syncEngine.adoptNewDocuments?.(room, message.files);
             const previousPaths = collisionRecoveryPaths(room);
             const previousCollisions = new Set(previousPaths.map(portablePathKey));
             const byIdentity = new Map(message.files.flatMap((file) => !file.deleted && file.fileIdentity ? [[identityKey(file.fileIdentity), file] as const] : []));
@@ -698,7 +707,7 @@ export class RoomSyncSocket {
         if ("relativePath" in message && message.type !== "crdt_created" && message.type !== "crdt_renamed" && message.type !== "crdt_rejected" &&
           (isMountedPathBlocked(mountedRoom, message.relativePath) || ("oldRelativePath" in message && isMountedPathBlocked(mountedRoom, message.oldRelativePath)))) return;
         if (message.type === "remote_crdt_rename") {
-          await this.enqueueRemoteApply(() => this.applyRemoteRename(message));
+          await this.retryingLater(message.roomId, () => this.enqueueRemoteApply(() => this.applyRemoteRename(message)));
           return;
         }
         await this.enqueueRemoteApply(() => this.deps.crdt?.handleServerMessage(message) ?? Promise.resolve());
@@ -862,7 +871,15 @@ export class RoomSyncSocket {
       // The renamed note was never downloaded here. A snapshot brings it and says what became of the old name.
       if (!identified) this.recoverLostFrame(roomId);
     } else {
-      await this.deps.crdt?.handleServerMessage(message);
+      try {
+        await this.deps.crdt?.handleServerMessage(message);
+      } catch (error) {
+        // Another program holds the file.
+        await this.deps.syncEngine.leaveRenamedFile?.(room, oldRelativePath, relativePath);
+        await this.deps.syncEngine.forgetMissingFile?.(room, relativePath);
+        this.deps.onApplied();
+        throw error;
+      }
       // The user can have renamed or deleted the file in that moment. An open document writes it again by itself.
       if (!rename?.moved && !this.deps.crdt?.isSessionOpen(roomId, relativePath) &&
           await this.deps.syncEngine.forgetMissingFile?.(room, relativePath) && !identified) this.recoverLostFrame(roomId);
@@ -1249,7 +1266,10 @@ export class RoomSyncSocket {
           if (!isPendingCrdtText(room, file.relativePath) && !isReplacedNote(current, file) && file.crdtEpoch !== undefined &&
               this.deps.crdt?.isSessionOpen(roomId, file.relativePath)) continue;
           this.supersedeStagedPull(roomId, file.relativePath, content.version);
-          await this.deps.syncEngine.applyRemoteChange(room, content, "sync", true, recovering);
+          // Asked for after this device had the newer version, the relay has gone back to an older one.
+          const isOlder = !recovering && current !== undefined && current === local && current.serverSha256 !== null && content.version < current.serverVersion;
+          if (isOlder) await this.deps.syncEngine.returnToOlderVersion?.(room, content, this.server.deviceName);
+          else await this.deps.syncEngine.applyRemoteChange(room, content, "sync", true, recovering);
           changed = true;
         }
         if (recovering) completePathRecovery(room, file.relativePath);
@@ -1262,6 +1282,12 @@ export class RoomSyncSocket {
         if (!UNREADABLE_FILE_CODES.has((error as { code?: unknown } | null)?.code)) failed = true;
         console.error(`Vault Rooms: failed to reconcile snapshot file "${file.relativePath}"`, toError(error));
       }
+    }
+    try {
+      if (isCurrent() && await this.deps.syncEngine.removeFilesLeftBehind?.(room, files, this.server.deviceName)) changed = true;
+    } catch (error) {
+      failed = true;
+      console.error("Vault Rooms: could not remove the old file of a renamed note yet", toError(error));
     }
     const finished = isCurrent();
     if (finished && room.pendingCrdtOperations?.length && Object.keys(room.releasedCrdtFiles ?? {}).length > 0) {

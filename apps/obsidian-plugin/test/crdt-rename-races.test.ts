@@ -218,15 +218,23 @@ describe("CRDT two-client: a rename while text is on its way", () => {
         }
         await b.recordOfflineRename(NOTE, "mine.md");
         b.connect();
-        await waitFor(async () => (await a.serverPaths()).includes("mine.md"), "relay to receive the renamed note");
+        // Without text of its own, the note keeps the name that the teammate gave it.
+        const isFollowed = change === "renames and replaces" && !edited;
+        if (!isFollowed) await waitFor(async () => (await a.serverPaths()).includes("mine.md"), "relay to receive the renamed note");
         await b.recordOfflineCreate("new.md", "new\n");
         await waitFor(async () => (await a.serverPaths()).includes("new.md"), "the queue to go on");
         if (change !== "deletes") await waitFor(() => b.vault.files.get(vaultPath) === "second\n", "B to receive the note that took the name");
         const mine = `${BASE}${edited ? "B offline\n" : ""}`;
-        await waitFor(async () => (await a.serverTextAt("mine.md")) === mine, "relay to materialize the renamed note");
+        if (!isFollowed) await waitFor(async () => (await a.serverTextAt("mine.md")) === mine, "relay to materialize the renamed note");
         await settle(1_000);
-        expect(await a.serverTextAt("mine.md")).toBe(mine);
-        expect(b.vault.files.get(`${MOUNT}/mine.md`)).toBe(mine);
+        if (isFollowed) {
+          expect((await a.serverPaths()).sort()).toEqual(["moved.md", "new.md", NOTE].sort());
+          expect(b.vault.files.has(`${MOUNT}/mine.md`)).toBe(false);
+          expect(b.vault.files.get(`${MOUNT}/moved.md`)).toBe(BASE);
+        } else {
+          expect(await a.serverTextAt("mine.md")).toBe(mine);
+          expect(b.vault.files.get(`${MOUNT}/mine.md`)).toBe(mine);
+        }
         if (change !== "deletes") expect(await a.serverText()).toBe("second\n");
         if (change === "renames and replaces") expect(await a.serverTextAt("moved.md")).toBe(BASE);
         expect(b.pendingOperationIds()).toEqual([]);
@@ -256,15 +264,15 @@ describe("CRDT two-client: a rename while text is on its way", () => {
       return true;
     };
     b.connect();
-    await waitFor(async () => (await a.serverPaths()).length === 3, "relay to hold all three notes");
     const mine = `${BASE}${edited ? "B offline\n" : ""}`;
-    await waitFor(async () => (await a.serverTextAt("mine.md")) === mine, "relay to receive the renamed note");
+    if (edited) await waitFor(async () => (await a.serverPaths()).includes("mine.md") && (await a.serverTextAt("mine.md")) === mine, "relay to receive the renamed note");
     await waitFor(() => b.vault.files.get(vaultPath) === "replacement\n", "B to receive the replacement");
     await settle(1_000);
     expect(replaced).toBeDefined();
     expect(await a.serverText()).toBe("replacement\n");
     expect(await a.serverTextAt("moved.md")).toBe(BASE);
-    expect(Object.fromEntries(b.vault.files)).toEqual({ [vaultPath]: "replacement\n", [`${MOUNT}/moved.md`]: BASE, [`${MOUNT}/mine.md`]: mine });
+    expect(Object.fromEntries(b.vault.files)).toEqual({ [vaultPath]: "replacement\n", [`${MOUNT}/moved.md`]: BASE, ...(edited ? { [`${MOUNT}/mine.md`]: mine } : {}) });
+    expect((await a.serverPaths()).sort()).toEqual(["moved.md", NOTE, ...(edited ? ["mine.md"] : [])].sort());
     expect(b.pendingOperationIds()).toEqual([]);
   });
 
@@ -765,5 +773,45 @@ describe("CRDT two-client: a rename while text is on its way", () => {
     expect(refusedTooEarly).toEqual([]);
     expect(await a.serverPaths()).toEqual([name]);
     expect(b.conflictCopies()).toEqual([]);
+  });
+});
+
+describe("CRDT two-client: a note renamed again before a snapshot arrives", () => {
+  it.each(["three.md", NOTE])("keeps the last of two names given in a row (%s)", { timeout: 40_000 }, async (last) => {
+    const { a, b } = await sharedNoteClosedOnB();
+    await b.recordOfflineRename(NOTE, "two.md");
+    await waitFor(() => b.pendingOperationIds().length === 0, "first rename to be answered");
+    await b.recordOfflineRename("two.md", last);
+    await settle(4_000);
+    expect(await b.serverPaths()).toEqual([last]);
+    for (const device of [a, b]) expect([...device.vault.files.keys()]).toEqual([`${MOUNT}/${last}`]);
+  });
+
+  it.each(["renamed again", "edited"])("shares a note that is %s offline after the answer to its rename was lost", { timeout: 40_000 }, async (next) => {
+    const { a, b } = await sharedNoteClosedOnB();
+    const handle = b.crdt.handleServerMessage.bind(b.crdt);
+    let lost = false;
+    b.crdt.handleServerMessage = async (message) => {
+      if (message.type === "crdt_renamed" && !lost) {
+        lost = true;
+        return;
+      }
+      return handle(message);
+    };
+    void b.recordOfflineRename(NOTE, "two.md");
+    await waitFor(async () => lost && (await a.serverPaths()).includes("two.md"), "the rename to reach the relay");
+    b.dropConnection(1_500);
+    await settle(200);
+    const last = next === "edited" ? "two.md" : "three.md";
+    if (next === "edited") {
+      b.vault.files.set(`${MOUNT}/two.md`, `${BASE}B offline\n`);
+      b.recordOfflineModify("two.md");
+    } else {
+      await b.recordOfflineRename("two.md", last);
+    }
+    await settle(7_000);
+    expect(await b.serverPaths()).toEqual([last]);
+    expect([...b.vault.files.keys()]).toEqual([`${MOUNT}/${last}`]);
+    if (next === "edited") expect(await b.serverTextAt(last)).toContain("B offline");
   });
 });

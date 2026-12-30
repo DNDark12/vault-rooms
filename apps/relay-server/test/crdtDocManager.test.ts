@@ -7,6 +7,7 @@ import {
   CrdtDocManager,
   CRDT_TEXT_KEY,
   MAX_CACHED_DOCS,
+  MAX_CRDT_DOC_BYTES,
   MAX_CRDT_UPDATE_BYTES,
   MAX_CRDT_UPDATES_BEFORE_COMPACT,
   type CrdtMaterializedEvent,
@@ -147,6 +148,46 @@ describe("CrdtDocManager (Phase 4)", () => {
       expect.objectContaining({ code: "FILE_TOO_LARGE" })
     );
     expect(repo.listCrdtUpdatesSince(fileId, 0, 0)).toEqual([]);
+    manager.dispose();
+  });
+
+  it("refuses text beyond the document limit, but lets a note that is over it be opened and made shorter", async () => {
+    const { repo } = await createTestRepo();
+    const { fileId } = makeRoomAndCrdtFile(repo);
+    const manager = new CrdtDocManager(repo, new FakeCrdtTimerHost(), noopMaterialized);
+    const owner = { userId: "usr_owner", displayName: "Owner" };
+    manager.createDocumentFromText(fileId, 0, "x".repeat(MAX_CRDT_DOC_BYTES + 1_000), owner);
+    const peer = new Y.Doc();
+    const emptyStateVector = Buffer.from(Y.encodeStateVector(peer)).toString("base64");
+    Y.applyUpdate(peer, new Uint8Array(Buffer.from(manager.getDiffUpdateBase64(fileId, 0, emptyStateVector), "base64")));
+    const change = (edit: (text: Y.Text) => void) => {
+      const before = Y.encodeStateVector(peer);
+      edit(peer.getText(CRDT_TEXT_KEY));
+      return Buffer.from(Y.encodeStateAsUpdate(peer, before)).toString("base64");
+    };
+
+    // What a device without changes answers in its handshake.
+    manager.applyUpdate(fileId, 0, change(() => undefined), owner);
+    manager.applyUpdate(fileId, 0, change((text) => text.delete(0, 10)), owner);
+    expect(() => manager.applyUpdate(fileId, 0, change((text) => text.insert(0, "y".repeat(100))), owner))
+      .toThrow(expect.objectContaining({ code: "FILE_TOO_LARGE" }));
+    expect(decodeTextFromUpdate(manager.getDiffUpdateBase64(fileId, 0, emptyStateVector)).length).toBe(MAX_CRDT_DOC_BYTES + 990);
+    manager.dispose();
+  });
+
+  it("keeps to the document limit without encoding the whole note for every update", async () => {
+    const { repo } = await createTestRepo();
+    const { fileId } = makeRoomAndCrdtFile(repo);
+    const manager = new CrdtDocManager(repo, new FakeCrdtTimerHost(), noopMaterialized);
+    const owner = { userId: "usr_owner", displayName: "Owner" };
+    manager.createDocument(fileId, 0, owner);
+    const quarter = MAX_CRDT_DOC_BYTES / 4;
+    for (let part = 0; part < 3; part += 1) manager.applyUpdate(fileId, 0, encodeTextInsertUpdate("x".repeat(quarter)), owner);
+    manager.applyUpdate(fileId, 0, encodeTextInsertUpdate("y".repeat(quarter - 1_000)), owner);
+    expect(() => manager.applyUpdate(fileId, 0, encodeTextInsertUpdate("z".repeat(2_000)), owner)).toThrow(expect.objectContaining({ code: "FILE_TOO_LARGE" }));
+    manager.applyUpdate(fileId, 0, encodeTextInsertUpdate("end"), owner);
+    const text = decodeTextFromUpdate(manager.getDiffUpdateBase64(fileId, 0, Buffer.from(Y.encodeStateVector(new Y.Doc())).toString("base64")));
+    expect(text.length).toBe(MAX_CRDT_DOC_BYTES - 1_000 + 3);
     manager.dispose();
   });
 
@@ -311,6 +352,31 @@ describe("CrdtDocManager (Phase 4)", () => {
     const { content } = repo.readFileContent(room.id, "note.md");
     expect(content).toBe("materialize me");
     manager.dispose();
+  });
+
+  it("writes the file while somebody types on, and not only once they stop", async () => {
+    vi.useFakeTimers();
+    try {
+      const { repo } = await createTestRepo();
+      const { fileId } = makeRoomAndCrdtFile(repo);
+      const timers = new FakeCrdtTimerHost();
+      const manager = new CrdtDocManager(repo, timers, () => undefined);
+      const by = { userId: "usr_owner", displayName: "Owner" };
+      manager.createDocument(fileId, 0, by);
+      const delays: number[] = [];
+      for (let second = 0; second <= 4; second++) {
+        manager.applyUpdate(fileId, 0, encodeTextInsertUpdate(`${second}`), by);
+        delays.push(...[...timers.timeouts.values()].map(({ delayMs }) => delayMs));
+        vi.advanceTimersByTime(1_000);
+      }
+      expect(delays).toEqual([2_000, 2_000, 2_000, 1_000, 0]);
+      timers.runAllTimeouts();
+      manager.applyUpdate(fileId, 0, encodeTextInsertUpdate("later"), by);
+      expect([...timers.timeouts.values()].map(({ delayMs }) => delayMs)).toEqual([2_000]);
+      manager.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("waits for the embedded database access queue before materializing", async () => {

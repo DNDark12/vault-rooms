@@ -936,7 +936,7 @@ describe("CrdtOperationJournal", () => {
     for (const path of ["Mine.md", "Note (B).md"]) h.existingPaths.add(path);
     h.journal.markSnapshotReady("room_1", true);
     await h.journal.drain("room_1");
-    expect(releaseRenamedNote).toHaveBeenCalledExactlyOnceWith("room_1", "Note (B).md", "Mine.md");
+    expect(releaseRenamedNote).toHaveBeenCalledExactlyOnceWith("room_1", "Note (B).md", "Mine.md", { mayFollow: true });
     expect(h.sends.map(({ kind, relativePath }) => [kind, relativePath])).toEqual([["create", "Mine.md"], ["create", "Note (B).md"]]);
     expect(onRenameHeld).not.toHaveBeenCalled();
     expect(state.pendingCrdtOperations).toEqual([]);
@@ -1501,4 +1501,90 @@ describe("policy rejections the client cannot explain yet", () => {
     await h.journal.drain(state.roomId);
     expect(state.pendingCrdtOperations).toEqual([attempted]);
   });
+});
+
+it("gives up a rename that the user has no permission for, and shares the file as a new note", async () => {
+  const onRenameRefused = vi.fn();
+  const releaseRenamedNote = vi.fn(async () => undefined);
+  const h = harness(room(), { rename: vi.fn().mockRejectedValue(new CrdtRejectedError("PERMISSION_DENIED", "no")), releaseRenamedNote, onRenameRefused });
+  h.existingPaths.add("B.md");
+  h.journal.markSnapshotReady("room_1", true);
+  await h.journal.recordRename("room_1", "A.md", "B.md");
+  await h.journal.drain("room_1");
+  expect(onRenameRefused).toHaveBeenCalledExactlyOnceWith("room_1", "A.md", "B.md");
+  expect(h.sends).toMatchObject([{ kind: "create", relativePath: "B.md" }]);
+  expect(h.initialRoom.pendingCrdtOperations).toEqual([]);
+});
+
+it("keeps and sends a change that could not be saved at once", async () => {
+  const persist = vi.fn().mockRejectedValueOnce(Object.assign(new Error("EBUSY"), { code: "EBUSY" })).mockResolvedValue(undefined);
+  const retryLater = vi.fn();
+  const h = harness(room(), { persist, retryLater });
+  h.existingPaths.add("A.md");
+  await h.journal.recordCreate("room_1", "A.md");
+  expect(retryLater).toHaveBeenCalledWith("room_1");
+  h.journal.markSnapshotReady("room_1", true);
+  await h.journal.drain("room_1");
+  expect(h.sends).toMatchObject([{ kind: "create", relativePath: "A.md" }]);
+});
+
+it.each([false, true])("uses a guarded receipt delete on a legacy relay after a lost rename reply (old name reused: %s)", async (reused) => {
+  const state = room();
+  state.pendingCrdtOperations = [{
+    kind: "rename", oldRelativePath: "A.md", relativePath: "B.md", operationId: "lost", queuedAt: "t",
+    attemptedAt: "t1", deleteAfterAck: true
+  }];
+  const queueDelete = vi.fn().mockResolvedValue(undefined);
+  const h = harness(state, {
+    renamesAreChecked: () => false,
+    isRenameChecked: () => false,
+    isNameShared: (_room, path) => path === "B.md" || (reused && path === "A.md"),
+    sharedRenameDestination: () => "B.md",
+    queueDelete,
+    releaseRenamedNote: async () => false
+  });
+  h.journal.markSnapshotReady("room_1", true);
+  await h.journal.drain("room_1");
+  expect(queueDelete).toHaveBeenCalledExactlyOnceWith("room_1", "B.md", "lost");
+  expect(h.sends).toEqual([]);
+  expect(state.pendingCrdtOperations).toEqual([]);
+});
+
+it("retries a failed journal save even when the structural queue is empty", async () => {
+  const persist = vi.fn().mockRejectedValueOnce(new Error("temporarily busy")).mockResolvedValue(undefined);
+  const retryLater = vi.fn();
+  const onJournalSettled = vi.fn();
+  const h = harness(room(), { persist, retryLater, onJournalSettled });
+  h.journal.markSnapshotReady("room_1", true);
+  await h.journal.drain("room_1");
+  onJournalSettled.mockClear();
+  await h.journal.recordDelete("room_1", "Tracked.md");
+  expect(retryLater).toHaveBeenCalledExactlyOnceWith("room_1");
+  expect(onJournalSettled).not.toHaveBeenCalled();
+  h.journal.resume("room_1");
+  await h.journal.drain("room_1");
+  expect(persist).toHaveBeenCalledTimes(2);
+  expect(onJournalSettled).toHaveBeenCalledExactlyOnceWith("room_1");
+});
+
+it("leaves an unproven legacy rename and follow-up delete pending without replaying the rename", async () => {
+  const state = room();
+  state.pendingCrdtOperations = [
+    { kind: "rename", oldRelativePath: "A.md", relativePath: "B.md", operationId: "lost", queuedAt: "t", attemptedAt: "t1", deleteAfterAck: true },
+    { kind: "create", relativePath: "Independent.md", operationId: "separate", queuedAt: "t2" }
+  ];
+  const h = harness(state, {
+    renamesAreChecked: () => false,
+    isRenameChecked: () => false,
+    isNameShared: () => false,
+    sharedRenameDestination: () => undefined,
+    releaseRenamedNote: async () => false
+  });
+  h.existingPaths.add("Independent.md");
+  h.journal.markSnapshotReady("room_1", true);
+  await h.journal.drain("room_1");
+  expect(h.sends.map((operation) => operation.operationId)).toEqual(["separate"]);
+  expect(h.deletes).toEqual([]);
+  expect(h.held).toHaveBeenCalledWith("room_1", expect.objectContaining({ operationId: "lost" }), { reason: "relay-upgrade", relativePath: "B.md" });
+  expect(state.pendingCrdtOperations?.map((operation) => operation.operationId)).toEqual(["lost"]);
 });

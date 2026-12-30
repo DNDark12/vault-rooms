@@ -42,7 +42,7 @@ export type CrdtEditorControllerDeps = {
   /** Returns the current session manager, if connected. */
   getSessionManager: () => CrdtSessionManager | undefined;
   /** Resolves a vault path to its mounted CRDT room target. */
-  resolveCrdtTarget: (vaultPath: string) => CrdtEditorTarget | undefined;
+  resolveCrdtTarget: (vaultPath: string, includePendingText?: boolean) => CrdtEditorTarget | undefined;
   getViewPath?: (view: EditorView) => string | undefined;
   onDraftPreserved?: (relativePath: string) => void;
 };
@@ -55,6 +55,7 @@ type ViewBinding = {
   /** This view's own presence facade, retained so unbinding can destroy exactly the right one. N panes
    *  share a session but each gets its own facade, mirroring the per-pane Y.UndoManager. */
   presence?: CrdtPresenceAdapter;
+  undo?: Y.UndoManager;
   /** What the view has shown while attached, before each change. */
   shown?: Text[];
   /** Resolves once this exact binding attempt has either applied (compartment reconfigured with a
@@ -62,7 +63,7 @@ type ViewBinding = {
    *  session finished opening). Lets a concurrent syncOpenViews call see "this view is already bound
    *  or binding to this exact target" via the map entry alone, without needing to await anything -
    *  the entry is written synchronously before the async session-open work starts (see bindView). */
-  ready: Promise<void>;
+  ready?: Promise<void>;
 };
 
 type UnblockEditorDraft = {
@@ -73,7 +74,11 @@ type UnblockEditorDraft = {
 };
 
 /** What a view has shown since it was last attached to a document, before each change, and what it shows now. */
-type DetachedEdits = { earlier: Text[]; current: Text };
+type DetachedEdits = {
+  earlier: Text[];
+  current: Text;
+  typing?: { target: CrdtEditorTarget; snapshots: Text[] };
+};
 
 /** Obsidian saves a note two seconds after an edit, so the text that the document has is among the last ones. */
 const MAX_EARLIER_TEXTS = 200;
@@ -114,10 +119,20 @@ export class CrdtEditorController {
       if (update.docChanged && this.compartment.get(update.state) === DETACHED) {
         const edits = this.detachedEdits.get(update.view);
         // A view can also get another text, or another note, without a document update.
-        const earlier = edits?.current === update.startState.doc ? edits.earlier : [];
+        const prior = edits?.current === update.startState.doc ? edits : undefined;
+        const earlier = prior?.earlier ?? [];
         earlier.push(update.startState.doc);
         if (earlier.length > MAX_EARLIER_TEXTS) earlier.shift();
-        this.detachedEdits.set(update.view, { earlier, current: update.state.doc });
+        let typing: DetachedEdits["typing"];
+        if (binding && this.isCurrentTarget(update.view, binding.target, true) && update.transactions.every((transaction) =>
+          !transaction.docChanged || transaction.isUserEvent("input") || transaction.isUserEvent("delete"))) {
+          const snapshots = prior?.typing?.target === binding.target ? prior.typing.snapshots : [update.startState.doc];
+          snapshots.push(update.state.doc);
+          // Keep the text the typing started from, even if the user typed for a long time.
+          if (snapshots.length > MAX_EARLIER_TEXTS) snapshots.splice(1, 1);
+          typing = { target: binding.target, snapshots };
+        }
+        this.detachedEdits.set(update.view, { earlier, current: update.state.doc, typing });
       }
       const draft = this.unblockDrafts.get(update.view);
       if (!draft || !update.docChanged) return;
@@ -157,16 +172,24 @@ export class CrdtEditorController {
   async syncOpenViews(openViews: OpenCrdtEditorView[]): Promise<void> {
     const sessionManager = this.deps.getSessionManager();
     const targetsByView = new Map<EditorView, CrdtEditorTarget | undefined>();
+    const waitingForSave = new Set<EditorView>();
     for (const { vaultPath, view } of openViews) {
       // Only resolve against a live session manager - with none available, every view is treated as
       // "not a CRDT target right now" so the loop below unbinds anything currently bound (matching
       // the prior single-view behavior's null-handling when no server/session manager is active).
-      targetsByView.set(view, sessionManager ? this.deps.resolveCrdtTarget(vaultPath) : undefined);
+      const target = sessionManager ? this.deps.resolveCrdtTarget(vaultPath) : undefined;
+      targetsByView.set(view, target);
+      const binding = this.bound.get(view);
+      if (sessionManager && !target && binding && !binding.presence && sameTarget(binding.target, this.deps.resolveCrdtTarget(vaultPath, true))) {
+        // A cold autosave marks the file pending while opening its session. Keep the attaching
+        // pane's undo owner until the file settles. It still cannot attach while pending.
+        waitingForSave.add(view);
+      }
     }
 
     for (const [view, binding] of [...this.bound.entries()]) {
       const target = targetsByView.get(view);
-      if (!targetsByView.has(view) || !sameTarget(target, binding.target)) {
+      if (!waitingForSave.has(view) && !sameTarget(target, binding.target)) {
         this.unbindView(view);
       }
     }
@@ -181,13 +204,13 @@ export class CrdtEditorController {
         continue;
       }
       const existing = this.bound.get(view);
-      if (existing && sameTarget(existing.target, target)) {
+      if (existing?.ready) {
         // Already correctly bound or binding - never rebuild/reset undo history, but preserve the
         // await contract for callers that need the editor live before they proceed.
         pending.push(existing.ready);
         continue;
       }
-      pending.push(this.bindView(view, target, sessionManager));
+      pending.push(this.bindView(view, existing?.target ?? target, sessionManager));
     }
     await Promise.all(pending);
   }
@@ -231,14 +254,18 @@ export class CrdtEditorController {
     // Written synchronously (before the await inside openSessionAndBind's own call to ensureSession
     // yields control) so a concurrent syncOpenViews call sees this view as already
     // bound/binding-to-this-target and doesn't start a second, redundant bind for it.
-    this.bound.set(view, { target, ready });
+    const binding = this.bound.get(view) ?? { target };
+    binding.ready = ready;
+    this.bound.set(view, binding);
     try {
       await ready;
     } catch (error) {
       // A rejected attempt must not remain the authoritative entry forever: otherwise every later
       // reconcile for this same view+target only awaits the already-rejected promise and can never
       // retry. Guard by the exact promise so an older failure cannot delete a newer replacement bind.
-      if (this.bound.get(view)?.ready === ready) {
+      const binding = this.bound.get(view);
+      if (binding?.ready === ready) {
+        binding.undo?.destroy();
         this.bound.delete(view);
       }
       throw error;
@@ -254,7 +281,7 @@ export class CrdtEditorController {
     // with the document this same device had just made (see ensureSessionIfKnown). When the document
     // isn't established yet, leave the view unbound and let the next reconcile pass pick it up.
     const session = await sessionManager.ensureSessionIfKnown(target.roomId, target.relativePath);
-    if (!this.isCurrentTarget(view, target)) return;
+    if (!this.isCurrentTarget(view, target)) return this.giveUpBinding(view, target);
     if (draft) {
       let preserved = false;
       while (draft.current || draft.pendingCopies.size > 0) {
@@ -274,12 +301,7 @@ export class CrdtEditorController {
       if (this.unblockDrafts.get(view) === draft) this.unblockDrafts.delete(view);
       if (preserved) this.deps.onDraftPreserved?.(target.relativePath);
     }
-    if (!session) {
-      if (this.bound.get(view)?.target === target) {
-        this.bound.delete(view);
-      }
-      return;
-    }
+    if (!session) return this.giveUpBinding(view, target);
     await sessionManager.useEditorLineBreaks(session);
     if (!draft) await this.takeTypedText(view, target, sessionManager, session);
     const current = this.bound.get(view);
@@ -287,11 +309,10 @@ export class CrdtEditorController {
     // unbound/rebound it onto a different target. Reference equality against the exact target this
     // call started with (not sameTarget's value equality) - only the bindView call that actually owns
     // the current map entry should be allowed to apply its result.
-    if (!current || !this.isCurrentTarget(view, target)) {
-      return;
-    }
+    if (!current || !this.isCurrentTarget(view, target)) return this.giveUpBinding(view, target);
     sessionManager.bindToEditor(target.roomId, target.relativePath);
-    const undoManager = new Y.UndoManager(session.ytext);
+    const undoManager = this.undoFor(current, session);
+    undoManager.stopCapturing();
     const presence = session.presence.attachView(view);
     current.presence = presence;
     try {
@@ -327,7 +348,8 @@ export class CrdtEditorController {
       const edits = this.detachedEdits.get(view);
       if (edits?.current !== view.state.doc) return;
       const text = edits.current.toString();
-      if (!sessionManager.takeTypedText(session, text, edits.earlier)) {
+      const undo = this.undoFor(this.bound.get(view)!, session);
+      if (!sessionManager.takeTypedText(session, text, edits.earlier, undo)) {
         await sessionManager.preserveUnblockEditorDraft(target.roomId, target.relativePath, text);
         this.deps.onDraftPreserved?.(target.relativePath);
         // More can have been typed meanwhile.
@@ -339,11 +361,56 @@ export class CrdtEditorController {
     }
   }
 
-  private isCurrentTarget(view: EditorView, target: CrdtEditorTarget): boolean {
+  private undoFor(binding: ViewBinding, session: CrdtSession): Y.UndoManager {
+    if (binding.undo?.doc === session.doc) return binding.undo;
+    binding.undo?.destroy();
+    // Yjs tracks the manager itself. Use it as the origin of only this pane's
+    // pre-bind edits. yCollab adds the pane's live origin when it attaches.
+    const undo = new Y.UndoManager(session.ytext, { trackedOrigins: new Set() });
+    binding.undo = undo;
+    return undo;
+  }
+
+  /** An autosave can reach sync before an editor attaches. Track it in that pane only when the
+   * disk text is a snapshot of its typing from the same base the document is using. */
+  undoForDetachedSave(session: CrdtSession, base: string, saved: string): Y.UndoManager | undefined {
+    let owner: ViewBinding | undefined;
+    for (const [view, binding] of this.bound) {
+      if (binding.presence || !sameTarget(binding.target, session) || !this.isCurrentTarget(view, binding.target, true)) continue;
+      const edits = this.detachedEdits.get(view);
+      if (!edits || edits.current !== view.state.doc || edits.typing?.target !== binding.target) continue;
+      let fromBase = false;
+      const matches = edits.typing.snapshots.some((text) => {
+        if (fromBase && text.length === saved.length && text.toString() === saved) return true;
+        fromBase ||= text.length === base.length && text.toString() === base;
+        return false;
+      });
+      if (!matches) continue;
+      // A file save does not identify its pane when two editors independently match it.
+      if (owner) return undefined;
+      owner = binding;
+    }
+    return owner && this.undoFor(owner, session);
+  }
+
+  /** The view shows something else for now. Left in place, the entry would pass for a live binding once it shows the note again. */
+  private giveUpBinding(view: EditorView, target: CrdtEditorTarget): void {
+    const binding = this.bound.get(view);
+    if (binding?.target === target) {
+      if (!this.isCurrentTarget(view, target) && this.isCurrentTarget(view, target, true)) {
+        delete binding.ready;
+        return;
+      }
+      binding.undo?.destroy();
+      this.bound.delete(view);
+    }
+  }
+
+  private isCurrentTarget(view: EditorView, target: CrdtEditorTarget, includePendingText = false): boolean {
     if (this.bound.get(view)?.target !== target) return false;
     if (!this.deps.getViewPath) return true;
     const path = this.deps.getViewPath(view);
-    return path !== undefined && sameTarget(this.deps.resolveCrdtTarget(path), target);
+    return path !== undefined && sameTarget(this.deps.resolveCrdtTarget(path, includePendingText), target);
   }
 
   async capturePendingTyping(session: CrdtSession): Promise<boolean> {
@@ -368,7 +435,11 @@ export class CrdtEditorController {
       existing.presence?.destroy();
       this.releaseEditorBinding(view, existing.target, undefined, existing.shown);
     }
-    view.dispatch({ effects: this.compartment.reconfigure(DETACHED) });
+    try {
+      view.dispatch({ effects: this.compartment.reconfigure(DETACHED) });
+    } finally {
+      existing?.undo?.destroy();
+    }
   }
 
   /**

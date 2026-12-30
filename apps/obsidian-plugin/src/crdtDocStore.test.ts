@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import type { DataAdapter } from "obsidian";
 import * as Y from "yjs";
-import { CrdtDocStore, CrdtDocStoreQuotaExceededError, MAX_PERSISTED_CRDT_DOC_BYTES } from "./crdtDocStore.js";
+import { CrdtDocStore } from "./crdtDocStore.js";
 
 /** Minimal in-memory stand-in for Obsidian's DataAdapter - same pattern as obsidianSqlJsDb.test.ts's
  *  FakeDataAdapter, extended with list()/rmdir() since CrdtDocStore needs directory enumeration for
@@ -328,13 +328,12 @@ describe("CrdtDocStore", () => {
     expect(await store.load("room_1", "Notes/Other.md", 0)).toBeNull();
   });
 
-  it("rejects a save exceeding the per-doc quota", async () => {
-    const adapter = new FakeDataAdapter();
-    const store = new CrdtDocStore(asDataAdapter(adapter), "vault-rooms/crdt");
-    const oversized = new Uint8Array(MAX_PERSISTED_CRDT_DOC_BYTES + 1);
+  it("saves a document that is too large for the relay, because its text is only here", async () => {
+    const store = new CrdtDocStore(asDataAdapter(new FakeDataAdapter()), "vault-rooms/crdt");
+    const large = new Uint8Array(4 * 1024 * 1024 + 1);
 
-    await expect(store.save("room_1", "Notes/Board.md", 0, oversized)).rejects.toBeInstanceOf(CrdtDocStoreQuotaExceededError);
-    expect(await store.load("room_1", "Notes/Board.md", 0)).toBeNull();
+    await store.save("room_1", "Notes/Board.md", 0, large);
+    expect((await store.load("room_1", "Notes/Board.md", 0))?.byteLength).toBe(large.byteLength);
   });
 
   it("prunes a prior epoch's persisted entry once a newer epoch is saved for the same path", async () => {

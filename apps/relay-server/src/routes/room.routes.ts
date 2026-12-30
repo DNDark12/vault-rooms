@@ -419,8 +419,17 @@ function visibleRoom(repo: RelayRepository, principal: DevicePrincipal, room: Ro
   const matchedRuleIds = [
     ...new Set(sourcePermissions.flatMap((permission) => decisions.get(permission)?.matchedRuleIds ?? []))
   ];
+  // A folder that the user cannot read has a name they must not learn. The relay refuses writes there anyway.
+  const mayRead = (pathPattern: string) => evaluatePolicy({
+    subject,
+    resource: { ...resourceFor("file:read", room), relativePath: pathPattern.replace(/\*+/g, "x") },
+    permission: "file:read",
+    aclRules,
+    membershipRevokedAt: principal.userRevokedAt,
+    deviceRevokedAt: principal.deviceRevokedAt
+  }).allowed;
   const writeRules = aclRules.filter((rule) => rule.permissions.includes("sync:push") &&
-    (rule.subjectType === "user" ? rule.subjectId === principal.userId : teamIds.includes(rule.subjectId)))
+    (rule.subjectType === "user" ? rule.subjectId === principal.userId : teamIds.includes(rule.subjectId)) && mayRead(rule.pathPattern))
     .map(({ effect, pathPattern }) => ({ effect, pathPattern }));
   type AccessSource =
     | { type: "owner" }
