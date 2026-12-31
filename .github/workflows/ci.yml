@@ -22,13 +22,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The suite waits for real timers most of the time, so it is split over several jobs. The Intel Mac is the
+        # slowest and only takes two workers.
         include:
-          - os: ubuntu-latest
-            check: check
-          - os: macos-15-intel
-            check: check (macOS)
-          - os: windows-latest
-            check: check (Windows)
+          - { os: ubuntu-latest, check: check 1/2, shard: 1/2 }
+          - { os: ubuntu-latest, check: check 2/2, shard: 2/2 }
+          - { os: macos-15-intel, check: check (macOS 1/3), shard: 1/3 }
+          - { os: macos-15-intel, check: check (macOS 2/3), shard: 2/3 }
+          - { os: macos-15-intel, check: check (macOS 3/3), shard: 3/3 }
+          - { os: windows-latest, check: check (Windows 1/2), shard: 1/2 }
+          - { os: windows-latest, check: check (Windows 2/2), shard: 2/2 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,7 +61,7 @@ jobs:
       - name: Typecheck
         run: pnpm run typecheck
       - name: Run test suite
-        run: pnpm run test ${{ runner.os == 'macOS' && '--maxWorkers=2' || '' }}
+        run: pnpm run test --shard=${{ matrix.shard }} ${{ runner.os == 'macOS' && '--maxWorkers=2' || '' }}
       - name: Build and scan plugin
         run: pnpm run build:plugin
       - name: Check committed release assets

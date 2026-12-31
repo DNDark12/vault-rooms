@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { expect } from "vitest";
-import { MOUNT, settle, setupCrdtRoomWithTwoDevices, waitFor, type Device } from "./crdtTwoClientWorld.js";
+import { MOUNT, settle, setupCrdtRoomWithTwoDevices, waitFor, withoutFileIdentities, withoutRenameChecks, type Device } from "./crdtTwoClientWorld.js";
 
 /* What the tests about several notes on two devices share. */
 
@@ -116,4 +116,9 @@ export async function expectEverywhere(a: Device, b: Device, notes: Record<strin
   await settle(1_000);
   expect(await everything()).toEqual(expected);
   expect([a.room.pendingCrdtTextPaths ?? [], b.room.pendingCrdtTextPaths ?? []]).toEqual([[], []]);
+}
+
+/** Makes the relay behave like an older version until the result is called. */
+export function withRelay(relay: string): () => void {
+  return relay === "relay 0.3.0" ? withoutRenameChecks() : relay === "relay 0.2.9" ? withoutFileIdentities() : () => undefined;
 }
