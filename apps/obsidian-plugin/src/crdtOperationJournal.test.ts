@@ -1588,3 +1588,136 @@ it("leaves an unproven legacy rename and follow-up delete pending without replay
   expect(h.held).toHaveBeenCalledWith("room_1", expect.objectContaining({ operationId: "lost" }), { reason: "relay-upgrade", relativePath: "B.md" });
   expect(state.pendingCrdtOperations?.map((operation) => operation.operationId)).toEqual(["lost"]);
 });
+
+it("drops a renamed and deleted note on a legacy relay that has it nowhere any more, without moving its successor", async () => {
+  const state = room();
+  state.pendingCrdtOperations = [
+    { kind: "rename", oldRelativePath: "A.md", relativePath: "B.md", operationId: "lost", queuedAt: "t", attemptedAt: "t1", deleteAfterAck: true }
+  ];
+  const releaseRenamedNote = vi.fn(async () => false);
+  const onNameReleased = vi.fn();
+  const h = harness(state, {
+    renamesAreChecked: () => false,
+    isRenameChecked: () => false,
+    isNameShared: () => true,
+    isNoteGone: (_room, path) => path === "A.md",
+    sharedRenameDestination: () => undefined,
+    releaseRenamedNote, onNameReleased
+  });
+  h.journal.markSnapshotReady("room_1", true);
+  await h.journal.drain("room_1");
+  expect(h.sends).toEqual([]);
+  expect(h.deletes).toEqual([]);
+  expect(h.held).not.toHaveBeenCalled();
+  expect(state.pendingCrdtOperations).toEqual([]);
+  expect(releaseRenamedNote).toHaveBeenCalledExactlyOnceWith("room_1", "A.md", "B.md", { mayFollow: true });
+  // The teammate's note under that name can arrive now.
+  expect(onNameReleased).toHaveBeenCalledWith("room_1");
+});
+
+it("judges a rename that follows an uncertain answer by a new snapshot only", async () => {
+  const state = room();
+  state.pendingCrdtOperations = [
+    { kind: "rename", oldRelativePath: "A.md", relativePath: "B.md", operationId: "first", queuedAt: "t", attemptedAt: "t1" }
+  ];
+  const sent: string[] = [];
+  const h = harness(state, {
+    renamesAreChecked: () => true,
+    isRenameChecked: () => true,
+    isNoteKnown: () => true,
+    // The snapshot is older than the first rename, which only got through when it was sent again.
+    sharedRenameDestination: (_room, path) => sent.length < 2 && path === "B.md" && !fresh ? "A.md" : undefined,
+    rename: async (_room, from, to) => { sent.push(`${from} > ${to}`); return { relativePath: to, movedOn: to === "B.md" }; },
+    releaseRenamedNote: async () => true
+  });
+  let fresh = false;
+  for (const path of ["B.md", "C.md"]) h.existingPaths.add(path);
+  h.journal.markSnapshotReady("room_1", true);
+  await h.journal.drain("room_1");
+  // Renamed again before the new snapshot arrives.
+  await h.journal.recordRename("room_1", "B.md", "C.md");
+  await h.journal.drain("room_1");
+  expect(sent).toEqual(["A.md > B.md"]);
+  expect(state.pendingCrdtOperations).toMatchObject([{ oldRelativePath: "B.md", relativePath: "C.md" }]);
+  fresh = true;
+  h.journal.markSnapshotReady("room_1", true);
+  await h.journal.drain("room_1");
+  expect(sent).toEqual(["A.md > B.md", "B.md > C.md"]);
+  expect(state.pendingCrdtOperations).toEqual([]);
+});
+
+it("tells the earlier names of a file from its queued renames, and stops at another file", () => {
+  const state = room();
+  state.pendingCrdtOperations = [
+    { kind: "rename", oldRelativePath: "A.md", relativePath: "B.md", operationId: "1", queuedAt: "t", attemptedAt: "t1" },
+    { kind: "rename", oldRelativePath: "X.md", relativePath: "A.md", operationId: "2", queuedAt: "t" },
+    { kind: "rename", oldRelativePath: "B.md", relativePath: "C.md", operationId: "3", queuedAt: "t" },
+    { kind: "create", relativePath: "B.md", operationId: "4", queuedAt: "t" }
+  ];
+  const { journal } = harness(state);
+  expect(journal.namesOf("room_1", "C.md")).toEqual(["C.md", "B.md", "A.md"]);
+  expect(journal.namesOf("room_1", "A.md")).toEqual(["A.md", "X.md"]);
+  expect(journal.namesOf("room_1", "B.md")).toEqual(["B.md"]);
+  expect(journal.namesOf("room_1", "Other.md")).toEqual(["Other.md"]);
+});
+
+it("does not take a note for gone because of a snapshot from before its rename was tried", async () => {
+  const state = room();
+  const releaseRenamedNote = vi.fn(async () => false);
+  const onNameReleased = vi.fn();
+  let fails = true;
+  const h = harness(state, {
+    renamesAreChecked: () => false,
+    isRenameChecked: () => false,
+    isNameShared: () => false,
+    // Created after the snapshot, so that one does not have it.
+    isNoteGone: () => true,
+    sharedRenameDestination: () => undefined,
+    rename: async () => { if (fails) throw new Error("the cache is busy"); return { relativePath: "B.md" }; },
+    releaseRenamedNote, onNameReleased
+  });
+  h.existingPaths.add("B.md");
+  h.journal.markSnapshotReady("room_1", true);
+  await h.journal.recordRename("room_1", "A.md", "B.md");
+  await h.journal.drain("room_1");
+  expect(state.pendingCrdtOperations).toMatchObject([{ relativePath: "B.md", attemptedAt: expect.any(String) }]);
+  fails = false;
+  h.existingPaths.delete("B.md");
+  await h.journal.recordDelete("room_1", "B.md");
+  await h.journal.drain("room_1");
+  // Still queued, and a new snapshot is asked for.
+  expect(releaseRenamedNote).not.toHaveBeenCalled();
+  expect(state.pendingCrdtOperations).toMatchObject([{ relativePath: "B.md", deleteAfterAck: true }]);
+  expect(onNameReleased).toHaveBeenCalledWith("room_1");
+  h.journal.markSnapshotReady("room_1", true);
+  await h.journal.drain("room_1");
+  expect(releaseRenamedNote).toHaveBeenCalledOnce();
+  expect(state.pendingCrdtOperations).toEqual([]);
+});
+
+it("does not judge the next rename by a snapshot that arrived before the uncertain answer", async () => {
+  const state = room();
+  state.pendingCrdtOperations = [
+    { kind: "rename", oldRelativePath: "A.md", relativePath: "B.md", operationId: "first", queuedAt: "t", attemptedAt: "t1" }
+  ];
+  const sent: string[] = [];
+  const h = harness(state, {
+    renamesAreChecked: () => true,
+    isRenameChecked: () => true,
+    isNoteKnown: () => true,
+    rename: async (_room, from, to) => { sent.push(`${from} > ${to}`); return { relativePath: to, movedOn: to === "B.md" }; },
+    releaseRenamedNote: async () => true
+  });
+  for (const path of ["B.md", "C.md"]) h.existingPaths.add(path);
+  h.journal.markSnapshotReady("room_1", true);
+  const early = performance.now();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await h.journal.drain("room_1");
+  await h.journal.recordRename("room_1", "B.md", "C.md");
+  h.journal.markSnapshotReady("room_1", true, early);
+  await h.journal.drain("room_1");
+  expect(sent).toEqual(["A.md > B.md"]);
+  h.journal.markSnapshotReady("room_1", true);
+  await h.journal.drain("room_1");
+  expect(sent).toEqual(["A.md > B.md", "B.md > C.md"]);
+});

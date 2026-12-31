@@ -283,7 +283,14 @@ export class RoomPushCoordinator {
         this.cancel(existingTimer);
         this.pendingTimers.delete(portablePathKey(relativePath));
       }
-      delete room.files[trackedPath];
+      if (current?.deletedSha256) {
+        room.files[trackedPath] = {
+          serverVersion: current.serverVersion, serverSha256: null, localSha256: null,
+          deletedSha256: current.deletedSha256, dirty: false
+        };
+      } else {
+        delete room.files[trackedPath];
+      }
       this.deps.onPersist();
       return;
     }

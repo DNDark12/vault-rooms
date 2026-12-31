@@ -57,6 +57,46 @@ describe("explicit local path repair", () => {
     expect(isMountedPathBlocked(room, "note.md")).toBe(true);
   });
 
+  it("restores the original exact name and tracking when the final save fails", async () => {
+    const { engine, room, files, preserveCrdt } = fixture();
+    const persist = vi.fn(async () => undefined).mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("settings storage unavailable"));
+    await expect(engine.repairLocalPathCollision(room, "note.md", "second-note.md", { persist, preserveCrdt }))
+      .rejects.toThrow("settings storage unavailable");
+    expect(files.get("Room/Note.md")).toBe("first edit");
+    expect(files.get("Room/note.md")).toBe("second edit");
+    expect(files.has("Room/second-note.md")).toBe(false);
+    expect(room.files["note.md"]?.serverVersion).toBe(2);
+    expect(room.files["second-note.md"]).toBeUndefined();
+    await engine.repairLocalPathCollision(room, "note.md", "second-note.md", { persist, preserveCrdt });
+    expect(files.get("Room/second-note.md")).toBe("second edit");
+  });
+
+  it("keeps the moved destination paused until the repair state is saved", async () => {
+    const { engine, room, preserveCrdt } = fixture();
+    let saves = 0;
+    await engine.repairLocalPathCollision(room, "note.md", "second-note.md", { preserveCrdt, persist: async () => {
+      if (++saves === 3) {
+        expect(isMountedPathBlocked(room, "Note.md", true)).toBe(true);
+        expect(isMountedPathBlocked(room, "second-note.md", true)).toBe(true);
+      }
+    } });
+    expect(isMountedPathBlocked(room, "second-note.md")).toBe(false);
+  });
+
+  it("keeps both files and pauses sync if the original name was taken before rollback", async () => {
+    const { engine, room, files, preserveCrdt } = fixture();
+    let saves = 0;
+    await expect(engine.repairLocalPathCollision(room, "note.md", "second-note.md", { preserveCrdt, persist: async () => {
+      if (++saves !== 3) return;
+      files.set("Room/note.md", "created meanwhile");
+      throw new Error("settings storage unavailable");
+    } })).rejects.toThrow(/could not save the repair or restore/i);
+    expect(files.get("Room/note.md")).toBe("created meanwhile");
+    expect(files.get("Room/second-note.md")).toBe("second edit");
+    expect(isMountedPathBlocked(room, "second-note.md")).toBe(true);
+  });
+
   it("requires explicit abandonment before changing a path with uncertain structural intent", async () => {
     const { engine, room, files, persist, preserveCrdt } = fixture();
     room.pendingCrdtOperations = [{ kind: "rename", operationId: "op", oldRelativePath: "Note.md", relativePath: "offline.md", queuedAt: "now", attemptedAt: "now" }];
@@ -109,7 +149,40 @@ describe("local folder identity repair", () => {
 
 
 describe("local intent retirement failure", () => {
-  it("keeps an unrelated create and text edit queued during the final failed save", async () => {
+  it("preserves a newer tracked revision when abandonment fails to save", async () => {
+    const { engine, room, preserveCrdt } = fixture();
+    let saves = 0;
+    const newer = { serverVersion: 3, serverSha256: "new", localSha256: "new", dirty: false };
+    await expect(engine.abandonAmbiguousLocalPathIntents(room, "note.md", { preserveCrdt, persist: async () => {
+      if (++saves !== 3) return;
+      room.files["note.md"] = newer;
+      throw new Error("settings storage unavailable");
+    } })).rejects.toThrow("settings storage unavailable");
+    expect(room.files["Note.md"]?.serverVersion).toBe(1);
+    expect(room.files["note.md"]).toBe(newer);
+  });
+
+  it("retires only the repaired path when permissions and unrelated renames change during backup", async () => {
+    const { engine, room, persist } = fixture();
+    room.crdtEnabled = true;
+    room.pendingCrdtOperations = [
+      { kind: "rename", operationId: "ambiguous", oldRelativePath: "Note.md", relativePath: "offline.md", queuedAt: "now", attemptedAt: "now" },
+      { kind: "rename", operationId: "denied", oldRelativePath: "away.md", relativePath: "denied.md", queuedAt: "now" }
+    ];
+    const journal = new CrdtOperationJournal({ getRoom: () => room, persist, canReplay: () => false, createOperationId: () => "independent" } as never);
+
+    await engine.abandonAmbiguousLocalPathIntents(room, "note.md", { persist, preserveCrdt: async () => {
+      room.canPushLocalEdits = false;
+      await engine.preserveUnsharedRenames(room, "B");
+      room.canPushLocalEdits = true;
+      await journal.recordRename("r", "elsewhere.md", "new-name.md");
+      expect(room.pendingCrdtOperations?.map(operation => operation.operationId)).toEqual(["independent"]);
+    } });
+
+    expect(room.pendingCrdtOperations?.map(operation => operation.operationId)).toEqual(["independent"]);
+  });
+
+  it.each([new Error("settings save failed"), "settings save failed"])("keeps unrelated edits queued and rejects with an Error when the final save fails (%s)", async (failure) => {
     const { engine, room, preserveCrdt } = fixture();
     room.pendingCrdtOperations = [{ kind: "rename", operationId: "ambiguous", oldRelativePath: "Note.md", relativePath: "offline.md", queuedAt: "now", attemptedAt: "now" }];
     room.pendingCrdtTextPaths = ["Note.md"];
@@ -119,9 +192,9 @@ describe("local intent retirement failure", () => {
       if (++count === 3) {
         await journal.recordCreate("r", "Unrelated.md");
         (room.pendingCrdtTextPaths ??= []).push("Unrelated.md");
-        throw new Error("settings save failed");
+        return Promise.reject(failure);
       }
-    } })).rejects.toThrow("settings save failed");
+    } })).rejects.toBeInstanceOf(Error);
     expect(room.pendingCrdtOperations?.map(operation => operation.operationId)).toEqual(["ambiguous", "unrelated-create"]);
     expect(room.pendingCrdtTextPaths).toEqual(expect.arrayContaining(["Note.md", "Unrelated.md"]));
   });

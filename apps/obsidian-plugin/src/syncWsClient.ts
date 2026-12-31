@@ -70,7 +70,7 @@ export type RoomSyncSocketDeps = {
   onDeleteWithdrawn?: (roomId: string, relativePath: string) => void;
   /** Fired after epoch registration and CAS reconciliation. Must stay synchronous/non-blocking:
    *  replay waits for later ACK frames, which this socket can only process after this handler returns. */
-  onRoomSnapshotApplied?: (roomId: string, crdtOperationReceiptsSupported: boolean, files: RoomFileListEntry[]) => void;
+  onRoomSnapshotApplied?: (roomId: string, crdtOperationReceiptsSupported: boolean, files: RoomFileListEntry[], arrivedAt: number) => void;
   /** A live revision was queued to arrive through the note's saved document. Must not block: that needs later frames. */
   onSavedDocumentQueued?: (roomId: string, file: RoomFileListEntry) => void;
   /** Applies a pushed room-mode change immediately. */
@@ -131,6 +131,7 @@ export class RoomSyncSocket {
   private guardedJournalDeletes = false;
   private guardedMarkdownDeletes = false;
   private guardedCrdtContentDeletes = false;
+  private guardedCrdtHistoryDeletes = false;
   private guardedRenames = false;
 
   private readonly rawBinaryCapability: RawBinaryCapability;
@@ -188,6 +189,10 @@ export class RoomSyncSocket {
     return this.guardedCrdtContentDeletes;
   }
 
+  supportsGuardedCrdtHistoryDeletes(): boolean {
+    return this.guardedCrdtHistoryDeletes;
+  }
+
   supportsGuardedRenames(): boolean {
     return this.guardedRenames;
   }
@@ -235,6 +240,7 @@ export class RoomSyncSocket {
     this.guardedJournalDeletes = false;
     this.guardedMarkdownDeletes = false;
     this.guardedCrdtContentDeletes = false;
+    this.guardedCrdtHistoryDeletes = false;
     this.guardedRenames = false;
     this.resetRawBinary();
     this.setState("offline");
@@ -402,6 +408,7 @@ export class RoomSyncSocket {
       this.guardedJournalDeletes = false;
       this.guardedMarkdownDeletes = false;
       this.guardedCrdtContentDeletes = false;
+      this.guardedCrdtHistoryDeletes = false;
       this.guardedRenames = false;
       // The negotiation died with the socket; raw transfer must stay off until the next hello_ok.
       this.resetRawBinary();
@@ -522,6 +529,7 @@ export class RoomSyncSocket {
         this.guardedJournalDeletes = message.capabilities?.guardedJournalDeletes === true;
         this.guardedMarkdownDeletes = message.capabilities?.guardedMarkdownDeletes === true;
         this.guardedCrdtContentDeletes = message.capabilities?.guardedCrdtContentDeletes === true;
+        this.guardedCrdtHistoryDeletes = this.guardedCrdtContentDeletes && message.capabilities?.guardedCrdtHistoryDeletes === true;
         this.guardedRenames = message.capabilities?.guardedRenames === true;
         this.rawBinaryNegotiated = message.capabilities?.rawBinarySyncV1 === true;
         this.rawBinaryCapability.setFromHello(this.rawBinaryGeneration, {
@@ -568,6 +576,7 @@ export class RoomSyncSocket {
         // session actually opens for it.
         this.recoveringRooms.delete(message.roomId);
         const isSameConnection = this.connectionCheck();
+        const arrivedAt = performance.now();
         let finished = true;
         await this.enqueueRemoteApply(async () => {
           const room = this.deps.getMountedRoom(message.roomId);
@@ -590,7 +599,7 @@ export class RoomSyncSocket {
             const byIdentity = new Map(message.files.flatMap((file) => !file.deleted && file.fileIdentity ? [[identityKey(file.fileIdentity), file] as const] : []));
             updatePathCollisionKeys(room, message.files);
             try {
-              await this.deps.crdt?.handleRoomSnapshot(message.roomId, message.files, previousPaths);
+              await this.deps.crdt?.handleRoomSnapshot(message.roomId, message.files, previousPaths, message.deletedFileIdentities);
             } finally {
               const replaced = message.files.filter((file) => !file.deleted && isReplacedNote(getMountedFileEntry(room, file.relativePath)?.[1], file));
               this.replacements.set(message.roomId, new Map(replaced.map((file) =>
@@ -604,7 +613,7 @@ export class RoomSyncSocket {
             releaseIndex();
           }
         });
-        if (finished) this.deps.onRoomSnapshotApplied?.(message.roomId, this.crdtOperationReceiptsSupported, message.files);
+        if (finished) this.deps.onRoomSnapshotApplied?.(message.roomId, this.crdtOperationReceiptsSupported, message.files, arrivedAt);
         return;
       }
       case "remote_file_change": {
@@ -641,7 +650,7 @@ export class RoomSyncSocket {
           }
           await this.deps.syncEngine.applyRemoteDelete(
             room,
-            { relativePath: message.relativePath, version: message.version },
+            { relativePath: message.relativePath, version: message.version, ...(message.deletedSha256 && { deletedSha256: message.deletedSha256 }) },
             message.deletedBy.displayName
           );
           this.deps.onApplied();
@@ -1198,7 +1207,13 @@ export class RoomSyncSocket {
           // A document received without its file has no tracking, but its note is gone all the same.
           if (await this.deps.syncEngine.settleReleasedCrdtFile?.(room, file.relativePath, file.version, "sync")) changed = true;
           if (local ? local.serverSha256 !== null : missing.has(portablePathKey(file.relativePath))) {
-            await this.deps.syncEngine.applyRemoteDelete(room, { relativePath: file.relativePath, version: file.version }, "sync", true, recovering);
+            const { relativePath, version, deletedSha256 } = file;
+            await this.deps.syncEngine.applyRemoteDelete(room, { relativePath, version, ...(deletedSha256 && { deletedSha256 }) }, "sync", true, recovering);
+            changed = true;
+          } else if (local && file.deletedSha256 && file.version >= local.serverVersion &&
+              (local.serverVersion !== file.version || local.deletedSha256 !== file.deletedSha256)) {
+            local.deletedSha256 = file.deletedSha256;
+            local.serverVersion = file.version;
             changed = true;
           }
           if (recovering) completePathRecovery(room, file.relativePath);

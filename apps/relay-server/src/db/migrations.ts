@@ -230,6 +230,7 @@ export function runMigrations(db: RelayDb): void {
   }
   migrateReaderDenyRulesToBlocked(db);
   migratePortablePaths(db);
+  addColumnIfMissing(db, "files", "deleted_sha256", "text");
   recordLegacyDeleteBaselines(db);
   // Quota accounting is exact before writes are accepted.
   recomputeStorageUsage(db);

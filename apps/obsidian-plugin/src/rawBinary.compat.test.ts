@@ -325,7 +325,7 @@ describe("upgrading an unchanged 0.3.0 vault", () => {
 });
 
 describe("downgrading to 0.3.0", () => {
-  it("leaves settings 0.3.0 could have written, and nothing for it to do", async () => {
+  it("keeps live tracking compatible and gives 0.3.0 no work for an acknowledged deletion", async () => {
     const relay = await startRelay();
     const peer = await Peer030.join(relay, "Peer");
     const device = await Device.joined(relay, "Device");
@@ -341,10 +341,13 @@ describe("downgrading to 0.3.0", () => {
     expect(Object.keys(saved)).toEqual(Object.keys(DATA_JSON_030));
     expect(Object.keys(saved.servers[0]!)).toEqual(Object.keys(DATA_JSON_030.servers[0]!));
     expect(Object.keys(room)).toEqual(Object.keys(ROOM_030));
-    expect(Object.keys(room.files).sort()).toEqual(Object.keys(FILES_030).sort());
-    for (const [path, entry] of Object.entries(FILES_030)) expect(Object.keys(room.files[path]!)).toEqual(Object.keys(entry));
-    // Not only the keys: the same history leaves the same tracking.
-    expect(room.files).toEqual(FILES_030);
+    const { "gone.png": tombstone, ...liveFiles } = room.files;
+    expect(Object.keys(liveFiles).sort()).toEqual(Object.keys(FILES_030).sort());
+    for (const [path, entry] of Object.entries(FILES_030)) expect(Object.keys(liveFiles[path]!)).toEqual(Object.keys(entry));
+    expect(liveFiles).toEqual(FILES_030);
+    // The older client recognizes a tombstone by its null server hash and ignores the added hash.
+    expect(tombstone).toEqual({ serverVersion: 2, serverSha256: null, localSha256: null, dirty: false,
+      deletedSha256: canonicalBase64Sha256(bytes(9, 9)) });
 
     // This is the current settings.ts. When the test was written (2026-12-22), `git diff 07a8b00` on that file was
     // empty, so 0.3.0 reads these settings the same way; a later change to it needs that check again.

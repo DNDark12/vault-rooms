@@ -1203,6 +1203,17 @@ describe("RoomSyncSocket.reconcileSnapshot", () => {
     }));
     expect(socket.supportsGuardedMarkdownDeletes()).toBe(true);
     await handleMessage(JSON.stringify({
+      type: "hello_ok", requestId: "hello_eeafbda", userId: "user_1", deviceId: "device_1",
+      capabilities: { crdtOperationReceipts: true, guardedCrdtContentDeletes: true }
+    }));
+    expect(socket.supportsGuardedCrdtContentDeletes()).toBe(true);
+    expect(socket.supportsGuardedCrdtHistoryDeletes()).toBe(false);
+    await handleMessage(JSON.stringify({
+      type: "hello_ok", requestId: "hello_current", userId: "user_1", deviceId: "device_1",
+      capabilities: { crdtOperationReceipts: true, guardedCrdtContentDeletes: true, guardedCrdtHistoryDeletes: true }
+    }));
+    expect(socket.supportsGuardedCrdtHistoryDeletes()).toBe(true);
+    await handleMessage(JSON.stringify({
       type: "room_snapshot",
       requestId: "snapshot_1",
       roomId: "room_1",
@@ -1212,7 +1223,7 @@ describe("RoomSyncSocket.reconcileSnapshot", () => {
     expect(readFile).not.toHaveBeenCalled();
     expect(vault.files.get("Vault Rooms/demo/Projects Demo/Offline.md")).toBe("local offline note");
     expect(order).toEqual(["epochs", "ready:true"]);
-    expect(onRoomSnapshotApplied).toHaveBeenCalledWith("room_1", true, [expect.objectContaining({ relativePath: "Offline.md" })]);
+    expect(onRoomSnapshotApplied).toHaveBeenCalledWith("room_1", true, [expect.objectContaining({ relativePath: "Offline.md" })], expect.any(Number));
   });
 
   it("leaves an offline delete to be sent while the shared file is what this device had", async () => {
@@ -1447,7 +1458,7 @@ describe("portable snapshot safety", () => {
       type: "room_snapshot", roomId: "r", files: [{ relativePath: "note.md", version: 6, sha256: "server-6", deleted: false, crdtEpoch: 0 }]
     }));
     await vi.waitFor(() => expect(api.readFile).toHaveBeenCalled());
-    expect(snapshot).toHaveBeenCalledWith("r", expect.any(Array), expect.arrayContaining(["note.md", "Note.md"]));
+    expect(snapshot).toHaveBeenCalledWith("r", expect.any(Array), expect.arrayContaining(["note.md", "Note.md"]), undefined);
     expect(isMountedPathBlocked(room, "NOTE.MD")).toBe(true);
     finishPull({ relativePath: "note.md", version: 6, sha256: "server-6", content: "survivor" });
     await recovering;

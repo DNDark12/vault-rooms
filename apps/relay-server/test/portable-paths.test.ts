@@ -34,7 +34,11 @@ describe("portable file identity", () => {
     const { db, room, write } = await fixture();
     write("Note.md");
     expect(db.prepare("select name from sqlite_master where type='index' and name='idx_files_portable_live'").get()).toBeTruthy();
-    expect(() => db.prepare("insert into files select 'other', room_id, 'note.md', kind, content_type, version, sha256, size_bytes, deleted_at, updated_by_user_id, updated_at, created_at, crdt_epoch, raw_size_bytes, path_key, path_collision from files where room_id = ?").run(room.id)).toThrow(/UNIQUE/);
+    expect(() => db.prepare(`
+      insert into files (id, room_id, relative_path, kind, content_type, version, updated_at, created_at, path_key)
+      select 'other', room_id, 'note.md', kind, content_type, version, updated_at, created_at, path_key
+      from files where room_id = ?
+    `).run(room.id)).toThrow(/UNIQUE/);
   });
   it.each(["CON.md", "Notes /x.csv", "Notes./x.csv", "data?.csv", "a:b.csv"])("rejects new portable-invalid path %s at the repository", async (path) => {
     const { write } = await fixture();

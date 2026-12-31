@@ -125,7 +125,7 @@ export type RawFileFrameMetadata = {
   updatedAt: string;
 };
 
-export type RoomFileListEntry = { relativePath: string; version: number; sha256: string | null; deleted: boolean; pathCollision?: boolean; fileId?: string; crdtEpoch?: number; fileIdentity?: FileIdentity };
+export type RoomFileListEntry = { relativePath: string; version: number; sha256: string | null; deleted: boolean; deletedSha256?: string; pathCollision?: boolean; fileId?: string; crdtEpoch?: number; fileIdentity?: FileIdentity };
 
 export type ListFilesResponse = { files: RoomFileListEntry[]; capabilities?: { rawBinarySyncV1?: boolean } };
 
@@ -145,6 +145,7 @@ export type SyncServerMessage =
         guardedMarkdownDeletes?: boolean;
         /** The relay compares seen text with the live document before deleting. */
         guardedCrdtContentDeletes?: boolean;
+        guardedCrdtHistoryDeletes?: boolean;
         /** crdt_rename checks the file ID and epoch it is given. */
         guardedRenames?: boolean;
         /** The relay sends raw binary frames and remote_file_available notices to clients that negotiate them. */
@@ -165,10 +166,12 @@ export type SyncServerMessage =
       requestId: string;
       roomId: string;
       crdtEnabled?: boolean;
-      files: Array<{ relativePath: string; version: number; sha256: string | null; deleted: boolean; crdtEpoch?: number; pathCollision?: boolean; fileId?: string; fileIdentity?: FileIdentity }>;
+      files: RoomFileListEntry[];
+      /** Readable tombstones omitted from the path list because another entry has the name. */
+      deletedFileIdentities?: FileIdentity[];
     }
   | { type: "file_change_ack"; requestId: string; roomId: string; relativePath: string; version: number; sha256: string }
-  | { type: "file_delete_ack"; requestId: string; roomId: string; relativePath: string; version: number }
+  | { type: "file_delete_ack"; requestId: string; roomId: string; relativePath: string; version: number; deletedSha256?: string }
   | {
       type: "remote_file_change";
       roomId: string;
@@ -185,7 +188,7 @@ export type SyncServerMessage =
       fileIdentity?: FileIdentity;
     }
   | (Omit<RawFileFrameMetadata, "type"> & { type: "remote_file_available" })
-  | { type: "remote_file_delete"; roomId: string; relativePath: string; version: number; deletedBy: { userId: string; displayName: string }; deletedAt: string }
+  | { type: "remote_file_delete"; roomId: string; relativePath: string; version: number; deletedSha256?: string; deletedBy: { userId: string; displayName: string }; deletedAt: string }
   | { type: "file_change_rejected"; requestId: string; code: string; message: string; serverVersion?: number; serverSha256?: string | null; serverContent?: string }
   | { type: "revoked"; message: string }
   | { type: "room_deleted"; roomId: string }

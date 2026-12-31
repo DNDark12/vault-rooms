@@ -216,7 +216,7 @@ export type CrdtSession = {
   /** The document's text when its editor closed. Obsidian may still write it to the file. */
   closedEditorText?: string;
   /** What the closed editor had shown before. Obsidian writes such a text when more arrived during its last save. */
-  closedEditorShown?: { texts: readonly EditorText[]; until: number };
+  closedEditorShown?: { texts: readonly EditorText[]; until: number; attached: boolean };
   /** The last write of the document's text to its file, while it runs. */
   diskWrite?: Promise<void>;
   unblockReconcile?: Promise<void>;
@@ -376,7 +376,7 @@ type OpenOptions = {
  *  without a circular import. */
 export interface CrdtWsBridge {
   handleServerMessage(message: SyncServerMessage): Promise<void>;
-  handleRoomSnapshot(roomId: string, files: Array<{ relativePath: string; crdtEpoch?: number; pathCollision?: boolean; sha256?: string | null; deleted?: boolean; fileIdentity?: FileIdentity }>, previousCollisionPaths?: string[]): void | Promise<void>;
+  handleRoomSnapshot(roomId: string, files: Array<{ relativePath: string; crdtEpoch?: number; pathCollision?: boolean; sha256?: string | null; deleted?: boolean; fileIdentity?: FileIdentity }>, previousCollisionPaths?: string[], deletedFileIdentities?: FileIdentity[]): void | Promise<void>;
   /** Re-runs the outbound half of the bidirectional handshake for every currently-active session -
    *  call this once the socket (re)connects (contract 1.3, blocker 1: this is what recovers a local
    *  edit made while offline, since the server's reply to this step1 request is what will surface
@@ -480,7 +480,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
   /** Open documents whose name the relay does not know. See `missingDocuments`. */
   private readonly missingKeys = new Set<string>();
   /** Per room, the keys of the notes in the last snapshot, by file identity where the relay sends it. */
-  private readonly snapshotNames = new Map<string, { keys: Set<string>; byIdentity: Map<string, string>; paths: Map<string, string>; identified: boolean }>();
+  private readonly snapshotNames = new Map<string, { keys: Set<string>; byIdentity: Map<string, string>; paths: Map<string, string>; identified: boolean; deletedEpochs: Map<string, number> }>();
   /** Notes this device has just created, while they open. The relay has them empty, and that must not reach the file
    *  before its text is in the document. */
   private readonly creatingKeys = new Set<string>();
@@ -544,7 +544,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
 
   /** Feeds per-file known epochs from a `room_snapshot` (contract 1.11) - the only source of epoch
    *  info for a document this device hasn't created itself in this session. */
-  async handleRoomSnapshot(roomId: string, files: Array<{ relativePath: string; crdtEpoch?: number; pathCollision?: boolean; sha256?: string | null; deleted?: boolean; fileIdentity?: FileIdentity }>, previousCollisionPaths: string[] = []): Promise<void> {
+  async handleRoomSnapshot(roomId: string, files: Array<{ relativePath: string; crdtEpoch?: number; pathCollision?: boolean; sha256?: string | null; deleted?: boolean; fileIdentity?: FileIdentity }>, previousCollisionPaths: string[] = [], deletedFileIdentities: FileIdentity[] = []): Promise<void> {
     if (this.disposed) throw new CrdtRejectedError("SESSION_INVALIDATED", "The CRDT session manager is retiring or disposed.");
     const previousCollisions = new Set([...this.collisionKeys].filter((key) => key.startsWith(`${roomId}\0`)));
     for (const path of previousCollisionPaths) {
@@ -558,9 +558,14 @@ export class CrdtSessionManager implements CrdtWsBridge {
     }
     const live = files.filter((file) => !file.deleted);
     const liveKeys = new Set(live.map((file) => sessionKey(roomId, file.relativePath)));
+    const deletedEpochs = new Map(deletedFileIdentities.map(({ fileId, epoch }) => [fileId, epoch]));
+    for (const { deleted, fileIdentity } of files) {
+      if (deleted && fileIdentity) deletedEpochs.set(fileIdentity.fileId, Math.max(deletedEpochs.get(fileIdentity.fileId) ?? 0, fileIdentity.epoch));
+    }
     this.snapshotNames.set(roomId, {
       identified: live.every((file) => file.crdtEpoch === undefined || file.fileIdentity !== undefined),
       keys: liveKeys,
+      deletedEpochs,
       paths: new Map(live.map((file) => [sessionKey(roomId, file.relativePath), file.relativePath])),
       byIdentity: new Map(live.flatMap((file) => file.fileIdentity ? [[identityKey(file.fileIdentity), sessionKey(roomId, file.relativePath)]] : []))
     });
@@ -1138,12 +1143,13 @@ export class CrdtSessionManager implements CrdtWsBridge {
   unbindFromEditor(roomId: string, relativePath: string, shown: readonly EditorText[] = []): void {
     const session = this.sessions.get(sessionKey(roomId, relativePath));
     if (!session) return;
+    const attached = session.boundToEditor;
     session.boundToEditor = false;
     // Obsidian's save of the editor text may still be on its way, so read what the file holds. If the save
     // lands later it matches the document, which resumeRoom accepts as is.
     session.diskText = undefined;
     session.closedEditorText = session.ytext.toJSON();
-    session.closedEditorShown = { texts: shown, until: Date.now() + EDITOR_SAVE_MS };
+    session.closedEditorShown = { texts: shown, until: Date.now() + EDITOR_SAVE_MS, attached };
     rememberIncluded(session, session.closedEditorText);
     const key = sessionKey(roomId, relativePath);
     const read = this.deps.readDiskText(roomId, relativePath).then((text) => {
@@ -2181,6 +2187,12 @@ export class CrdtSessionManager implements CrdtWsBridge {
     if (key && key !== sessionKey(roomId, relativePath)) return names?.paths.get(key);
   }
 
+  /** Only an identified tombstone proves deletion. Live rows can be hidden by read permissions. */
+  isNoteGone(roomId: string, relativePath: string, identity = this.deps.noteIdentity?.(roomId, relativePath)): boolean {
+    const names = this.snapshotNames.get(roomId);
+    return identity !== undefined && (names?.deletedEpochs.get(identity.fileId) ?? -1) > identity.epoch;
+  }
+
   /** The relay does not announce a rename to the device that made it. Left at the old name, the note would look moved there
    *  by a teammate as soon as it is renamed again. A teammate's rename that came right after the answer stays. */
   private rememberOwnRename(roomId: string, oldRelativePath: string, relativePath: string, identity: FileIdentity): void {
@@ -2206,13 +2218,16 @@ export class CrdtSessionManager implements CrdtWsBridge {
     return { fileId: session.fileId, epoch: session.epoch };
   }
 
-  /** Text already shown in this pane or read from this file, before the delete is queued. */
-  textSeenAtDelete(roomId: string, relativePath: string): string | undefined {
+  /** Texts that a tab showed or that were read for this note before the delete was queued. */
+  textsSeenAtDelete(roomId: string, relativePath: string, identity?: FileIdentity): string[] {
     const key = sessionKey(roomId, relativePath);
     const session = this.sessions.get(key);
     if (!session?.synced || session.unproven || session.unsettled ||
-        this.missingKeys.has(key) || this.replacedKeys.has(key) || this.doubtedKeys.has(key)) return undefined;
-    return session.boundToEditor ? session.ytext.toJSON() : session.baseText;
+        (identity && (session.fileId !== identity.fileId || session.epoch !== identity.epoch)) ||
+        this.missingKeys.has(key) || this.replacedKeys.has(key) || this.doubtedKeys.has(key)) return [];
+    if (session.boundToEditor) return [session.ytext.toJSON()];
+    // A tab that just closed can have shown more than what its file got.
+    return [session.baseText, session.closedEditorShown?.attached ? session.closedEditorText : undefined].filter((text) => text !== undefined);
   }
 
   hasSharedIdentity(roomId: string, relativePath: string, identity: FileIdentity): boolean {

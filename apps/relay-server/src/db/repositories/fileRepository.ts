@@ -34,6 +34,7 @@ export type FileDeleteResult = {
   ok: true;
   relativePath: string;
   version: number;
+  deletedSha256?: string;
   orphanedBlobKeys?: string[];
 };
 
@@ -209,7 +210,7 @@ export class RelayFileRepository {
         if (existing) {
           this.db
             .prepare(
-              "update files set relative_path = ?, path_key = ?, content_type = ?, version = ?, sha256 = ?, size_bytes = ?, raw_size_bytes = ?, deleted_at = null, updated_by_user_id = ?, updated_at = ? where id = ?"
+              "update files set relative_path = ?, path_key = ?, content_type = ?, version = ?, sha256 = ?, size_bytes = ?, raw_size_bytes = ?, deleted_at = null, deleted_sha256 = null, updated_by_user_id = ?, updated_at = ? where id = ?"
             )
             .run(input.relativePath, portablePathKey(input.relativePath), contentType, version, sha256, sizeBytes, rawSizeBytes, input.actorUserId, now, existing.id);
         } else {
@@ -313,24 +314,26 @@ export class RelayFileRepository {
       if (!versionMatches) {
         throw this.versionConflict(existing);
       }
-      if (input.expectedHashes) {
-        const liveHash = liveNote ? input.liveSha256?.(existing.id, existing.crdt_epoch) : undefined;
-        const hash = liveHash ?? existing.sha256;
-        if (hash !== null && !input.expectedHashes.includes(hash)) {
-          throw new AppError("CRDT_DELETE_TARGET_CHANGED", "The shared note has text you did not see before deleting it. Its current version stays in the room.", 409);
-        }
+      if (existing.deleted_at) {
+        return { ok: true as const, relativePath: input.relativePath, version: existing.version,
+          ...(existing.deleted_sha256 && { deletedSha256: existing.deleted_sha256 }) };
+      }
+      const liveHash = liveNote ? input.liveSha256?.(existing.id, existing.crdt_epoch) : undefined;
+      const deletedSha256 = liveHash ?? existing.sha256;
+      if (input.expectedHashes && deletedSha256 !== null && !input.expectedHashes.includes(deletedSha256)) {
+        throw new AppError("CRDT_DELETE_TARGET_CHANGED", "The shared note has text you did not see before deleting it. Its current version stays in the room.", 409);
       }
       const version = Math.max(existing.version, this.versionFloor(input.roomId, input.relativePath)) + 1;
       const now = new Date().toISOString();
       this.db
-        .prepare("update files set version = ?, sha256 = null, size_bytes = null, raw_size_bytes = null, deleted_at = ?, updated_by_user_id = ?, updated_at = ? where id = ?")
-        .run(version, now, input.actorUserId, now, existing.id);
+        .prepare("update files set version = ?, sha256 = null, size_bytes = null, raw_size_bytes = null, deleted_at = ?, deleted_sha256 = ?, updated_by_user_id = ?, updated_at = ? where id = ?")
+        .run(version, now, deletedSha256, input.actorUserId, now, existing.id);
       // Deletion invalidates the current CRDT epoch before removing version data.
       this.bumpCrdtEpochStatements(existing.id);
       // Tombstones retain no history; shared blobs remain reference-checked.
       const orphanedBlobKeys = this.deleteAllVersionsAndCollectBlobs(existing.id);
       this.auditFileEvent(input.roomId, input.actorUserId, "file.deleted", existing.id, input.relativePath, version);
-      return { ok: true as const, relativePath: input.relativePath, version, ...(orphanedBlobKeys.length ? { orphanedBlobKeys } : {}) };
+      return { ok: true as const, relativePath: input.relativePath, version, ...(deletedSha256 && { deletedSha256 }), ...(orphanedBlobKeys.length ? { orphanedBlobKeys } : {}) };
     });
     return remove();
   }
@@ -627,7 +630,7 @@ export class RelayFileRepository {
       if (existing) {
         this.db
           .prepare(
-            "update files set relative_path = ?, path_key = ?, content_type = ?, version = ?, sha256 = ?, size_bytes = ?, raw_size_bytes = ?, deleted_at = null, updated_by_user_id = ?, updated_at = ?, crdt_epoch = ? where id = ?"
+            "update files set relative_path = ?, path_key = ?, content_type = ?, version = ?, sha256 = ?, size_bytes = ?, raw_size_bytes = ?, deleted_at = null, deleted_sha256 = null, updated_by_user_id = ?, updated_at = ?, crdt_epoch = ? where id = ?"
           )
           .run(relativePath, portablePathKey(relativePath), contentTypeForPath(relativePath), version, sha256, sizeBytes, rawSizeBytes, input.actorUserId, now, epoch, existing.id);
       } else {

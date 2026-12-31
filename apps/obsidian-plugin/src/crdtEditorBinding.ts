@@ -1,5 +1,5 @@
 import { Compartment, EditorState, Prec, Text, Transaction, type Extension } from "@codemirror/state";
-import { EditorView, keymap } from "@codemirror/view";
+import { EditorView, keymap, ViewPlugin } from "@codemirror/view";
 import * as Y from "yjs";
 import { yCollab } from "y-codemirror.next";
 import type { CrdtSession, CrdtSessionManager } from "./crdtSession.js";
@@ -44,6 +44,8 @@ export type CrdtEditorControllerDeps = {
   /** Resolves a vault path to its mounted CRDT room target. */
   resolveCrdtTarget: (vaultPath: string, includePendingText?: boolean) => CrdtEditorTarget | undefined;
   getViewPath?: (view: EditorView) => string | undefined;
+  /** A vault file survives a rename, while reusing a pane for another note changes this identity. */
+  getViewFile?: (view: EditorView) => object | undefined;
   onDraftPreserved?: (relativePath: string) => void;
 };
 
@@ -77,7 +79,16 @@ type UnblockEditorDraft = {
 type DetachedEdits = {
   earlier: Text[];
   current: Text;
+  file?: object;
   typing?: { target: CrdtEditorTarget; snapshots: Text[] };
+};
+
+type PaneFileSwitch = {
+  start: Text;
+  loaded: boolean;
+  openingText?: string;
+  draft?: DetachedEdits;
+  wake?: () => void;
 };
 
 /** Obsidian saves a note two seconds after an edit, so the text that the document has is among the last ones. */
@@ -88,6 +99,11 @@ const DETACHED: Extension = [];
 
 function sameTarget(a: CrdtEditorTarget | undefined, b: CrdtEditorTarget | undefined): boolean {
   return a !== undefined && b !== undefined && a.roomId === b.roomId && a.relativePath === b.relativePath;
+}
+
+function isEditorEdit(transaction: Transaction): boolean {
+  return transaction.isUserEvent("input") || transaction.isUserEvent("delete") ||
+    transaction.isUserEvent("undo") || transaction.isUserEvent("redo");
 }
 
 /**
@@ -101,38 +117,62 @@ function sameTarget(a: CrdtEditorTarget | undefined, b: CrdtEditorTarget | undef
  */
 export class CrdtEditorController {
   readonly compartment = new Compartment();
+  private readonly recoveryLock = new Compartment();
   private readonly bound = new Map<EditorView, ViewBinding>();
   private readonly unblockDrafts = new WeakMap<EditorView, UnblockEditorDraft>();
   private readonly detachedEdits = new WeakMap<EditorView, DetachedEdits>();
+  private readonly paneFiles = new WeakMap<EditorView, object>();
+  private readonly paneSwitches = new WeakMap<EditorView, PaneFileSwitch>();
 
   constructor(private readonly deps: CrdtEditorControllerDeps) {}
 
   /** The extension to pass to `Plugin#registerEditorExtension` - starts empty in every CM6
    *  instance; reconfigured per-view by `syncOpenViews`. */
   extension(): Extension {
-    return [this.compartment.of(DETACHED), EditorView.updateListener.of((update) => {
+    const detectStateReplacement = ViewPlugin.define(view => {
+      // Replacing the state rebuilds view plugins without producing a document update.
+      const switching = this.paneSwitches.get(view);
+      if (switching && !switching.loaded && switching.start !== view.state.doc && switching.draft?.current !== view.state.doc) {
+        this.markPaneLoaded(view, switching, view.state.doc);
+      }
+      const binding = this.bound.get(view);
+      if (binding?.presence) queueMicrotask(() => { void this.reattachResetView(view, binding); });
+      return {};
+    });
+    return [this.compartment.of(DETACHED), this.recoveryLock.of([]), detectStateReplacement, EditorView.updateListener.of((update) => {
       const binding = update.docChanged ? this.bound.get(update.view) : undefined;
       if (binding?.presence) {
         (binding.shown ??= []).push(update.startState.doc);
         if (binding.shown.length > MAX_EARLIER_TEXTS) binding.shown.shift();
       }
       if (update.docChanged && this.compartment.get(update.state) === DETACHED) {
-        const edits = this.detachedEdits.get(update.view);
-        // A view can also get another text, or another note, without a document update.
-        const prior = edits?.current === update.startState.doc ? edits : undefined;
-        const earlier = prior?.earlier ?? [];
-        earlier.push(update.startState.doc);
-        if (earlier.length > MAX_EARLIER_TEXTS) earlier.shift();
-        let typing: DetachedEdits["typing"];
-        if (binding && this.isCurrentTarget(update.view, binding.target, true) && update.transactions.every((transaction) =>
-          !transaction.docChanged || transaction.isUserEvent("input") || transaction.isUserEvent("delete"))) {
-          const snapshots = prior?.typing?.target === binding.target ? prior.typing.snapshots : [update.startState.doc];
-          snapshots.push(update.state.doc);
-          // Keep the text the typing started from, even if the user typed for a long time.
-          if (snapshots.length > MAX_EARLIER_TEXTS) snapshots.splice(1, 1);
-          typing = { target: binding.target, snapshots };
+        const { view } = update;
+        const file = this.trackPaneFile(view, update.startState.doc);
+        const switching = this.paneSwitches.get(view);
+        const userEdit = update.transactions.every((transaction) =>
+          !transaction.docChanged || isEditorEdit(transaction));
+        if (switching && !switching.loaded && !userEdit) {
+          // The host has replaced the previous buffer. Its load is a baseline, never an edit.
+          this.markPaneLoaded(view, switching, update.state.doc);
+        } else {
+          const waiting = switching && !switching.loaded ? switching : undefined;
+          const edits = waiting ? waiting.draft : this.detachedEdits.get(view);
+          const prior = edits?.current === update.startState.doc && edits.file === file ? edits : undefined;
+          const earlier = prior?.earlier ?? [];
+          earlier.push(update.startState.doc);
+          if (earlier.length > MAX_EARLIER_TEXTS) earlier.splice(1, 1);
+          let typing: DetachedEdits["typing"];
+          if (binding && userEdit && this.isCurrentTarget(view, binding.target, true)) {
+            const snapshots = prior?.typing?.target === binding.target ? prior.typing.snapshots : [update.startState.doc];
+            snapshots.push(update.state.doc);
+            // Keep the text the typing started from, even if the user typed for a long time.
+            if (snapshots.length > MAX_EARLIER_TEXTS) snapshots.splice(1, 1);
+            typing = { target: binding.target, snapshots };
+          }
+          const next = { earlier, current: update.state.doc, file, typing };
+          if (waiting) waiting.draft = next;
+          else this.detachedEdits.set(view, next);
         }
-        this.detachedEdits.set(update.view, { earlier, current: update.state.doc, typing });
       }
       const draft = this.unblockDrafts.get(update.view);
       if (!draft || !update.docChanged) return;
@@ -147,11 +187,71 @@ export class CrdtEditorController {
     })];
   }
 
+  private markPaneLoaded(view: EditorView, switching: PaneFileSwitch, text: Text): void {
+    switching.loaded = true;
+    switching.openingText = text.toString();
+    switching.draft = undefined;
+    this.detachedEdits.delete(view);
+    switching.wake?.();
+    delete switching.wake;
+  }
+
+  private async reattachResetView(view: EditorView, binding: ViewBinding): Promise<void> {
+    const { target } = binding;
+    const manager = this.deps.getSessionManager();
+    if (!manager || this.bound.get(view) !== binding || !this.isCurrentTarget(view, target) ||
+        this.compartment.get(view.state) !== DETACHED) return;
+    binding.presence?.destroy();
+    delete binding.presence;
+    try {
+      await this.bindView(view, target, manager);
+    } catch (error) {
+      console.error("Vault Rooms: failed to reattach a reset editor view", error);
+    } finally {
+      if (!this.bound.has(view)) this.releaseEditorBinding(view, target, manager, binding.shown);
+    }
+  }
+
+  private trackPaneFile(view: EditorView, start = view.state.doc): object | undefined {
+    const file = this.deps.getViewFile?.(view);
+    if (!file) return undefined;
+    const previous = this.paneFiles.get(view);
+    if (previous && previous !== file) {
+      this.paneSwitches.get(view)?.wake?.();
+      this.paneSwitches.set(view, { start, loaded: false });
+      this.detachedEdits.delete(view);
+    }
+    this.paneFiles.set(view, file);
+    return file;
+  }
+
+  private confirmEqualPaneText(view: EditorView, switching: PaneFileSwitch, base: string | undefined): void {
+    if (switching.loaded || base === undefined || switching.start.toString() !== base) return;
+    // Loading another file with equal text can leave the editor document in place.
+    switching.loaded = true;
+    switching.openingText = base;
+    if (switching.draft?.current === view.state.doc) this.detachedEdits.set(view, switching.draft);
+    switching.wake?.();
+  }
+
   /** Whether this view is currently bound to a CRDT session - i.e. whether its keystrokes go straight
    *  into the shared document. Used by main.ts's live-editing diagnostics command to attribute a
    *  "changes take seconds to appear" report to a specific broken link rather than guessing. */
   isBound(view: EditorView): boolean {
     return this.bound.has(view);
+  }
+
+  /** Whether what is typed in this view goes into the document. While its document still opens, it is only in the view. */
+  isAttached(view: EditorView): boolean {
+    return this.bound.get(view)?.presence !== undefined;
+  }
+
+  lockForRecovery(view: EditorView): () => void {
+    if (this.recoveryLock.get(view.state) === undefined) return () => undefined;
+    view.dispatch({ effects: this.recoveryLock.reconfigure(Prec.highest([
+      EditorState.readOnly.of(true), EditorView.editable.of(false)
+    ])) });
+    return () => view.dispatch({ effects: this.recoveryLock.reconfigure([]) });
   }
 
   /**
@@ -200,6 +300,7 @@ export class CrdtEditorController {
 
     const pending: Array<Promise<void>> = [];
     for (const [view, target] of targetsByView) {
+      this.trackPaneFile(view);
       if (!target) {
         continue;
       }
@@ -302,6 +403,20 @@ export class CrdtEditorController {
       if (preserved) this.deps.onDraftPreserved?.(target.relativePath);
     }
     if (!session) return this.giveUpBinding(view, target);
+    const switching = this.paneSwitches.get(view);
+    const openingRevisions = new Set<string>();
+    if (switching) {
+      const diskText = (session.diskText ?? session.baseText)?.replace(/\r\n?/g, "\n");
+      this.confirmEqualPaneText(view, switching, diskText);
+      if (!switching.loaded) {
+        // file-open identifies the destination before the host necessarily loads its buffer.
+        // The host's later load must finish before yCollab can turn editor changes into edits.
+        await new Promise<void>(resolve => { switching.wake = resolve; });
+        if (!switching.loaded || !this.isCurrentTarget(view, target)) return this.giveUpBinding(view, target);
+      }
+      if (diskText !== undefined) openingRevisions.add(diskText);
+      if (switching.openingText !== undefined) openingRevisions.add(switching.openingText);
+    }
     await sessionManager.useEditorLineBreaks(session);
     if (!draft) await this.takeTypedText(view, target, sessionManager, session);
     const current = this.bound.get(view);
@@ -316,14 +431,29 @@ export class CrdtEditorController {
     const presence = session.presence.attachView(view);
     current.presence = presence;
     try {
+      const live = buildCrdtEditorExtension(session.ytext, undoManager, presence);
+      const guardLateLoad = !openingRevisions.size ? [] : EditorState.transactionFilter.of(transaction => {
+        // A fresh vault reload can reach the pane before its earlier open finishes. A Yjs update
+        // already changed ytext when it reaches the editor, so a genuine shared revert still applies.
+        if (openingRevisions.size && transaction.docChanged && !isEditorEdit(transaction) &&
+            [...openingRevisions].some(text => text.length === transaction.newDoc.length)) {
+          const loaded = transaction.newDoc.toString();
+          if (openingRevisions.has(loaded) && session.ytext.toJSON() !== loaded) {
+            openingRevisions.delete(loaded);
+            return [];
+          }
+        }
+        return transaction;
+      });
       // Only what differs, so that the cursor stays where the user is typing.
       const changes = textEdits(view.state.doc.toString(), session.ytext.toJSON());
       view.dispatch({
         changes: changes.map(({ from, to, insert }) => ({ from, to, insert: Text.of(insert.split("\n")) })),
         annotations: Transaction.addToHistory.of(false),
-        effects: this.compartment.reconfigure(buildCrdtEditorExtension(session.ytext, undoManager, presence))
+        effects: this.compartment.reconfigure([live, guardLateLoad])
       });
       this.detachedEdits.delete(view);
+      this.paneSwitches.delete(view);
     } catch (error) {
       // `boundToEditor` is what tells the rest of the engine "an editor owns this document, never
       // reconcile the (older) disk copy into it". A dispatch that throws - e.g. onto a view Obsidian
@@ -346,7 +476,7 @@ export class CrdtEditorController {
   private async takeTypedText(view: EditorView, target: CrdtEditorTarget, sessionManager: CrdtSessionManager, session: CrdtSession): Promise<void> {
     while (this.isCurrentTarget(view, target)) {
       const edits = this.detachedEdits.get(view);
-      if (edits?.current !== view.state.doc) return;
+      if (edits?.current !== view.state.doc || edits.file !== this.deps.getViewFile?.(view)) return;
       const text = edits.current.toString();
       const undo = this.undoFor(this.bound.get(view)!, session);
       if (!sessionManager.takeTypedText(session, text, edits.earlier, undo)) {
@@ -377,8 +507,10 @@ export class CrdtEditorController {
     let owner: ViewBinding | undefined;
     for (const [view, binding] of this.bound) {
       if (binding.presence || !sameTarget(binding.target, session) || !this.isCurrentTarget(view, binding.target, true)) continue;
+      const switching = this.paneSwitches.get(view);
+      if (switching) this.confirmEqualPaneText(view, switching, base);
       const edits = this.detachedEdits.get(view);
-      if (!edits || edits.current !== view.state.doc || edits.typing?.target !== binding.target) continue;
+      if (!edits || edits.current !== view.state.doc || edits.file !== this.deps.getViewFile?.(view) || edits.typing?.target !== binding.target) continue;
       let fromBase = false;
       const matches = edits.typing.snapshots.some((text) => {
         if (fromBase && text.length === saved.length && text.toString() === saved) return true;
@@ -428,6 +560,7 @@ export class CrdtEditorController {
   private unbindView(view: EditorView): void {
     const existing = this.bound.get(view);
     this.bound.delete(view);
+    this.paneSwitches.get(view)?.wake?.();
     this.unblockDrafts.delete(view);
     if (existing) {
       // Destroy before releasing: the facade's own teardown decides whether this was the last pane for

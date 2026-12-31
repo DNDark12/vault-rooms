@@ -391,6 +391,33 @@ describe("Blocked access", () => {
     expect((await put(token, { relativePath: "open/readme.txt", baseVersion: 0, content: "hello" })).statusCode).toBe(200);
   });
 
+  it("tells a member who may delete but not read a file nothing about its content when the delete is refused, on both lanes", async () => {
+    const { app, owner, member, room, acl, put } = await roomWithMember();
+    expect((await put(owner.deviceToken, { relativePath: "plan.txt", baseVersion: 0, content: "secret" })).statusCode).toBe(200);
+    await acl(owner.deviceToken, { subjectType: "user", subjectId: member.user.id, effect: "allow", preset: "editor", pathPattern: "**/*" });
+    const remove = (token: string) => app.inject({
+      method: "POST", url: `/api/rooms/${room.id}/files/delete`, headers: { authorization: `Bearer ${token}` }, payload: { relativePath: "plan.txt", baseVersion: 9 }
+    });
+    const overSocket = async () => {
+      const socket = await syncSocket(app, member.deviceToken, room.id);
+      socket.send({ type: "file_delete", requestId: "d", roomId: room.id, relativePath: "plan.txt", baseVersion: 9 });
+      return socket.next(["file_change_rejected"]);
+    };
+    // Someone who may read the file gets what a conflict needs.
+    const reader = await remove(member.deviceToken);
+    expect(reader.statusCode).toBe(409);
+    expect(reader.json().error).toMatchObject({ code: "VERSION_CONFLICT", details: { serverVersion: 1, serverSha256: expect.any(String) } });
+    expect(await overSocket()).toMatchObject({ code: "VERSION_CONFLICT", serverVersion: 1, serverSha256: expect.any(String) });
+
+    await acl(owner.deviceToken, { subjectType: "user", subjectId: member.user.id, effect: "deny", permissions: ["file:read"], pathPattern: "**/*" });
+    const response = await remove(member.deviceToken);
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toMatchObject({ code: "VERSION_CONFLICT", details: { serverVersion: 1 } });
+    const rejected = await overSocket();
+    expect(rejected).toMatchObject({ code: "VERSION_CONFLICT", serverVersion: 1 });
+    for (const answer of [response.json(), rejected]) expect(JSON.stringify(answer)).not.toMatch(/sha256|content|blob/i);
+  });
+
   it("replaces a Block when Can view is granted for the same person and scope", async () => {
     const { member, owner, acl, rulesFor } = await roomWithMember();
     await acl(owner.deviceToken, { subjectType: "user", subjectId: member.user.id, effect: "deny", preset: "blocked", pathPattern: "secret/**/*" });

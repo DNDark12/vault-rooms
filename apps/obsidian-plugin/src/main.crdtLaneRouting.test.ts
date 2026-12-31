@@ -101,6 +101,7 @@ type WatchMountedRoomInternals = {
   crdtOperationJournal: {
     recordCreate: ReturnType<typeof vi.fn>;
     recordRename: ReturnType<typeof vi.fn>;
+    deleteEvidence: () => { hashes: string[] };
     recordDelete: ReturnType<typeof vi.fn>;
     deleteSettled: ReturnType<typeof vi.fn>;
     isPathProtected: ReturnType<typeof vi.fn>;
@@ -215,12 +216,13 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
       isSessionOpen: vi.fn().mockReturnValue(false),
       hasKnownDocument: (_roomId: string, relativePath: string) => knownDocuments.has(relativePath),
       noteInFile: () => undefined,
-      textSeenAtDelete: () => undefined,
+      textsSeenAtDelete: () => [],
       forgetKnownDocument: (_roomId: string, relativePath: string) => { knownDocuments.delete(relativePath); }
     } as unknown as CrdtSessionManager;
     internals.crdtOperationJournal = {
       recordCreate,
       recordRename,
+      deleteEvidence: () => ({ hashes: [] }),
       recordDelete: vi.fn().mockResolvedValue({ handled: false, relativePath: "Board.md" }),
       deleteSettled: vi.fn(),
       isPathProtected: vi.fn().mockReturnValue(false)
@@ -261,7 +263,7 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
 
     // What the user does with the files from now on counts again.
     vaultAdapter.emit({ type: "rename", oldPath: `${mountPath}/Board.md`, path: "Elsewhere/Board.md" });
-    expect(internals.crdtOperationJournal.recordDelete).toHaveBeenCalledWith("room_1", "Board.md", undefined);
+    expect(internals.crdtOperationJournal.recordDelete).toHaveBeenCalledWith("room_1", "Board.md", []);
     vaultAdapter.emit({ type: "delete", path: `${mountPath}/sub/plan.canvas` });
     expect(roomState.files["sub/plan.canvas"]?.localDeleted).toBe(true);
     internals.roomWatchers.get("room_1")?.();
@@ -522,7 +524,7 @@ describe("VaultRoomsPlugin.watchMountedRoom CRDT-lane routing", () => {
 
     expect(recordCreate.mock.calls).toEqual([["room_1", "Readme.md"]]);
     expect(recordRename).not.toHaveBeenCalled();
-    expect(recordDelete).toHaveBeenCalledWith("room_1", "Shared.md", undefined);
+    expect(recordDelete).toHaveBeenCalledWith("room_1", "Shared.md", []);
     expect(ensureSession).not.toHaveBeenCalled();
     expect(roomState.files["Tool.app/Readme.md"]).toBeUndefined();
     expect(roomState.pendingCrdtOperations ?? []).toEqual([]);

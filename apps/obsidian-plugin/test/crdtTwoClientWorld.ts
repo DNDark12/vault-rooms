@@ -15,6 +15,7 @@
 // transactions, which is the exact route a keystroke takes in Obsidian. Unmount/remount is modelled the
 // way main.ts does it: dispose the room's CRDT state, then resubscribe and reopen.
 
+import { createHash } from "node:crypto";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterAll, afterEach } from "vitest";
@@ -30,7 +31,7 @@ import { CrdtOperationJournal } from "../src/crdtOperationJournal.js";
 import { CrdtSessionManager } from "../src/crdtSession.js";
 import { migrateVaultRoomsSettings, type ServerConnection } from "../src/settings.js";
 import { RoomPushCoordinator } from "../src/pushCoordinator.js";
-import { VaultSyncEngine, canBeRestoredNote, documentFollowsFile, getMountedFileEntry, isJournalPathProtected, isNoteFileAway, markDocumentSaved, markTextShared, markTyped, moveNoteTracking, sharedNoteIdentity, trackNoteInFile, isConflictCopyPath, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
+import { VaultSyncEngine, canBeRestoredNote, documentFollowsFile, getMountedFileEntry, isJournalPathProtected, isNoteFileAway, markDocumentSaved, markTextShared, markTyped, moveNoteTracking, sharedNoteIdentity, trackNoteInFile, isConflictCopyPath, sameFileIdentity, type MountedRoomState, type VaultAdapter, type VaultChangeEvent } from "../src/syncClient.js";
 import { RoomSyncSocket } from "../src/syncWsClient.js";
 
 // RoomSyncSocket's reconnect backoff uses window.setTimeout; jsdom provides window, but the relay side
@@ -403,7 +404,11 @@ export function buildDevice(input: {
     },
     onSessionRetiring: (roomId, relativePath) => onSessionRetiring(roomId, relativePath)
   });
-  const syncEngine: VaultSyncEngine = new VaultSyncEngine(vault, api, undefined, undefined, {
+  const syncEngine: VaultSyncEngine = new VaultSyncEngine(vault, api, undefined, {
+    guardedDeletes: () => true,
+    guardedCrdtContentDeletes: () => socket.supportsGuardedCrdtContentDeletes(),
+    guardedCrdtHistoryDeletes: () => socket.supportsGuardedCrdtHistoryDeletes()
+  }, {
     hasDocument: (roomId, path, epoch) => crdt.hasDocument(roomId, path, epoch),
     flushUnsent: (roomId, path) => crdt.flushUnsent(roomId, path),
     markUnconfirmed: (roomId) => crdt.markUnconfirmed(roomId),
@@ -439,6 +444,7 @@ export function buildDevice(input: {
     hasNoteMovedOn: (roomId, relativePath) => crdt.hasNoteMovedOn(roomId, relativePath),
     sharedRenameDestination: (roomId, relativePath) => crdt.sharedRenameDestination(roomId, relativePath),
     isNoteReplaced: (roomId, relativePath, renamedTo) => crdt.isNoteReplaced(roomId, relativePath, renamedTo),
+    isNoteGone: (roomId, relativePath, identity) => crdt.isNoteGone(roomId, relativePath, identity),
     isRenameChecked: (roomId, relativePath) => crdt.isRenameChecked(roomId, relativePath),
     renamesAreChecked: () => socket.supportsGuardedRenames(),
     isNameShared: (roomId, relativePath) => crdt.isNameShared(roomId, relativePath),
@@ -468,17 +474,25 @@ export function buildDevice(input: {
         try {
           const { version, sha256 } = await api.readFile(roomId, relativePath);
           const operation = room.pendingCrdtOperations?.find((candidate) => candidate.operationId === operationId);
-          const emptyNewNote = operation?.kind === "create" && sha256 === await VaultSyncEngine.sha256("");
-          if (operation?.deleteExpectedHashes && !operation.deleteExpectedHashes.includes(sha256) && !emptyNewNote) {
+          const allowed = operation?.deleteExpectedHashes && [...new Set(operation.kind === "create"
+            ? [...operation.deleteExpectedHashes, await VaultSyncEngine.sha256("")]
+            : operation.deleteExpectedHashes)];
+          const checksContent = socket.supportsGuardedCrdtContentDeletes();
+          if (allowed && (!allowed.length || (!checksContent && !allowed.includes(sha256)))) {
             undoneDeletes.push(relativePath);
             socket.requestSnapshot(roomId);
             break;
           }
-          await api.deleteJournalFile(roomId, relativePath, version, operationId);
+          await api.deleteJournalFile(roomId, relativePath, version, operationId, checksContent ? allowed : undefined);
           break;
         } catch (error) {
           const code = (error as { code?: string }).code;
           if (code === "VERSION_CONFLICT" && attempt < 3) continue;
+          if (code === "CRDT_DELETE_TARGET_CHANGED") {
+            undoneDeletes.push(relativePath);
+            socket.requestSnapshot(roomId);
+            break;
+          }
           if (code !== "NOT_FOUND" && code !== "FILE_DELETED" && code !== "CRDT_STALE_EPOCH") throw error;
           break;
         }
@@ -578,8 +592,8 @@ export function buildDevice(input: {
     },
     isCrdtPathProtected: (roomId, relativePath) => journal.isPathProtected(roomId, relativePath),
     onProtectedRemoteDelete: (roomId, relativePath, inSnapshot) => journal.noteRemoteDelete(roomId, relativePath, inSnapshot),
-    onRoomSnapshotApplied: (roomId, receiptsSupported, files) => {
-      journal.markSnapshotReady(roomId, receiptsSupported);
+    onRoomSnapshotApplied: (roomId, receiptsSupported, files, arrivedAt) => {
+      journal.markSnapshotReady(roomId, receiptsSupported, arrivedAt);
       coordinator.retryPending();
       if (editorOpen) void controller.syncOpenViews([{ vaultPath, view }]);
       void replayPending(files, true);
@@ -788,14 +802,19 @@ export function buildDevice(input: {
       clearPending(oldRelativePath);
     },
     recordOfflineDelete: async (relativePath) => {
+      const evidence = journal.deleteEvidence(room.roomId, relativePath, (name, identity) =>
+        crdt.textsSeenAtDelete(room.roomId, name, identity).map((text) => createHash("sha256").update(text, "utf8").digest("hex")));
       const deleted = vault.delete(`${MOUNT}/${relativePath}`);
-      const disposition = await journal.recordDelete(room.roomId, relativePath);
+      const disposition = await journal.recordDelete(room.roomId, relativePath, evidence.hashes);
       await deleted;
       clearPending(relativePath);
       if (disposition.handled) return;
       trackNoteInFile(room, disposition.relativePath, crdt.noteInFile(room.roomId, disposition.relativePath));
-      coordinator.handleLocalChange("delete", disposition.relativePath);
-      await crdt.forgetLocalDelete(room.roomId, disposition.relativePath);
+      const currentIdentity = sharedNoteIdentity(room, disposition.relativePath);
+      if (!evidence.identity || (currentIdentity && sameFileIdentity(evidence.identity, currentIdentity))) {
+        coordinator.handleLocalChange("delete", disposition.relativePath, undefined, evidence.hashes);
+        await crdt.forgetLocalDelete(room.roomId, disposition.relativePath);
+      } else socket.requestSnapshot(room.roomId);
       journal.deleteSettled(room.roomId, disposition.relativePath);
       socket.onQueuedOperationsChanged();
       if (disposition.nameReleased) socket.requestSnapshot(room.roomId);

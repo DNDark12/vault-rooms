@@ -48,7 +48,7 @@ export type ContentWriteService = {
     actorUserId: string;
   }): Promise<{ version: number; sha256: string } | null>;
   readFileContent(input: { roomId: string; relativePath: string }): Promise<{ file: FileRow; content: string }>;
-  deleteFile(input: Parameters<RelayRepository["deleteFile"]>[0]): Promise<FileDeleteResult>;
+  deleteFile(input: Parameters<RelayRepository["deleteFile"]>[0] & { revealServerContent?: boolean }): Promise<FileDeleteResult>;
   collectOrphanedBlobKeys(keys: string[]): Promise<void>;
   migrateLegacyContentBatch(batchSize: number): Promise<{ processedCount: number; done: boolean }>;
   sweepOrphanedBlobStoreBatch(batchSize: number): Promise<{ processedCount: number; done: boolean }>;
@@ -98,17 +98,18 @@ export function createContentWriteService(repo: RelayRepository, blobStore: Blob
     }
   };
 
+  /** The content and its fingerprint belong to callers who may read the file. */
+  const withoutContent = (error: AppError): AppError =>
+    new AppError(error.code, error.message, error.statusCode, { serverVersion: (error.details as { serverVersion?: number } | undefined)?.serverVersion });
+
   const enrichConflict = async (error: unknown, revealServerContent: boolean): Promise<never> => {
     if (!(error instanceof AppError) || error.code !== "VERSION_CONFLICT") {
       throw error;
     }
+    if (!revealServerContent) throw withoutContent(error);
     const details = error.details as
       | { serverBlobKey?: string; serverContentType?: ContentType; serverVersion?: number; serverSha256?: string | null }
       | undefined;
-    if (!revealServerContent) {
-      // The content and its fingerprint belong to callers who may read the file.
-      throw new AppError(error.code, error.message, error.statusCode, { serverVersion: details?.serverVersion });
-    }
     if (!details?.serverBlobKey || !details.serverContentType) {
       throw error;
     }
@@ -252,7 +253,10 @@ export function createContentWriteService(repo: RelayRepository, blobStore: Blob
     },
     async deleteFile(input) {
       return withBlobAccess(async () => {
-        const result = await repo.withExclusiveAccess(() => repo.deleteFile(input));
+        const { revealServerContent = false, ...target } = input;
+        const result = await repo.withExclusiveAccess(() => repo.deleteFile(target)).catch((error: unknown) => {
+          throw !revealServerContent && error instanceof AppError && error.code === "VERSION_CONFLICT" ? withoutContent(error) : error;
+        });
         await collect(result.orphanedBlobKeys, true);
         const { orphanedBlobKeys: _ignored, ...publicResult } = result;
         return publicResult;

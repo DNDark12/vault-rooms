@@ -131,6 +131,11 @@ per-path ACL checks.
   The plugin sends ordinary Markdown
   deletes only after the relay's hello reports `guardedMarkdownDeletes`. Until then, deletes stay pending in
   every room because the saved live-editing mode may be stale. The plugin retries after a room snapshot.
+  When the relay also reports `guardedCrdtContentDeletes`, a delete carries SHA-256 hashes of the texts this device
+  knew. The relay compares them with the note's current live text in the same transaction and refuses any other text.
+  This also covers the retry with the legacy request.
+- **A refused delete does not describe a file to someone who may not read it.** The current hash is only in the answer
+  to a caller with `file:read`. Others get the version number alone, over REST and WebSocket.
 - **A journal entry names files, and is not encrypted at rest.** See "Token storage" below - the same `data.json`
   caveats apply to the pending paths it records.
 

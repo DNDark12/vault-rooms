@@ -60,6 +60,18 @@ The two-client regression covers an unseen first edit before and after relay mat
 
 The final local suite passed 2,753 tests across 139 files, with one test skipped. All four separate checks against the actual `0.3.0` relay passed. TypeScript, the plugin build, the bundle scan, and `git diff --check` passed. The root `main.js` matches the plugin build output.
 
+### Second review of the follow-up fixes
+
+- A rename that is sent again after a lost connection can get through only then. The last snapshot still has the note under its first name, which looked like a teammate's rename, so the user's next rename was dropped. A rename that starts at such a name now waits for the next snapshot.
+- A delete also carries the text that a tab showed when it closed without saving.
+- A note that is renamed and deleted before the relay confirms the rename is still known under its old name. The delete now carries the texts known there. Before, the relay refused it and the note came back with a notice about a teammate's change.
+- The retry for a note tracked without an identity carries the text hashes too. The relay checks both the history and the text. Before, such a note could not be deleted once live edits had moved its version on.
+- On a relay without guarded renames, a rename followed by a delete is dropped when the snapshot identifies every note and the renamed one is gone. A relay that sends no identities still holds it, as the README says.
+- What was typed in a tab that still waits for its document is saved and kept as a conflict copy when a teammate deletes the note.
+- A refused delete gives the content hash only to callers with `file:read`.
+
+Tests with the complete plugin on a simulated Obsidian cover the renames, the closed tab, the delete right after a rename, the missing identity and the waiting tab. Each failed before its fix. Relay tests cover the hash check with a loaded and an unloaded document, live editing turned off, the retry by history, malformed requests, and the refusal without read permission on both lanes.
+
 ### Undo after an editor autosaves before attaching
 
 Obsidian saved the detached editor's draft before the editor completed CRDT attachment. Disk reconciliation sent that text as a generic local write, so the pane had no undo entry for it. With no session yet open, the watcher also marked the save pending and a new attachment attempt could replace the pane's undo owner.
@@ -69,3 +81,51 @@ Disk reconciliation now uses the pane's undo history when the saved text matches
 The two-client test reproduced the missing undo before the fix. It exercises attachment before autosave, autosave opening a cold session, and autosave with a session already open. In the Obsidian 1.16.2 macOS retest, GPT‑6.1 Terra drove the isolated QA editor through local Electron input. The relay and both vaults had B's draft while the tab was still waiting to attach. The wait was released 17.3 seconds after typing. After the teammate's edit appeared, a trusted Cmd+Z removed only B's draft. The same file ID and epoch and the teammate's text remained on the relay and both vaults. The two vaults used the built plugin with SHA-256 `258a50f90189e5d6d9efb3f667e0cadf8ae60d12722abddd79a6c65a5436aeff`.
 
 All 217 tests in the editor binding, CRDT session, and rename/open-tab suites passed on the final source. TypeScript, the plugin build, the bundle scan, and `git diff --check` passed. The whole-repository run started on the earlier revision and was stopped after the final focused suites completed.
+
+### Six fixes from the third review
+
+- Detached typing retains the originating vault file identity. Opening another file in the same pane cannot apply that draft to the replacement.
+- A delete follows its own rename sequence. It takes content evidence from the tracked source and from other names only when they identify the same note. The delete waits for the room to resynchronize when there is no reliable content evidence.
+- Before discarding a moved temporary file, the plugin briefly suspends typing in its tabs, saves them to the moved file, and checks the content again. Typing during the move stays in the conflict copy.
+- Legacy rename/delete replay requires an identified tombstone to conclude that the note was deleted. A snapshot filtered by read permissions can leave the operation pending.
+- After a live note is deleted, the startup scan compares replacements with the most recent shared revision seen by this device. A temporarily unreadable candidate leaves the scan eligible for retry while other candidates proceed.
+- A rejected save during path recovery is reported as an `Error` even if the adapter rejects with a string. The message and original cause are preserved, and unrelated queued changes survive rollback.
+
+Seven two-client regressions cover the six findings, including both directions of the deleted-content comparison. They reproduced before the fixes. In the real Obsidian 1.16.2 macOS retest, GPT‑6.1 Terra used trusted Electron input in two isolated vaults with a loopback relay. Test fixtures controlled the timing of the note switch, move, delayed updates, and reconnection. The tested plugin bundle SHA-256 was `125eff64cf14b3a67865be17440c48f3cd29e53064b40d9df1b41774fcbbdfe6`.
+
+| Scenario | Observed result |
+| --- | --- |
+| Same pane, private note to shared note | The early file-open event still showed the private draft. The draft stayed in the private file. The shared editor, both shared files, and the relay kept only the shared text. |
+| Typing while applying a teammate's delete | At 122 ms after trusted input, the file still had its old content. Moving it preserved the new text in the conflict copy. The original remained deleted on the relay. |
+| Delete after reusing a name | The relay held newer text while the deleting device still showed the old text. The relay refused the delete with HTTP 409. The original identity and current text survived in both vaults. |
+| Lost rename reply and read permission removed | With guarded rename capability disabled in the test client, the queued delete survived the filtered snapshot. The relay kept the original note at its renamed path. |
+| Recreate files while Obsidian is closed | After restarting B, the file matching the last shared text stayed local. A different, empty replacement synced to A and the relay. |
+| File temporarily held during startup | An injected `EBUSY` held one replacement while a neighboring new file synced. The held file synced after release on an automatic retry. |
+
+The final focused run passed all 786 tests across 15 files. TypeScript, the plugin build, the bundle scan, and `git diff --check` also passed.
+
+## Independent review follow-up
+
+| Reproduced behavior | Fix and regression coverage |
+| --- | --- |
+| A reused pane with the same text in both notes lost destination typing. | A matching destination baseline proves that the unchanged buffer can belong to the destination. The tests cover immediate attachment and an autosave before attachment followed by Undo. |
+| A late vault load put an earlier disk revision back into a live document. | The pane waits for the destination buffer. After attachment, a delayed load of the opening revision cannot overwrite a newer shared edit. Undo and remote edits still flow through the CRDT. |
+| An unwatched replacement was compared with the last revision a device saw, and deleting from the same device could lose the comparison altogether. | The relay records the hash of the deleted revision in the deletion transaction and sends it to authorized readers. Snapshot processing and successful local and journal deletes preserve the hash across restart. Tests cover a missed edit, byte-identical recreation, a delete that followed a queued rename and a repeated request. |
+| Path recovery replaced a queue that changed during its backup. | Recovery retires the archived operations from the current queue. Rollback restores only operations that recovery itself retired. |
+| A legacy rename and delete stayed queued after another note took the name. | The snapshot carries readable deleted identities separately from the file list. A confirmed deletion releases the old operation, while a snapshot filtered by read permission still leaves it pending. |
+| The `eeafbda` relay only checks the content guard in its original request format. | The plugin uses the history fallback only when the relay advertises support for that check. On `eeafbda` a delete that needs the fallback waits for an upgrade, while exact version and identity deletes still use the existing guard. |
+
+The new editor checks use real CodeMirror and a local relay with controlled host timing. Obsidian desktop retesting is pending for this bundle. An isolated run of the current plugin against the relay source at `eeafbda` kept the stale delete queued and preserved the latest text. The same run completed a delete with a verified file identity. The relay upgrade tests also cover existing database schemas.
+
+The Phase C regression group passed 1,010 tests across 22 files. The compatibility selection passed 29 tests. After guarding repeated deletes, the final selection passed 30 related tests. TypeScript, plugin build, bundle scan and `git diff --check` passed.
+
+## Second review follow-up
+
+| Reproduced behavior | Fix |
+| --- | --- |
+| A reused tab stayed detached when the host replaced the editor state. A state reset could also remove the live binding of an already attached tab. | The editor extension handles state replacement in its lifecycle. It can complete a pending attach or reconnect an already attached tab to its current document. |
+| Deleting an identical local-only copy removed the saved hash of the relay's deletion. | A local removal cancels the pending push and keeps the clean tombstone. |
+| A replacement created before the device received the delete became a conflict copy. | On startup the plugin compares the file's creation time with the last tracked one. A confirmed replacement stays at the original name and is compared with the hash of the deleted revision. The original file and its in-place edits continue through deletion and conflict handling. A missing timestamp or an older relay without a deleted hash keeps the conservative conflict behavior. |
+| A failed final settings save left an exact rename applied. A failed journal abandonment could restore stale tracking. | The paths are paused until the rename state is saved. A failed save restores the exact file where possible and rolls back the tracking it changed. If the rollback cannot safely move the file, the new path stays paused. Journal rollback keeps tracking written in the meantime. |
+
+The follow-up tests cover an editor state reset before and after attachment, local Undo after reset, the same-name file policy with live editing on and off, and rollback when the original name has since been taken. The final affected suites passed 485 tests, and the strengthened Undo test passed separately. The full run recorded 2,809 passes, one skip and three failed checks. Those checks used an outdated downgrade fixture, a positional SQL insert and a harness that omitted the negotiated history-delete capability. All three passed in the final reruns. The downgrade and portable uniqueness suites passed 24 tests, and the legacy rename and name-reuse selection passed 31. TypeScript, plugin build, bundle scan and `git diff --check` passed. The current bundle has yet to run on Obsidian desktop.

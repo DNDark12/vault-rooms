@@ -1,5 +1,5 @@
-import { portablePathKey } from "@vault-rooms/protocol";
-import { getMountedFileEntry, knownDeleteHashes, isJournalPathProtected, isBehindDelete, isMountedPathBlocked, isRoomBlockedFileType, pendingDeleteKeys, type AssignedCreatePath, type HeldJournalDelete, type MountedRoomState, type PendingCrdtOperation } from "./syncClient.js";
+import { portablePathKey, type FileIdentity } from "@vault-rooms/protocol";
+import { getMountedFileEntry, knownDeleteHashes, isJournalPathProtected, isBehindDelete, isMountedPathBlocked, isRoomBlockedFileType, pendingDeleteKeys, sameFileIdentity, type AssignedCreatePath, type HeldJournalDelete, type MountedRoomState, type PendingCrdtOperation } from "./syncClient.js";
 import { ConnectionLostError, CrdtRejectedError } from "./crdtSession.js";
 
 export type CrdtOperationJournalDeps = {
@@ -53,6 +53,8 @@ export type CrdtOperationJournalDeps = {
   renamesAreChecked?: () => boolean;
   /** Whether the last snapshot has a note under this name. */
   isNameShared?: (roomId: string, relativePath: string) => boolean;
+  /** Whether the last snapshot shows that the relay has the note that was shared under this name nowhere any more. */
+  isNoteGone?: (roomId: string, relativePath: string, identity?: FileIdentity) => boolean;
   /** Whether this device has a shared note under this name. Without this, a rename made while connected counts as one
    *  of such a note. */
   isNoteKnown?: (roomId: string, relativePath: string) => boolean;
@@ -113,6 +115,12 @@ export class CrdtOperationJournal {
   private readonly announcedUnprovenDeletes = new WeakSet<PendingCrdtOperation>();
   /** Renames that wait for a snapshot to tell the identity of their note. */
   private readonly awaitingIdentity = new WeakSet<PendingCrdtOperation>();
+  /** Names given by a rename whose answer does not tell whether the note still has them. Only a new snapshot does, so a
+   *  rename from there waits for it. The time is that of the answer: a snapshot that arrived before it can be older. */
+  private readonly uncertainNames = new Map<string, number>();
+  /** When an operation was last tried on this connection, and when the last snapshot of a room arrived. */
+  private readonly triedAt = new WeakMap<PendingCrdtOperation, number>();
+  private readonly snapshotAt = new Map<string, number>();
   /** The connection on which the relay acknowledged an operation that is still queued. */
   private readonly acknowledgedOn = new WeakMap<PendingCrdtOperation, object>();
   /** See `deleteSettled`. */
@@ -185,12 +193,15 @@ export class CrdtOperationJournal {
     } else if (existing && !existing.attemptedAt && !crosses(relativePath)) {
       existing.relativePath = relativePath;
     } else {
+      const sourceIdentity = existing?.kind === "create" ? existing.assignedFile?.identity : existing?.kind === "rename"
+        ? existing.sourceIdentity : getMountedFileEntry(room, oldRelativePath)?.[1].fileIdentity;
       const operation: PendingCrdtOperation = {
         operationId: this.createOperationId(),
         kind: "rename",
         oldRelativePath,
         relativePath,
-        queuedAt: this.now()
+        queuedAt: this.now(),
+        ...(sourceIdentity && { sourceIdentity })
       };
       operations.push(operation);
       from = oldRelativePath;
@@ -214,7 +225,52 @@ export class CrdtOperationJournal {
       !isJournalPathProtected(room, oldRelativePath) && !isJournalPathProtected(room, relativePath);
   }
 
-  async recordDelete(roomId: string, relativePath: string, seenHash?: string): Promise<JournalDeleteDisposition> {
+  /** The names a file has had, its current one first. While a rename is queued, the note can still be known under an old
+   *  one only. */
+  namesOf(roomId: string, relativePath: string): string[] {
+    return this.deleteLineage(roomId, relativePath).names;
+  }
+
+  private deleteLineage(roomId: string, relativePath: string): { names: string[]; first?: PendingCrdtOperation } {
+    const operations = this.deps.getRoom(roomId)?.pendingCrdtOperations ?? [];
+    const names = [relativePath];
+    let first: PendingCrdtOperation | undefined;
+    for (let earlier = operations.length; ;) {
+      earlier = findLastIndex(operations.slice(0, earlier), (operation) => samePath(operation.relativePath, names[names.length - 1]!) && !operation.deleteAfterAck);
+      const operation = operations[earlier];
+      first = operation ?? first;
+      if (operation?.kind !== "rename") return { names, first };
+      names.push(operation.oldRelativePath);
+    }
+  }
+
+  /** The old path still holds the note while a move is queued. Other names only provide
+   * evidence if their tracking or live session proves they identify the same note. */
+  deleteEvidence(roomId: string, relativePath: string, seenAt: (path: string, identity?: FileIdentity) => readonly string[] = () => []):
+    { identity?: FileIdentity; hashes: string[] } {
+    const room = this.deps.getRoom(roomId);
+    if (!room) return { hashes: [] };
+    const { names, first } = this.deleteLineage(roomId, relativePath);
+    const source = names[names.length - 1]!;
+    const tracked = getMountedFileEntry(room, source)?.[1];
+    const identity = first?.kind === "create" ? first.assignedFile?.identity : first?.kind === "rename" && first.attemptedAt
+      ? first.sourceIdentity : first?.sourceIdentity ?? tracked?.fileIdentity;
+    if (!identity) {
+      const ambiguous = first?.kind === "create" || first?.attemptedAt !== undefined;
+      return { hashes: ambiguous ? [] : [...new Set([...knownDeleteHashes(tracked), ...seenAt(source)])] };
+    }
+    const hashes = new Set<string>();
+    for (const name of names) {
+      const candidate = getMountedFileEntry(room, name)?.[1];
+      if (candidate?.fileIdentity && sameFileIdentity(candidate.fileIdentity, identity)) {
+        for (const hash of knownDeleteHashes(candidate)) hashes.add(hash);
+      }
+      for (const hash of seenAt(name, identity)) hashes.add(hash);
+    }
+    return { identity, hashes: [...hashes].slice(0, 15) };
+  }
+
+  async recordDelete(roomId: string, relativePath: string, hashes = this.deleteEvidence(roomId, relativePath).hashes): Promise<JournalDeleteDisposition> {
     const room = this.deps.getRoom(roomId);
     if (!room) return { handled: false, relativePath };
     const operations = operationsFor(room);
@@ -237,9 +293,7 @@ export class CrdtOperationJournal {
       const operation = operations[index]!;
       if (operation.attemptedAt) {
         operation.deleteAfterAck = true;
-        const candidates = [getMountedFileEntry(room, relativePath)?.[1],
-          operation.kind === "rename" ? getMountedFileEntry(room, operation.oldRelativePath)?.[1] : undefined];
-        operation.deleteExpectedHashes = [...new Set([...candidates.flatMap(knownDeleteHashes), ...(seenHash ? [seenHash] : [])])];
+        operation.deleteExpectedHashes = hashes;
         await this.persistOrRetry(roomId);
         this.scheduleReplay(roomId);
         return { handled: true };
@@ -309,8 +363,13 @@ export class CrdtOperationJournal {
     if (!inSnapshot && left.length > 0 && this.deps.isRenameChecked?.(roomId, relativePath) === false) this.deps.onNameReleased?.(roomId);
   }
 
-  markSnapshotReady(roomId: string, receiptsSupported: boolean): void {
+  /** `arrivedAt`: when the snapshot came in, by `performance.now()`. It can wait for other work before it is applied. */
+  markSnapshotReady(roomId: string, receiptsSupported: boolean, arrivedAt = performance.now()): void {
     this.readyRooms.set(roomId, { receiptsSupported });
+    this.snapshotAt.set(roomId, arrivedAt);
+    for (const [key, answeredAt] of [...this.uncertainNames]) {
+      if (answeredAt <= arrivedAt && key.startsWith(settlingKey(roomId, ""))) this.uncertainNames.delete(key);
+    }
     for (const operation of this.deps.getRoom(roomId)?.pendingCrdtOperations ?? []) {
       if (this.refusedNames.has(operation)) this.refusedNames.set(operation, undefined);
       if (this.awaitingIdentity.delete(operation)) this.followedRenames.delete(operation);
@@ -348,15 +407,19 @@ export class CrdtOperationJournal {
       const paths = pathsOf(op);
       const blockedAttempt = Boolean(op.attemptedAt) && paths.some((path) => isRoomBlockedFileType(room, path));
       const refused = room.crdtEnabled === true && this.refusedNames.get(op) === op.relativePath;
-      const waits = stuck.has(op) || op.heldDelete || blockedAttempt || refused || isBehindDelete(op, deleted) || paths.some((path) => held.has(portablePathKey(path)));
+      const awaitsSnapshot = op.kind === "rename" && this.uncertainNames.has(settlingKey(room.roomId, op.oldRelativePath));
+      const waits = stuck.has(op) || op.heldDelete || awaitsSnapshot || blockedAttempt || refused || isBehindDelete(op, deleted) || paths.some((path) => held.has(portablePathKey(path)));
       const legacyFollowUp = room.crdtEnabled === true && op.kind === "rename" && op.acknowledgedFor === undefined &&
         op.attemptedAt && op.deleteAfterAck && this.deps.renamesAreChecked?.() === false;
-      if (!waits && legacyFollowUp && !this.canDeleteAtLegacyDestination(room.roomId, op)) {
+      const isGone = this.isDeletedNoteGone(room.roomId, op);
+      if (!waits && legacyFollowUp && !isGone && !this.canDeleteAtLegacyDestination(room.roomId, op)) {
         // Without identity evidence, do not replay a rename that could move a replacement.
         // Keep the original operation ID so a newer relay or snapshot can resolve it.
         if (!this.announcedUnprovenDeletes.has(op)) {
           this.announcedUnprovenDeletes.add(op);
           this.deps.onDeleteHeld(room.roomId, op, { reason: "relay-upgrade", relativePath: op.relativePath });
+          // A newer one may show that the note is gone.
+          this.deps.onNameReleased?.(room.roomId);
         }
         for (const path of paths) held.add(portablePathKey(path));
         continue;
@@ -364,7 +427,7 @@ export class CrdtOperationJournal {
       // The last snapshot can be older than a note that this device has followed since.
       const awaitsIdentity = op.kind === "rename" && this.isFollowed(op);
       // A new note that the plugin renamed is shared again instead, see `isGivenUp`.
-      const uncertain = !waits && op.kind === "rename" && !this.canDeleteAtLegacyDestination(room.roomId, op) &&
+      const uncertain = !waits && op.kind === "rename" && !isGone && !this.canDeleteAtLegacyDestination(room.roomId, op) &&
         this.isSourceUncertain(room, op) && (awaitsIdentity ||
         (!this.isGivenUp(room, op) && this.deps.isNameShared?.(room.roomId, op.oldRelativePath) !== false && !this.deps.isNoteReplaced?.(room.roomId, op.oldRelativePath, op.relativePath)));
       if (uncertain && awaitsIdentity) {
@@ -401,6 +464,15 @@ export class CrdtOperationJournal {
   private canDeleteAtLegacyDestination(roomId: string, operation: PendingCrdtOperation & { kind: "rename" }): boolean {
     return Boolean(operation.attemptedAt && operation.deleteAfterAck && this.deps.renamesAreChecked?.() === false &&
       this.deps.sharedRenameDestination?.(roomId, operation.oldRelativePath) === operation.relativePath);
+  }
+
+  /** The user deleted a note after renaming it, and the relay has it nowhere any more, so nothing is left to send. A
+   *  relay that checks renames says so itself. A snapshot from before the rename can be older than the note. */
+  private isDeletedNoteGone(roomId: string, operation: PendingCrdtOperation): boolean {
+    return operation.kind === "rename" && operation.attemptedAt !== undefined && operation.acknowledgedFor === undefined &&
+      operation.deleteAfterAck === true && this.deps.releaseRenamedNote !== undefined && this.deps.renamesAreChecked?.() === false &&
+      (this.triedAt.get(operation) ?? 0) <= (this.snapshotAt.get(roomId) ?? 0) &&
+      this.deps.isNoteGone?.(roomId, operation.oldRelativePath, operation.sourceIdentity) === true;
   }
 
   /** The plugin renamed a new note, and nothing tells any more whether that got through or which note has the old name.
@@ -786,7 +858,7 @@ export class CrdtOperationJournal {
       // Under the name that an earlier attempt asked for, it is that attempt which got through.
       const movedByTeammate = destination !== undefined && !(operation.attemptedAt && samePath(destination, operation.relativePath));
       const legacyDeleteAtDestination = operation.kind === "rename" && this.canDeleteAtLegacyDestination(roomId, operation);
-      if (!legacyDeleteAtDestination && (movedByTeammate || gone || (releasable && this.isGivenUp(room, operation)) ||
+      if (!legacyDeleteAtDestination && (movedByTeammate || gone || this.isDeletedNoteGone(roomId, operation) || (releasable && this.isGivenUp(room, operation)) ||
           (releasable && this.deps.isNoteReplaced?.(roomId, operation.oldRelativePath, operation.relativePath)))) {
         if (!await this.releaseRename(roomId, operations, operation)) hold(operation);
         continue;
@@ -818,6 +890,7 @@ export class CrdtOperationJournal {
           await this.persist();
           continue;
         }
+        this.triedAt.set(operation, performance.now());
         // A delete that follows finds the note by the operation, wherever it is.
         const resent = !firstAttempt && !operation.deleteAfterAck && this.deps.releaseRenamedNote !== undefined;
         const isFileAway = (path = operation.relativePath) => operation.deleteAfterAck === true || hasLineageFollower(operations, operation.operationId, path);
@@ -901,6 +974,9 @@ export class CrdtOperationJournal {
         // attempt can be old news, unless the last snapshot had no note under that name.
         const next = operations.find((candidate) => candidate !== operation && candidate.kind === "rename" && samePath(candidate.oldRelativePath, resolved.relativePath));
         if (next && (firstAttempt || this.deps.isNameShared?.(roomId, resolved.relativePath) === false)) this.followedRenames.set(next, this.connection);
+        // The last snapshot can be older than this rename, and has the note under its first name then. That would pass for
+        // a teammate's rename, and the user's next one would be dropped for it.
+        if (resolved.movedOn && this.acknowledgedOn.get(operation) === this.connection) this.uncertainNames.set(settlingKey(roomId, resolved.relativePath), performance.now());
         const completedIndex = operations.findIndex((candidate) => candidate.operationId === operation.operationId);
         if (completedIndex >= 0) operations.splice(completedIndex, 1);
         await this.persist();
@@ -942,7 +1018,8 @@ export class CrdtOperationJournal {
     if (later.some((candidate) => pathsOf(candidate).some((path) => samePath(path, follower.relativePath)))) {
       const operationId = this.createOperationId();
       const relativePath = `${resolvedPath.slice(0, resolvedPath.lastIndexOf("/") + 1)}Renaming ${operationId.slice(0, 8)}.md`;
-      moved.unshift({ operationId, kind: "rename", oldRelativePath: resolvedPath, relativePath, queuedAt: follower.queuedAt });
+      moved.unshift({ operationId, kind: "rename", oldRelativePath: resolvedPath, relativePath, queuedAt: follower.queuedAt,
+        ...(follower.sourceIdentity && { sourceIdentity: follower.sourceIdentity }) });
       follower.oldRelativePath = relativePath;
       // An edit under one of these names has waited for them, and only a snapshot picks it up.
       this.refusedNames.set(follower, undefined);
@@ -982,7 +1059,8 @@ export class CrdtOperationJournal {
     this.deps.onReplayError(roomId, operation, error);
   }
 
-  /** What the user did is queued in memory. When it cannot be saved now, it is still sent, and saved with the next change. */
+  /** What the user did is queued in memory. When it cannot be saved now, that is tried again
+   *  before the queue is sent. */
   private async persistOrRetry(roomId: string): Promise<boolean> {
     try {
       await this.persist();

@@ -136,11 +136,14 @@ describe("scoped local folder collision discovery", () => {
     const second = { path: "Room/secret", children: [] };
     const root = { path: "", children: [{ path: "Room", children: [first, second] }] };
     const renameFile = vi.fn(async (folder: typeof first, path: string) => { folder.path = path; });
-    const vault = { getRoot: () => root, getAbstractFileByPath: (path: string) => path === "Room/secret" ? second : null };
+    const vault = { getRoot: () => root, getAbstractFileByPath: (path: string) => [first, second].find(folder => folder.path === path) ?? null };
     const adapter = new ObsidianVaultAdapter({ app: { vault, fileManager: { renameFile } } } as unknown as Plugin);
     expect(adapter.pathCollisions("Room")).toEqual([{ key: "secret", paths: ["Secret", "secret"] }]);
-    await adapter.renameExact("Room/secret", "Room/other-secret");
+    const restore = await adapter.renameExact("Room/secret", "Room/other-secret");
     expect(renameFile).toHaveBeenCalledWith(second, "Room/other-secret");
+    expect(first.path).toBe("Room/Secret");
+    await restore();
+    expect(second.path).toBe("Room/secret");
     expect(first.path).toBe("Room/Secret");
   });
 });

@@ -983,9 +983,23 @@ describe("ordinary Markdown deletes", () => {
     const room: MountedRoomState = { roomId: "room", mountPath: "Shared", crdtEnabled, files: {
       "Note.md": { serverVersion: 4, serverSha256: "sha", localSha256: "sha", dirty: false, localDeleted: true }
     } };
-    return { engine, room, remove };
+    return { engine, room, remove, api };
   }
   const conflict = () => Object.assign(new Error("changed"), { code: "VERSION_CONFLICT" });
+
+  it("holds a history delete when the relay advertises content checks only for the original guard", async () => {
+    const { room, remove, api } = preIdentityDelete(true, conflict(), "ok");
+    const hash = await VaultSyncEngine.sha256("last seen");
+    room.files["Note.md"]!.serverSha256 = hash;
+    const engine = new VaultSyncEngine(new FakeVaultAdapter(), api, undefined, {
+      guardedDeletes: () => true,
+      guardedCrdtContentDeletes: () => true
+    });
+
+    await expect(engine.pushLocalDelete(room, "Note.md")).rejects.toMatchObject({ code: "DELETE_NEEDS_RELAY_UPGRADE" });
+    expect(remove.mock.calls).toEqual([["room", "Note.md", 4, { identity: undefined, expectedHashes: [hash] }]]);
+    expect(room.files["Note.md"]).toMatchObject({ localDeleted: true });
+  });
 
   it.each([true, undefined])("falls back to the relay's history check when live edits moved a pre-identity note on (live: %s)", async (crdtEnabled) => {
     const { engine, room, remove } = preIdentityDelete(crdtEnabled, conflict(), "ok");

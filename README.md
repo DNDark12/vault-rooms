@@ -180,10 +180,18 @@ conflict copy.
 When both the plugin and relay support this check, deleting a live note checks for edits the relay accepted before
 your device saw them. The note stays shared if its current text is new to your device. Upgrade an older relay before
 deleting an empty live note for everyone.
+If an older relay cannot verify a delete against both the note's history and live text, the delete stays queued
+until the relay is upgraded.
+
+If you renamed a live note, lost the connection before the relay answered and then deleted the note, a relay up to
+version 0.3.0 may be unable to prove which note the delete is for. The delete waits, with a notice, until the relay can
+confirm the note or report its deletion by identity. While it waits, a teammate's new note with the same name can stay
+out of this device's vault.
 
 **While Obsidian is closed.** Files that you put into a room's folder are shared at the next start. Files that you
 delete are downloaded again, with a notice. A file with different content can reuse a name that the room already
-deleted. To delete a file for everyone, delete it in Obsidian.
+deleted. When supported by the relay, the comparison uses the revision deleted on the relay even if this device
+missed the last edit. To delete a file for everyone, delete it in Obsidian.
 
 **When you may only view a room, or a folder in it, from now on**, edits that were not shared yet are kept as conflict
 copies, and the files take the room's text. After a rename that you are not allowed to make, for example because you may
@@ -290,8 +298,10 @@ Vault Rooms never grants permission to run someone else's plugin code.
   video, Office documents, anything unlisted) syncs as binary. File and storage limits count real bytes. The bytes
   travel as they are when both the plugin and the relay support that, and as base64, which adds about 33% in
   transit, with an older one. A device predating this widening never sees a file outside the old whitelist at all.
-- A file added while Obsidian is closed, under the name of a file that was deleted from the room, is not shared until you
-  save it again in Obsidian.
+- A file added while Obsidian was closed can be shared on startup under a name the room deleted if its content differs
+  from the deleted revision. When the delete first arrives at startup, the plugin uses the file creation time to recognize
+  a replacement and the relay's deleted revision hash to compare it. Edits to the original file, or changes without
+  enough information to identify a replacement, may be kept in a local conflict copy.
 - A new version of a binary file is written over the old one, after a check that nothing changed it. A save by another
   program in the instant between that check and the write is overwritten; Obsidian offers no way to rule it out.
 - File identity uses Unicode NFC and case-insensitive keys on every platform; original spelling is retained.

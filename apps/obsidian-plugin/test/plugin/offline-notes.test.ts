@@ -2,8 +2,185 @@
 import { expect, it, vi } from "vitest";
 vi.mock("obsidian", () => import("./obsidian.js"));
 vi.mock("../../src/serverManager.js", () => ({ EmbeddedRelayServer: class { getStatus() { return { running: false }; } async stop() {} } }));
-import { disk, notices } from "./obsidian.js";
-import { liveText, post, settle, shared, times, until, type World } from "./world.js";
+import { disk, notices, TFile } from "./obsidian.js";
+import { heldFile, liveText, openLive, post, settle, shared, times, until, type World } from "./world.js";
+
+it("does not forget a relay deletion when an identical local-only copy is removed", { timeout: 60_000 }, async () => {
+  const { w, a, b } = await shared({ "n.md": "old\n", "keep.md": "keep\n" });
+  await a.remove("n.md");
+  await until(() => Boolean(b.room.files["n.md"]?.deletedSha256) && !b.texts()["n.md"], "B to apply A's delete");
+  const deletedSha256 = b.room.files["n.md"]!.deletedSha256;
+  await b.stop();
+  await b.write("n.md", "old\n");
+  await b.start();
+  await settle(1_500);
+  expect((await w.relayTexts())["n.md"]).toBeUndefined();
+  await b.remove("n.md");
+  await settle(500);
+  expect.soft(b.room.files["n.md"]?.deletedSha256).toBe(deletedSha256);
+  await b.stop();
+  await b.write("n.md", "old\n");
+  await b.start();
+  await settle(3_000);
+  expect(b.texts()["n.md"]).toBe("old\n");
+  expect((await w.relayTexts())["n.md"]).toBeUndefined();
+});
+
+it.each(["replacement", "whole-file replacement", "byte-identical", "in-place edit", "unchanged"] as const)(
+  "reconciles an offline relay deletion with a local %s before receiving the delete",
+  { timeout: 60_000 },
+  async (kind) => {
+    const live = kind !== "whole-file replacement";
+    const { w, a, b } = await shared({ "n.md": "old\n", "keep.md": "keep\n" }, { crdtEnabled: live });
+    await b.stop();
+    const final = "old\nteammate\n";
+    if (live) a.type(await openLive(a, "n.md"), 4, "teammate\n");
+    else await a.write("n.md", final);
+    await until(async () => (await w.relayTexts())["n.md"] === final, "the relay to save the final edit");
+    await a.remove("n.md");
+    await until(async () => (await w.relayTexts())["n.md"] === undefined, "the relay to delete the original");
+    const newText = "local text\n";
+    if (kind === "replacement" || kind === "whole-file replacement" || kind === "byte-identical") {
+      await b.remove("n.md");
+      await b.write("n.md", kind === "byte-identical" ? final : newText);
+    } else if (kind === "in-place edit") {
+      await b.write("n.md", newText);
+    }
+    await b.start();
+    if (kind === "replacement" || kind === "whole-file replacement") {
+      await until(async () => (await w.relayTexts())["n.md"] === newText, "the new file to sync under the deleted name", 6_000);
+      expect(b.texts()["n.md"]).toBe(newText);
+    } else {
+      await settle(2_500);
+      expect((await w.relayTexts())["n.md"]).toBeUndefined();
+      expect(b.texts()["n.md"]).toBe(kind === "byte-identical" ? final : undefined);
+      const copies = Object.entries(b.texts()).filter(([path]) => path.includes("conflict")).map(([, text]) => text);
+      expect(copies).toEqual(kind === "in-place edit" ? [newText] : []);
+    }
+  }
+);
+
+it.each([true, false])("does not republish a replacement that a previous startup matched to a live note (CRDT: %s)", { timeout: 60_000 }, async (crdtEnabled) => {
+  const { w, a, b } = await shared({ "n.md": "old\n", "keep.md": "keep\n" }, { crdtEnabled });
+  await b.stop();
+  await b.remove("n.md");
+  await b.write("n.md", "old\n");
+  const replacement = b.vault.getAbstractFileByPath(b.path("n.md"));
+  const creationTime = replacement instanceof TFile ? replacement.stat.ctime : undefined;
+  await b.start();
+  expect(creationTime).toBeDefined();
+  await until(() => b.room.files["n.md"]?.localFileCreatedAt === creationTime, "B to establish the current disk baseline at startup", 4_000);
+  await b.stop();
+  if (crdtEnabled) a.type(await openLive(a, "n.md"), 4, "last edit\n");
+  else await a.write("n.md", "old\nlast edit\n");
+  await until(async () => (await w.relayTexts())["n.md"] === "old\nlast edit\n", "the relay to save the last edit");
+  await a.remove("n.md");
+  await until(async () => !("n.md" in await w.relayTexts()), "the relay to delete the live note");
+  await b.start();
+  await settle(3_000);
+  expect((await w.relayTexts())["n.md"]).toBeUndefined();
+  expect(b.texts()["n.md"]).toBeUndefined();
+});
+
+it("shares a different replacement when the last live edit and delete happened while disconnected", { timeout: 60_000 }, async () => {
+  const { w, a, b } = await shared({ "n.md": "old\n", "keep.md": "keep\n" });
+  const tab = await openLive(a, "n.md");
+  b.offline();
+  await until(() => b.plugin.syncState !== "connected", "B to disconnect");
+  a.type(tab, 4, "last live update\n");
+  await until(async () => (await w.relayTexts())["n.md"] === "old\nlast live update\n", "the relay to save the last text");
+  await a.remove("n.md");
+  await until(async () => !("n.md" in await w.relayTexts()), "the relay to delete the note");
+  b.online();
+  await until(() => b.room.files["n.md"]?.serverSha256 === null && !("n.md" in b.texts()), "B to apply the snapshot delete");
+  await b.stop();
+  await b.write("n.md", "old\n");
+  await b.start();
+  await until(async () => (await w.relayTexts())["n.md"] === "old\n", "the different replacement to sync", 7_000);
+});
+
+it("keeps a byte-identical recreation local after this device deleted the note", { timeout: 60_000 }, async () => {
+  const { w, a, b } = await shared({ "n.md": "old\n", "keep.md": "keep\n" });
+  await b.remove("n.md");
+  await until(async () => !("n.md" in await w.relayTexts()) && !("n.md" in a.texts()), "the delete to reach A and the relay");
+  await b.stop();
+  await b.write("n.md", "old\n");
+  await b.start();
+  await settle(4_000);
+  expect(b.texts()["n.md"]).toBe("old\n");
+  expect(await w.relayTexts()).toEqual({ "keep.md": "keep\n" });
+});
+
+it("keeps a byte-identical recreation local after deleting a note whose rename was still queued", { timeout: 60_000 }, async () => {
+  const { w, a, b } = await shared({ "n.md": "old\n", "keep.md": "keep\n" });
+  const original = w.relay.testRepo.getFile(w.roomId, "n.md");
+  const socket = b.plugin.syncSocket;
+  const receive = socket.handleMessage.bind(socket);
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  let held = false;
+  socket.handleMessage = async (raw: string) => {
+    if (!held && JSON.parse(raw).type === "crdt_renamed") { held = true; await waiting; }
+    return receive(raw);
+  };
+  try {
+    await b.rename("n.md", "m.md");
+    await until(() => held && w.relay.testRepo.getFile(w.roomId, "m.md")?.id === original.id, "the relay to rename the note before B gets the reply");
+    await b.remove("m.md");
+    await until(() => b.room.pendingCrdtOperations?.some(op => op.deleteAfterAck) === true, "the delete to follow the rename");
+  } finally {
+    release();
+  }
+  await until(async () => {
+    const file = w.relay.testRepo.getFile(w.roomId, "m.md");
+    return file?.id === original.id && Boolean(file.deleted_at) && !("m.md" in a.texts()) && !b.room.pendingCrdtOperations?.length;
+  }, "the journal rename and delete to settle");
+  await b.stop();
+  await b.write("m.md", "old\n");
+  await b.start();
+  await settle(4_000);
+  expect(b.texts()["m.md"]).toBe("old\n");
+  expect(await w.relayTexts()).toEqual({ "keep.md": "keep\n" });
+});
+
+it.each([false, true])("compares new files with the final deleted live text (new empty file: %s)", { timeout: 60_000 }, async (isNew) => {
+  const { w, a, b } = await shared({ "n.md": "", "keep.md": "keep\n" });
+  await openLive(b, "n.md");
+  const tab = await openLive(a, "n.md");
+  const lastText = "A appended before delete\n";
+  a.type(tab, 0, lastText);
+  await until(async () => b.texts()["n.md"] === lastText && (await w.relayTexts())["n.md"] === lastText, "both saved notes to contain the last edit", 8_000);
+  await a.remove("n.md");
+  await until(() => b.room.files["n.md"]?.serverSha256 === null, "B to track the deleted note");
+  await b.stop();
+  await b.write("n.md", isNew ? "" : lastText);
+  await b.start();
+  if (isNew) await until(async () => (await w.relayTexts())["n.md"] === "", "the genuinely different empty file to sync", 6_000);
+  else await settle(3_000);
+  expect(await w.relayTexts()).toEqual({ "keep.md": "keep\n", ...(isNew && { "n.md": "" }) });
+});
+
+it("shares the other new files and retries a replacement held during the startup scan", { timeout: 60_000 }, async () => {
+  const { w, a, b } = await shared({ "n.md": "old\n", "keep.md": "keep\n" });
+  await a.remove("n.md");
+  await until(() => b.room.files["n.md"]?.serverSha256 === null, "B to track the deleted note");
+  await b.stop();
+  await b.write("n.md", "replacement\n");
+  await b.write("neighbor.md", "neighbor\n");
+  const read = b.vault.read.bind(b.vault);
+  let attempted = false;
+  let held = true;
+  b.vault.read = async (file) => {
+    if (held && file.path === b.path("n.md")) { attempted = true; throw heldFile(); }
+    return read(file);
+  };
+  await b.start();
+  await until(() => attempted, "startup to read the held replacement");
+  const neighborArrived = await until(async () => (await w.relayTexts())["neighbor.md"] === "neighbor\n", "unrelated file to sync while the replacement is held", 5_000).then(() => true, () => false);
+  held = false;
+  await until(async () => (await w.relayTexts())["n.md"] === "replacement\n", "the replacement to sync after release", 6_000);
+  expect(neighborArrived).toBe(true);
+});
 
 const pathsOnRelay = async (w: World, roomId: string): Promise<string[]> => {
   const response = await fetch(`${w.baseUrl}/api/rooms/${roomId}/files`, { headers: { authorization: `Bearer ${w.owner.deviceToken}` } });

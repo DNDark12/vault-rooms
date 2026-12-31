@@ -29,7 +29,9 @@ export class TAbstractFile {
   constructor(public path: string) {}
   get name(): string { return this.path.slice(this.path.lastIndexOf("/") + 1); }
 }
+let previousFileCreation = 0;
 export class TFile extends TAbstractFile {
+  readonly stat = { ctime: previousFileCreation = Math.max(Date.now(), previousFileCreation + 1) };
   data: Uint8Array = new Uint8Array();
   get extension(): string { const n = this.name; return n.includes(".") ? n.split(".").pop()! : ""; }
 }
@@ -176,8 +178,10 @@ export class Vault extends Events {
         const twin = child instanceof TFolder ? new TFolder(child.path) : new TFile(child.path);
         twin.parent = to;
         to.children.push(twin);
-        if (child instanceof TFile) (twin as TFile).data = child.data.slice();
-        else add(child as TFolder, twin as TFolder);
+        if (child instanceof TFile) {
+          (twin as TFile).data = child.data.slice();
+          (twin as TFile).stat.ctime = child.stat.ctime;
+        } else add(child as TFolder, twin as TFolder);
       }
     };
     add(this.root, copy.root);

@@ -158,11 +158,21 @@ export class ObsidianVaultAdapter implements VaultAdapter {
     }
   }
 
-  async renameExact(oldPath: string, newPath: string): Promise<void> {
-    const existing = this.app.vault.getAbstractFileByPath(normalizePath(oldPath));
+  async renameExact(oldPath: string, newPath: string): Promise<() => Promise<void>> {
+    const original = normalizePath(oldPath);
+    const existing = this.app.vault.getAbstractFileByPath(original);
     if (!existing) throw new Error(`Exact local path not found: ${oldPath}`);
     if (this.resolvePath(normalizePath(newPath))) throw new Error(`Destination already exists: ${newPath}`);
-    await this.app.fileManager.renameFile(existing, await this.ensureFolder(normalizePath(newPath)));
+    const destination = await this.ensureFolder(normalizePath(newPath));
+    await this.app.fileManager.renameFile(existing, destination);
+    return async () => {
+      const vault = this.app.vault;
+      if (vault.getAbstractFileByPath(destination) !== existing || vault.getAbstractFileByPath(original)) {
+        throw new Error(`The local paths changed while restoring "${original}".`);
+      }
+      // Undoing a repair must allow the original exact spelling beside its alias.
+      await this.app.fileManager.renameFile(existing, original);
+    };
   }
 
   pathCollisions(prefix: string): Array<{ key: string; paths: string[] }> {
@@ -206,6 +216,12 @@ export class ObsidianVaultAdapter implements VaultAdapter {
 
   async exists(path: string): Promise<boolean> {
     return this.resolvePath(normalizePath(path)) !== null;
+  }
+
+  fileCreationTime(path: string): number | undefined {
+    const file = this.app.vault.getAbstractFileByPath(normalizePath(path));
+    const time = file && isFile(file) ? file.stat?.ctime : undefined;
+    return time && Number.isFinite(time) && time > 0 ? time : undefined;
   }
 
   async list(prefix: string): Promise<string[]> {

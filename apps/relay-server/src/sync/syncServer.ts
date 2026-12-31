@@ -173,6 +173,7 @@ function helloOkCapabilities(maxFileBytes: number) {
     guardedJournalDeletes: true,
     guardedMarkdownDeletes: true,
     guardedCrdtContentDeletes: true,
+    guardedCrdtHistoryDeletes: true,
     guardedRenames: true,
     rawBinarySyncV1: true,
     maxFileBytes
@@ -517,12 +518,15 @@ async function handleMessage(
       // Evict it immediately: harmless no-op for a file that never had a CRDT document, and closes
       // the loop on "destructive cleanup" covering in-memory state, not just durable rows.
       const beforeDelete = repo.getFile(room.id, relativePath);
+      const canRead = hasRoomPermission({ repo, principal: connection.principal, room, permission: "file:read", relativePath });
       const result = await options.contentWriteService.deleteFile({
         roomId: room.id,
         relativePath,
         baseVersion: message.baseVersion,
         legacyDelete: true,
-        actorUserId: connection.principal.userId
+        liveSha256: options.crdtDocManager.documentSha256.bind(options.crdtDocManager),
+        actorUserId: connection.principal.userId,
+        revealServerContent: canRead
       });
       if (beforeDelete) {
         options.crdtDocManager.evictDocument(beforeDelete.id, beforeDelete.crdt_epoch);
@@ -535,7 +539,8 @@ async function handleMessage(
         requestId: message.requestId,
         roomId: room.id,
         relativePath,
-        version: result.version
+        version: result.version,
+        ...(canRead && result.deletedSha256 && { deletedSha256: result.deletedSha256 })
       });
       const fileDeleteAclRules = repo.listAclRulesForRoom(room.id);
       registry.broadcastToRoom(
@@ -545,6 +550,7 @@ async function handleMessage(
           roomId: room.id,
           relativePath,
           version: result.version,
+          ...(result.deletedSha256 && { deletedSha256: result.deletedSha256 }),
           deletedBy: { userId: connection.principal.userId, displayName: connection.principal.userDisplayName },
           deletedAt: new Date().toISOString()
         },

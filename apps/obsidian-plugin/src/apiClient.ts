@@ -2,7 +2,7 @@ import { requestUrl, type RequestUrlParam } from "obsidian";
 import type { FileIdentity, ListFilesResponse, SecurityUpgradeInfo } from "@vault-rooms/protocol";
 import type { RawBinaryCapability } from "./rawBinaryCapability.js";
 import { pinnedRawRequest, pinnedRequest, type PinnedServerInfo } from "./pinnedTransport.js";
-import type { RawBinaryFileApi, RelayFileApi, RemoteFileContent } from "./syncClient.js";
+import type { FileDeleteGuard, RawBinaryFileApi, RelayFileApi, RemoteFileContent } from "./syncClient.js";
 
 export type RoomSummary = {
   id: string;
@@ -552,18 +552,18 @@ export class RelayApiClient implements RelayFileApi {
   }
 
   /** Keep the version inside the guard so legacy relays cannot silently ignore the precondition. */
-  async deleteJournalFile(roomId: string, relativePath: string, baseVersion: number, operationId?: string, expectedHashes?: readonly string[]): Promise<void> {
-    await this.request(`/api/rooms/${roomId}/files/delete`, {
+  async deleteJournalFile(roomId: string, relativePath: string, baseVersion: number, operationId?: string, expectedHashes?: readonly string[]): ReturnType<RelayFileApi["deleteFile"]> {
+    return this.request(`/api/rooms/${roomId}/files/delete`, {
       method: "POST",
       body: { relativePath, guard: { baseVersion, operationId, expectedHashes } }
     });
   }
 
-  async deleteFile(roomId: string, relativePath: string, baseVersion: number, guard?: { identity?: FileIdentity; expectedHashes?: readonly string[] }): Promise<{ ok: true; relativePath: string; version: number }> {
+  async deleteFile(roomId: string, relativePath: string, baseVersion: number, guard?: FileDeleteGuard): ReturnType<RelayFileApi["deleteFile"]> {
     return this.request(`/api/rooms/${roomId}/files/delete`, {
       method: "POST",
       // A relay that predates guarded deletes rejects the missing top-level version.
-      body: guard ? { relativePath, guard: { baseVersion, ...guard } } : { relativePath, baseVersion }
+      body: guard && !guard.byHistory ? { relativePath, guard: { baseVersion, ...guard } } : { relativePath, baseVersion, expectedHashes: guard?.expectedHashes }
     });
   }
 

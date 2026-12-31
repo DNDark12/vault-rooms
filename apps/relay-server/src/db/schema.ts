@@ -131,6 +131,7 @@ export type FileRow = {
   content_type: ContentType;
   version: number;
   sha256: string | null;
+  deleted_sha256?: string | null;
   size_bytes: number | null;
   deleted_at: string | null;
   updated_by_user_id: string | null;

@@ -1,12 +1,156 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
-import { Transaction } from "@codemirror/state";
+import { EditorState, Transaction, type Extension } from "@codemirror/state";
 vi.mock("obsidian", () => import("./obsidian.js"));
 vi.mock("../../src/serverManager.js", () => ({ EmbeddedRelayServer: class { getStatus() { return { running: false }; } async stop() {} } }));
 import { everywhere, openLive, settle, shared, times, until } from "./world.js";
+import { MarkdownView } from "./obsidian.js";
 
 const T = { timeout: 90_000 };
 const same = (texts: Record<string, string>) => [texts, texts, texts];
+
+it("attaches and keeps typing when a reused tab loads its note by replacing editor state", T, async () => {
+  const { w, b } = await shared({ "shared.md": "destination\n" });
+  const source = await b.vault.create("source.md", "source\n");
+  const destination = b.vault.getAbstractFileByPath(b.path("shared.md"))! as typeof source;
+  const tab = new MarkdownView(b.app, source, "source\n");
+  b.app.workspace.views.push(tab);
+  b.app.workspace.trigger("file-open", source);
+  const manager = b.plugin.crdtSessionManager;
+  const ensure = manager.ensureSessionIfKnown.bind(manager);
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  manager.ensureSessionIfKnown = async (...args: unknown[]) => { await waiting; return ensure(...args); };
+  const view = tab.editor.cm;
+  try {
+    tab.file = destination;
+    b.app.workspace.trigger("file-open", destination);
+    view.setState(EditorState.create({ doc: "destination\n", extensions: b.app.editorExtensions as Extension[] }));
+    view.dispatch({ changes: { from: 12, insert: "draft\n" }, annotations: Transaction.userEvent.of("input.type") });
+    b.app.workspace.trigger("layout-change");
+  } finally {
+    release();
+  }
+  await until(() => b.plugin.crdtEditorController.isAttached(view), "the replaced editor state to attach", 4_000);
+  expect(tab.text()).toBe("destination\ndraft\n");
+  await until(async () => (await w.relayTexts())["shared.md"] === "destination\ndraft\n", "the new draft to reach the relay");
+});
+
+it("reattaches a reset live tab without pushing its older opening text to the relay", T, async () => {
+  const { w, a, b } = await shared({ "shared.md": "base\n" });
+  const tabA = await openLive(a, "shared.md");
+  const tabB = await openLive(b, "shared.md");
+  a.type(tabA, 5, "teammate\n");
+  await until(() => tabB.text() === "base\nteammate\n", "the teammate's text to reach the tab");
+  b.type(tabB, tabB.text().length, "before reset\n");
+  await until(async () => (await w.relayTexts())["shared.md"] === "base\nteammate\nbefore reset\n", "B's edit before reset to reach the relay");
+  const view = tabB.editor.cm;
+  view.setState(EditorState.create({ doc: "base\n", extensions: b.app.editorExtensions as Extension[] }));
+  await until(() => tabB.text() === "base\nteammate\nbefore reset\n", "the reset tab to reflect current shared text", 4_000);
+  const { runScopeHandlers } = await import("@codemirror/view");
+  const platform = /Mac/.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true };
+  expect(runScopeHandlers(view, new KeyboardEvent("keydown", { key: "z", code: "KeyZ", ...platform }), "editor")).toBe(true);
+  expect(tabB.text()).toBe("base\nteammate\n");
+  b.type(tabB, tabB.text().length, "from B\n");
+  await until(async () => (await w.relayTexts())["shared.md"] === "base\nteammate\nfrom B\n", "B's next edit to reach the relay");
+});
+
+it.each([false, true])("keeps typing after a same-tab switch that leaves equal editor text in place (autosave: %s)", T, async (autosave) => {
+  const { w, b } = await shared({ "shared.md": "template\n" });
+  const original = await b.vault.create("original.md", "template\n");
+  const destination = b.vault.getAbstractFileByPath(b.path("shared.md"))! as typeof original;
+  const tab = new MarkdownView(b.app, original, "template\n");
+  b.app.workspace.views.push(tab);
+  b.app.workspace.trigger("file-open", original);
+  const view = tab.editor.cm;
+  view.dispatch({ changes: { from: 9, insert: "x" }, annotations: Transaction.userEvent.of("input.type") });
+  view.dispatch({ changes: { from: 9, to: 10 }, annotations: Transaction.userEvent.of("delete.backward") });
+  await tab.save();
+
+  const manager = b.plugin.crdtSessionManager;
+  const ensure = manager.ensureSessionIfKnown.bind(manager);
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  manager.ensureSessionIfKnown = async (...args: unknown[]) => { await waiting; return ensure(...args); };
+  try {
+    tab.file = destination;
+    b.app.workspace.trigger("file-open", destination);
+    view.dispatch({ selection: { anchor: 9 } });
+    view.dispatch({ changes: { from: 9, insert: "new draft\n" }, annotations: Transaction.userEvent.of("input.type") });
+    if (autosave) {
+      await tab.save();
+      await until(async () => (await w.relayTexts())["shared.md"] === "template\nnew draft\n", "the autosave to reach the relay before attachment");
+    }
+  } finally {
+    release();
+  }
+  await until(() => b.plugin.crdtEditorController.isAttached(view), "the destination to attach");
+  expect(tab.text()).toBe("template\nnew draft\n");
+  await until(async () => (await w.relayTexts())["shared.md"] === "template\nnew draft\n", "the draft to reach the relay");
+  if (autosave) {
+    const { runScopeHandlers } = await import("@codemirror/view");
+    const platform = /Mac/.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true };
+    expect(runScopeHandlers(view, new KeyboardEvent("keydown", { key: "z", code: "KeyZ", ...platform }), "editor")).toBe(true);
+    expect(tab.text()).toBe("template\n");
+  }
+});
+
+it("keeps a teammate's edit when the same tab finishes loading an older disk revision", T, async () => {
+  const { w, a, b } = await shared({ "shared.md": "template\n" });
+  const original = await b.vault.create("original.md", "another note\n");
+  const destination = b.vault.getAbstractFileByPath(b.path("shared.md"))! as typeof original;
+  const tab = new MarkdownView(b.app, original, "another note\n");
+  b.app.workspace.views.push(tab);
+  b.app.workspace.trigger("file-open", original);
+  const view = tab.editor.cm;
+  const manager = b.plugin.crdtSessionManager;
+  const ensure = manager.ensureSessionIfKnown.bind(manager);
+  let opened = false;
+  manager.ensureSessionIfKnown = async (...args: unknown[]) => {
+    const session = await ensure(...args);
+    opened = true;
+    return session;
+  };
+
+  const loaded = b.texts()["shared.md"]!;
+  tab.file = destination;
+  b.app.workspace.trigger("file-open", destination);
+  await until(() => opened, "the destination session to open before the host load completes");
+  const teammate = await openLive(a, "shared.md");
+  a.type(teammate, loaded.length, "teammate\n");
+  await until(async () => (await w.relayTexts())["shared.md"] === "template\nteammate\n", "the relay to accept the teammate's edit");
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: loaded }, annotations: Transaction.addToHistory.of(false) });
+
+  await until(() => b.plugin.crdtEditorController.isAttached(view), "the destination to attach");
+  await settle(2_500);
+  expect(tab.text()).toBe("template\nteammate\n");
+  expect(await w.relayTexts()).toEqual({ "shared.md": "template\nteammate\n" });
+});
+
+it("keeps a private draft out of a shared note while the same tab changes files", T, async () => {
+  const { w, b } = await shared({ "shared.md": "template\n" });
+  const privateFile = await b.vault.create("private.md", "template\n");
+  const sharedFile = b.vault.getAbstractFileByPath(b.path("shared.md"))!;
+  const tab = new MarkdownView(b.app, privateFile, "template\n");
+  b.app.workspace.views.push(tab);
+  b.app.workspace.trigger("file-open", privateFile);
+  tab.editor.cm.dispatch({
+    changes: { from: tab.text().length, insert: "private draft\n" },
+    annotations: Transaction.userEvent.of("input.type")
+  });
+  await tab.save();
+  // Obsidian can report the destination file before it replaces the editor's document.
+  tab.file = sharedFile as typeof privateFile;
+  b.app.workspace.trigger("file-open", sharedFile);
+  await settle(300);
+  expect(tab.text()).toBe("template\nprivate draft\n");
+  tab.editor.cm.dispatch({ changes: { from: 0, to: tab.text().length, insert: "template\n" } });
+  await until(() => b.plugin.crdtEditorController.isAttached(tab.editor.cm), "the shared tab to attach");
+  expect.soft(tab.text()).toBe("template\n");
+  await settle(2_500);
+  expect(await everywhere(w)).toEqual(same({ "shared.md": "template\n" }));
+  expect(b.vault.text("private.md")).toBe("template\nprivate draft\n");
+});
 
 it("follows a note that is renamed there and back after a restart, with its tab open", T, async () => {
   const { w, b } = await shared({ "n.md": "one\n" });
@@ -123,4 +267,29 @@ it.each([
   expect(runScopeHandlers(view, new KeyboardEvent("keydown", { key: "z", code: "KeyZ", ...platform }), "editor")).toBe(true);
   expect(tabB.text()).toBe("base\nA stays\n");
   await until(async () => (await w.relayTexts())["undo.md"] === "base\nA stays\n", "only B's undo to reach the relay");
+});
+
+it.each(["n.md", "x.md"])("renames a note again after the relay never got its first rename, now to %s", T, async (last) => {
+  const { w, b } = await shared({ "n.md": "one\n", "k.md": "k\n" });
+  // The connection is lost with the request on its way.
+  const socket = (b.plugin.syncSocket as any).socket;
+  const send = socket.send.bind(socket);
+  let dropped = false;
+  socket.send = (data: unknown, ...rest: unknown[]) => {
+    if (typeof data === "string" && data.includes('"crdt_rename"')) dropped = true;
+    else send(data, ...rest);
+  };
+  await b.rename("n.md", "m.md");
+  await until(() => dropped, "B to send the rename");
+  b.offline(); await settle(100);
+  await b.rename("m.md", last); await settle(400);
+  b.online();
+  const wanted = { "k.md": "k\n", [last]: "one\n" };
+  await until(async () => (await everywhere(w)).every((texts) => texts[last] === "one\n" && Object.keys(texts).length === 2), "the last name to reach everyone");
+  await settle(1_000);
+  expect(await everywhere(w)).toEqual(same(wanted));
+  // It is still the shared note, so edits go on arriving.
+  b.writeNow(last, "one\ntwo\n");
+  await until(async () => (await everywhere(w)).every((texts) => texts[last] === "one\ntwo\n"), "a later edit to reach everyone");
+  expect(Object.keys(await w.relayTexts()).sort()).toEqual(Object.keys(wanted).sort());
 });

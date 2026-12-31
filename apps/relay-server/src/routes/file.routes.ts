@@ -183,6 +183,7 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
       }).map(file => ({
         relativePath: file.relative_path, kind: file.kind, version: file.version, sha256: file.sha256,
         deleted: Boolean(file.deleted_at),
+        ...(file.deleted_at && file.deleted_sha256 && { deletedSha256: file.deleted_sha256 }),
         ...(file.path_collision ? { pathCollision: true, fileId: file.id } : {}),
         ...(room.crdt_enabled && isCrdtEligiblePath(file.relative_path)
           ? { crdtEpoch: file.crdt_epoch, fileIdentity: { fileId: file.id, epoch: file.crdt_epoch } }
@@ -434,13 +435,14 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
     const body = request.body as Partial<{
       relativePath: string;
       baseVersion: number;
+      expectedHashes?: string[];
       guard: { baseVersion: number; operationId?: string; identity?: FileIdentity; expectedHashes?: string[] };
     }>;
     // Guarded requests omit the top-level version so older relays reject them safely.
     const baseVersion = body.guard === undefined ? body.baseVersion : body.guard?.baseVersion;
     const operationId = body.guard?.operationId;
     const identity = body.guard?.identity;
-    const expectedHashes = body.guard?.expectedHashes;
+    const expectedHashes = body.guard === undefined ? body.expectedHashes : body.guard?.expectedHashes;
     if (!body.relativePath || typeof baseVersion !== "number" ||
         (expectedHashes !== undefined && (!Array.isArray(expectedHashes) || expectedHashes.length < 1 || expectedHashes.length > 16 ||
           expectedHashes.some((hash) => typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash)))) ||
@@ -458,6 +460,7 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
     // the WS file_delete branch (Phase 4 left this REST route as a known memory-hygiene gap,
     // harmless but noted, closed here in Phase 6). Inert for a file that never had a CRDT document.
     const beforeDelete = repo.getFile(room.id, relativePath);
+    const canRead = hasRoomPermission({ repo, principal, room, permission: "file:read", relativePath });
     const result = await options.contentWriteService.deleteFile({
       roomId: room.id,
       relativePath,
@@ -467,7 +470,8 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
       legacyDelete: body.guard === undefined,
       expectedHashes,
       liveSha256: options.crdtDocManager?.documentSha256.bind(options.crdtDocManager),
-      actorUserId: principal.userId
+      actorUserId: principal.userId,
+      revealServerContent: canRead
     });
     if (beforeDelete) {
       options.crdtDocManager?.evictDocument(beforeDelete.id, beforeDelete.crdt_epoch);
@@ -483,6 +487,7 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
         roomId: room.id,
         relativePath,
         version: result.version,
+        ...(result.deletedSha256 && { deletedSha256: result.deletedSha256 }),
         deletedBy: { userId: principal.userId, displayName: principal.userDisplayName },
         deletedAt: new Date().toISOString()
       },
@@ -493,7 +498,8 @@ export function registerFileRoutes(app: FastifyInstance, repo: RelayRepository, 
         connectionFilter: (recipient) => recipient.capabilities.extendedBinarySync || isLegacyEligiblePath(relativePath)
       }
     );
-    return result;
+    const { deletedSha256, ...ack } = result;
+    return canRead && deletedSha256 ? { ...ack, deletedSha256 } : ack;
   });
 }
 

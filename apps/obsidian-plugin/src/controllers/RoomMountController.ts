@@ -269,7 +269,8 @@ export class RoomMountController {
         const tracked = getMountedFileEntry(state, file.relativePath)?.[1];
         if (file.deleted) {
           if (tracked) {
-            await syncEngine.applyRemoteDelete(state, { relativePath: file.relativePath, version: file.version }, server.deviceName, recovering, recovering);
+            const { relativePath, version, deletedSha256 } = file;
+            await syncEngine.applyRemoteDelete(state, { relativePath, version, ...(deletedSha256 && { deletedSha256 }) }, server.deviceName, recovering, recovering);
           }
           if (recovering) completePathRecovery(state, file.relativePath);
           continue;
@@ -381,17 +382,17 @@ export class RoomMountController {
   }
 
   /** Files in the room's folder that the relay has never had. `known`: portable keys of the files it has or had. */
-  async findUnsharedFiles(state: MountedRoomState, known: ReadonlySet<string>): Promise<{ paths: string[]; blocked: number }> {
+  async findUnsharedFiles(state: MountedRoomState, known: ReadonlySet<string>, onReadError?: (path: string, error: unknown) => void): Promise<{ paths: string[]; blocked: number }> {
     // Every file is looked up in the tracking, which takes far too long in a large room without this.
     const releaseIndex = indexTrackingPaths(state);
     try {
-      return await this.searchUnsharedFiles(state, known);
+      return await this.searchUnsharedFiles(state, known, onReadError);
     } finally {
       releaseIndex();
     }
   }
 
-  private async searchUnsharedFiles(state: MountedRoomState, known: ReadonlySet<string>): Promise<{ paths: string[]; blocked: number }> {
+  private async searchUnsharedFiles(state: MountedRoomState, known: ReadonlySet<string>, onReadError?: (path: string, error: unknown) => void): Promise<{ paths: string[]; blocked: number }> {
     const localPaths = await this.deps.vaultAdapter.list(state.mountPath);
     const configDir = this.deps.app.vault.configDir.replace(/\/+$/, "");
     const pendingText = new Set(state.pendingCrdtTextPaths?.map(portablePathKey));
@@ -417,7 +418,13 @@ export class RoomMountController {
         }
         continue;
       }
-      if (await this.deps.getSyncEngine().isUnwatchedReplacement?.(state, relativePath) === false) continue;
+      try {
+        if (await this.deps.getSyncEngine().isUnwatchedReplacement?.(state, relativePath) === false) continue;
+      } catch (error) {
+        if (!onReadError) throw error;
+        onReadError(relativePath, error);
+        continue;
+      }
       paths.push(relativePath);
     }
     return { paths, blocked };

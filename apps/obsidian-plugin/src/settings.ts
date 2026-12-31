@@ -294,7 +294,12 @@ function sanitizePendingCrdtOperation(value: unknown): PendingCrdtOperation | nu
   if (value.kind === "rename") {
     const oldRelativePath = sanitizedJournalPath(value.oldRelativePath);
     const generatedName = sanitizedJournalPath(value.generatedName);
-    return oldRelativePath ? { ...common, kind: "rename", oldRelativePath, ...(generatedName && { generatedName }) } : null;
+    const identity = value.sourceIdentity;
+    const sourceIdentity = isRecord(identity) && typeof identity.fileId === "string" && identity.fileId.length > 0 &&
+      identity.fileId.length <= 200 && typeof identity.epoch === "number" && Number.isSafeInteger(identity.epoch) && identity.epoch >= 0
+      ? { fileId: identity.fileId, epoch: identity.epoch } : undefined;
+    return oldRelativePath ? { ...common, kind: "rename", oldRelativePath, ...(generatedName && { generatedName }),
+      ...(sourceIdentity && { sourceIdentity }) } : null;
   }
   return null;
 }
