@@ -138,6 +138,44 @@ describe("RoomPushCoordinator", () => {
     }
   });
 
+  it.each([
+    ["new", "Note.md"], ["edited", "Note.md"]
+  ])("deletes a Markdown note that was removed while its text was being uploaded (%s)", async (kind, name) => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const room = createRoom();
+    const path = `${room.mountPath}/${name}`;
+    const oldSha = await VaultSyncEngine.sha256("old");
+    const newSha = await VaultSyncEngine.sha256("new text");
+    if (kind === "edited") room.files[name] = { serverVersion: 1, serverSha256: oldSha, localSha256: oldSha, dirty: false };
+    let finishUpload!: () => void;
+    const write = vi.spyOn(api, "writeFile").mockImplementation(async (_room, relativePath, baseVersion) => {
+      await new Promise<void>((resolve) => { finishUpload = resolve; });
+      return { ok: true, relativePath, version: baseVersion + 1, sha256: newSha };
+    });
+    const remove = vi.spyOn(api, "deleteFile");
+    const timers: Array<() => void> = [];
+    const onError = vi.fn();
+    const coordinator = new RoomPushCoordinator({
+      room, syncEngine: new VaultSyncEngine(vault, api, undefined, { guardedDeletes: () => true, guardedCrdtContentDeletes: () => true }),
+      deviceName: "Laptop", onPersist: vi.fn(), onError, debounceMs: 50, isStillMounted: () => true,
+      schedule: (fn: () => void) => timers.push(fn), cancel: vi.fn()
+    });
+    await vault.write(path, "new text");
+    coordinator.handleLocalChange(kind === "new" ? "create" : "modify", name);
+    timers.shift()?.();
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+    await vault.delete(path);
+    coordinator.handleLocalChange("delete", name);
+    finishUpload();
+    timers.shift()?.();
+    await vi.waitFor(() => expect(remove).toHaveBeenCalledOnce());
+    const guard = (remove.mock.calls[0] as unknown[])[3] as { expectedHashes: string[] };
+    expect(guard.expectedHashes).toEqual(kind === "new" ? [newSha] : [oldSha, newSha]);
+    expect(onError).not.toHaveBeenCalled();
+    coordinator.dispose();
+  });
+
   it("reports each blocked path and reason once without mutating or pushing ambiguous tracking", () => {
     const vault = new FakeVaultAdapter();
     const api = new FakeApi();

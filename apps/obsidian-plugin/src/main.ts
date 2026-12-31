@@ -2841,7 +2841,7 @@ export default class VaultRoomsPlugin extends Plugin {
         this.relayDeleteSupport(),
         {
           hasDocument: (roomId, path, epoch) => this.crdtSessionManager?.hasDocument(roomId, path, epoch) ?? Promise.resolve(false),
-          flushUnsent: (roomId, path) => this.crdtSessionManager?.flushUnsent(roomId, path) ?? Promise.resolve(false),
+          flushUnsent: (roomId, path, onCopied) => this.crdtSessionManager?.flushUnsent(roomId, path, onCopied) ?? Promise.resolve(false),
           saveOpenTabs: (path) => this.saveOpenTabs(path),
           withLockedOpenTabs: (path, operation) => this.withLockedOpenTabs(path, operation),
           hasOpenTab: (path) => this.openTabsOf(path).length > 0,

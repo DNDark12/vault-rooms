@@ -578,7 +578,7 @@ export class RoomSyncSocket {
         const isSameConnection = this.connectionCheck();
         const arrivedAt = performance.now();
         let finished = true;
-        await this.enqueueRemoteApply(async () => {
+        await this.retryingLater(message.roomId, () => this.enqueueRemoteApply(async () => {
           const room = this.deps.getMountedRoom(message.roomId);
           if (!room) return;
           // Tracking may change hands while this waits: after an unmount or on a new connection, edits go
@@ -612,7 +612,7 @@ export class RoomSyncSocket {
           } finally {
             releaseIndex();
           }
-        });
+        }));
         if (finished) this.deps.onRoomSnapshotApplied?.(message.roomId, this.crdtOperationReceiptsSupported, message.files, arrivedAt);
         return;
       }
@@ -678,7 +678,7 @@ export class RoomSyncSocket {
       case "room_mode_changed": {
         // Mirror the new flag onto persisted/visible state immediately (see onRoomModeChanged's
         // doc comment) - independent of, and ahead of, the snapshot re-fetch below.
-        await this.deps.onRoomModeChanged?.(message.roomId, message.crdtEnabled);
+        await this.retryingLater(message.roomId, async () => this.deps.onRoomModeChanged?.(message.roomId, message.crdtEnabled));
         // Contract 1.11's live-toggle path: reuse the existing snapshot-fetch mechanism (a fresh
         // subscribe_room) rather than inventing a partial-update merge - simplest correct behavior,
         // and it's exactly what a client would send on first subscribe anyway.

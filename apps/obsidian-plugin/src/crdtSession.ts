@@ -234,6 +234,12 @@ export type CrdtSession = {
   /** Called when the file could not be read for the first handshake, which is then tried again. */
   handshakeFailed?: Set<(error: Error) => void>;
   handshakeFailures?: number;
+  /** The first try to give way to another note has made a conflict copy of the unsent text. */
+  copiedForOtherNote?: boolean;
+  /** Texts of this document that another note's text has replaced in the file, and that have no conflict copy yet. */
+  replacedTexts?: Set<string>;
+  /** What the file held when it changed too often to be replaced by another note's text. */
+  changingDiskText?: string | null;
   /** Live cursors. Bound to this session's immutable Y.Doc: when an epoch bump or recovery replaces
    *  the doc, the whole presence session is destroyed and rebuilt alongside it rather than being
    *  re-pointed, because yCollab freezes (ytext, awareness) together into one CodeMirror facet. */
@@ -831,14 +837,27 @@ export class CrdtSessionManager implements CrdtWsBridge {
 
   /** Before this document is retired because its note is gone: writes text the relay may not have to the file, where
    *  it can be kept as a copy. Text that was sent counts too, since the relay may have refused it. The editor lets go
-   *  first, or what is typed meanwhile would be lost. Returns whether there was any. */
-  async flushUnsent(roomId: string, relativePath: string): Promise<boolean> {
+   *  first, or what is typed meanwhile would be lost. Returns whether there was any. With `onCopied` the caller cannot
+   *  try again later: text whose file cannot even be read becomes a conflict copy, and every copy of it is reported. */
+  async flushUnsent(roomId: string, relativePath: string, onCopied?: () => void): Promise<boolean> {
     const session = this.sessions.get(sessionKey(roomId, relativePath));
     if (!session) return false;
     const known = session.diskText;
     if (session.boundToEditor) this.deps.onSessionRetiring?.(roomId, relativePath);
+    for (const text of session.replacedTexts ?? []) {
+      await this.deps.preserveRecoveredText?.(roomId, relativePath, text, null);
+      session.replacedTexts?.delete(text);
+    }
     if (!session.unsent && !session.sentSinceConnect) return false;
-    const diskText = await this.deps.readDiskText(roomId, relativePath);
+    let diskText: string | null;
+    try {
+      diskText = await this.deps.readDiskText(roomId, relativePath);
+    } catch (error) {
+      if (!onCopied || !this.deps.preserveRecoveredText) throw error;
+      await this.deps.preserveRecoveredText(roomId, relativePath, session.ytext.toJSON(), null);
+      onCopied();
+      return true;
+    }
     const text = session.ytext.toJSON();
     if (diskText === text) return true;
     // The file can hold an edit of its own that never reached the document.
@@ -852,6 +871,7 @@ export class CrdtSessionManager implements CrdtWsBridge {
       // Another program holds the file. Whoever asked retires the document next, and must not have to wait for that.
       if (!this.deps.preserveRecoveredText) throw error;
       await this.deps.preserveRecoveredText(roomId, relativePath, text, null);
+      onCopied?.();
     }
     return true;
   }
@@ -2504,7 +2524,11 @@ export class CrdtSessionManager implements CrdtWsBridge {
           const isStillEmpty = isEmpty && !session.unidentifiedCache && (session.createdHere === true || (!this.doubtedKeys.has(key) && identity !== undefined &&
             this.snapshotNames.get(session.roomId)?.byIdentity.get(identityKey(identity)) === key));
           if (!isStillEmpty && !(isEmpty && session.ytext.length === 0) && !sharesHistory(session.doc, relayUpdate)) {
-            await this.leaveForeignNote(session, relayUpdate);
+            try {
+              await this.leaveForeignNote(session, relayUpdate);
+            } catch (error) {
+              this.retryHandshake(session, error instanceof Error ? error : new Error(String(error)));
+            }
             return;
           }
           session.unproven = false;
@@ -2732,10 +2756,24 @@ export class CrdtSessionManager implements CrdtWsBridge {
       preserved.add(text);
       return true;
     };
+    if (session.changingDiskText !== undefined) {
+      // Some program writes the file again and again. Copies are made once it has stopped, not of every version.
+      const diskText = await this.deps.readDiskText(roomId, relativePath);
+      const isStill = diskText === session.changingDiskText;
+      session.changingDiskText = isStill ? undefined : diskText;
+      if (!isStill) throw new Error("The file still changes while another note takes its place.");
+    }
+    let lastDiskText: string | null = null;
     for (let attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt++) {
       const revision = session.revision;
-      if (session.unsent && !await preserve(session.ytext.toJSON())) return;
-      const diskText = await this.deps.readDiskText(roomId, relativePath);
+      const unsentText = session.unsent ? session.ytext.toJSON() : replacement;
+      if (unsentText !== replacement && !this.deps.preserveRecoveredText) return;
+      if (unsentText !== replacement && !session.copiedForOtherNote) {
+        // The room can go away while the file is held, so the first try makes a copy at once.
+        await preserve(unsentText);
+        session.copiedForOtherNote = true;
+      }
+      const diskText = lastDiskText = await this.deps.readDiskText(roomId, relativePath);
       if (diskText !== null && !await this.isTrackedText(roomId, relativePath, diskText) && !await preserve(diskText)) return;
       if (!isCurrent()) return;
       if (revision !== session.revision) continue;
@@ -2747,6 +2785,14 @@ export class CrdtSessionManager implements CrdtWsBridge {
           if (!isCurrent()) return;
           await this.deps.writeDiskText(roomId, relativePath, replacement);
         }
+      }
+      // What was typed since the first try is copied only now, or every try would leave a copy while another program
+      // holds the file. The tab may already show the other note, so the text is remembered until it has its copy.
+      const replaced = session.replacedTexts ??= new Set();
+      if (unsentText !== replacement) replaced.add(unsentText);
+      for (const text of replaced) {
+        await preserve(text);
+        replaced.delete(text);
       }
       if (!isCurrent()) return;
       // An editor that changed during the write still owns unsent text: preserve it on the next pass.
@@ -2764,6 +2810,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
       }
       return;
     }
+    session.changingDiskText = lastDiskText;
+    throw new Error("The file kept changing while another note took its place.");
   }
 
   private async resyncAtEpoch(roomId: string, relativePath: string, newEpoch: number): Promise<void> {
@@ -2856,7 +2904,8 @@ export class CrdtSessionManager implements CrdtWsBridge {
     for (const fail of session.handshakeFailed ?? []) fail(error);
     session.handshakeFailures = (session.handshakeFailures ?? 0) + 1;
     this.schedule(() => {
-      if (!session.synced && this.sessions.get(sessionKey(session.roomId, session.relativePath)) === session) this.startHandshake(session);
+      // A document that synced on an earlier connection can still have to prove whose it is.
+      if ((!session.synced || session.unproven) && this.sessions.get(sessionKey(session.roomId, session.relativePath)) === session) this.startHandshake(session);
     }, Math.min(MATERIALIZE_DEBOUNCE_MS * 2 ** session.handshakeFailures, MAX_WRITE_RETRY_MS));
   }
 

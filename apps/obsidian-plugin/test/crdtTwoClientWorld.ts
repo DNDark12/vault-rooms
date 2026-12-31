@@ -410,7 +410,7 @@ export function buildDevice(input: {
     guardedCrdtHistoryDeletes: () => socket.supportsGuardedCrdtHistoryDeletes()
   }, {
     hasDocument: (roomId, path, epoch) => crdt.hasDocument(roomId, path, epoch),
-    flushUnsent: (roomId, path) => crdt.flushUnsent(roomId, path),
+    flushUnsent: (roomId, path, onCopied) => crdt.flushUnsent(roomId, path, onCopied),
     markUnconfirmed: (roomId) => crdt.markUnconfirmed(roomId),
     matchesBaseline: (roomId, path, epoch, text) => crdt.matchesDiskBaseline(roomId, path, epoch, text),
     retireReplacedDocument: async (roomId, path, replacementEpoch, savedEpoch) => {

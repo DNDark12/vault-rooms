@@ -1781,10 +1781,101 @@ describe("names of conflict copies", () => {
     expect(await vault.read(`Room/${api.writes[0]!.relativePath}`)).toBe("my edit");
   });
 
+  it("replaces a tracked file whose own name ends in an ellipsis", async () => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const engine = new VaultSyncEngine(vault, api, now);
+    const copy = await createConflictCopyPath(vault, "Room/Plan….txt", "Laptop", now());
+    await vault.write("Room/Plan….txt", "theirs");
+    await vault.write(copy, "mine");
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", files: { "Plan….txt": { serverVersion: 1, serverSha256: "t", localSha256: "t", dirty: false } } };
+    await engine.resolveConflict(room, "Plan….txt", nameOf(copy), "mine", "Laptop");
+    expect(Object.fromEntries(vault.files)).toEqual({ "Room/Plan….txt": "mine" });
+    expect(api.writes.map(({ relativePath, content }) => [relativePath, content])).toEqual([["Plan….txt", "mine"]]);
+  });
+
+  it("sends a kept live note itself where the user may only view, so that the refusal is shown", async () => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const engine = new VaultSyncEngine(vault, api, now);
+    const copy = await createConflictCopyPath(vault, `Room/${"n".repeat(235)}.md`, "Laptop", now());
+    await vault.write(copy, "mine");
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", files: {}, crdtEnabled: true, canPushLocalEdits: true, writePaths: { owner: false, rules: [{ effect: "allow", pathPattern: "Open/**/*" }] } };
+    vi.spyOn(api, "writeFile").mockRejectedValue(Object.assign(new Error("denied"), { code: "PERMISSION_DENIED" }));
+    await expect(engine.resolveConflict(room, nameOf(canonicalPathForConflictCopy(copy)!), nameOf(copy), "mine", "Laptop")).rejects.toThrow("denied");
+  });
+
+  it("does not take a tracked file for the original of a copy that was shortened without a mark", async () => {
+    const vault = new FakeVaultAdapter();
+    const api = new FakeApi();
+    const engine = new VaultSyncEngine(vault, api, now);
+    const marked = await createConflictCopyPath(vault, `Room/${"n".repeat(235)}.txt`, "Laptop", now());
+    const copy = marked.replace(/…[0-9a-f]{8}/, "…");
+    const tracked = nameOf(canonicalPathForConflictCopy(copy)!);
+    await vault.write(`Room/${tracked}`, "another file");
+    await vault.write(copy, "mine");
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", files: { [tracked]: { serverVersion: 1, serverSha256: "t", localSha256: "t", dirty: false } } };
+    await engine.resolveConflict(room, tracked, nameOf(copy), "mine", "Laptop");
+    expect(await vault.read(`Room/${tracked}`)).toBe("another file");
+    expect(await vault.read(`Room/${tracked.replace("….txt", "… 2.txt")}`)).toBe("mine");
+  });
+
   it("are left whole when they fit", async () => {
     const copy = await createConflictCopyPath(new FakeVaultAdapter(), "Room/photo.png", "B", now());
     expect(copy.startsWith("Room/photo (conflict B ")).toBe(true);
     expect(originalOfConflictCopy(copy, [])).toBe("Room/photo.png");
+  });
+});
+
+describe("unsent text of a room whose documents go away", () => {
+  const setup = (flushUnsent: (path: string, onCopied?: () => void) => Promise<boolean>) => {
+    const vault = new FakeVaultAdapter();
+    const track = (fileId: string) => ({ serverVersion: 1, serverSha256: "s", localSha256: "s", dirty: false, fileIdentity: { fileId, epoch: 0 } });
+    for (const name of ["A.md", "B.md"]) vault.files.set(`Room/${name}`, "text");
+    const room: MountedRoomState = { roomId: "r", mountPath: "Room", canPushLocalEdits: true, crdtEnabled: true,
+      files: { "A.md": track("a"), "B.md": track("b") }, unsentCrdtTextPaths: ["A.md", "B.md"] };
+    const engine = new VaultSyncEngine(vault, new FakeApi(), undefined, undefined, {
+      matchesBaseline: async () => false, flushUnsent: (_room, path, onCopied) => flushUnsent(path, onCopied)
+    });
+    return { vault, room, engine };
+  };
+
+  it("is not queued for a note that was deleted while another one was written", async () => {
+    const { room, engine } = setup(async (path) => {
+      if (path === "B.md") room.files["A.md"] = { ...room.files["A.md"]!, localDeleted: true };
+      return true;
+    });
+    await engine.queueUnsentText(room);
+    expect(room.pendingCrdtTextPaths).toEqual(["B.md"]);
+    expect(room.unsentCrdtTextPaths).toEqual([]);
+  });
+
+  it("is written again for every note after one of them failed", async () => {
+    let held = true;
+    const flushed: string[] = [];
+    const { room, engine } = setup(async (path) => {
+      if (held && path === "B.md") throw new Error("EBUSY");
+      flushed.push(path);
+      return true;
+    });
+    await expect(engine.queueUnsentText(room)).rejects.toThrow("EBUSY");
+    expect(room.pendingCrdtTextPaths).toBeUndefined();
+    held = false;
+    await engine.queueUnsentText(room);
+    expect(flushed).toEqual(["A.md", "A.md", "B.md"]);
+    expect(room.pendingCrdtTextPaths).toEqual(["A.md", "B.md"]);
+  });
+
+  it("stays listed when neither the file nor a copy can be written, also without a file", async () => {
+    vi.spyOn(console, "error").mockImplementationOnce(() => undefined);
+    const { vault, room, engine } = setup(async (path) => {
+      if (path === "A.md") throw new Error("ENOSPC");
+      return true;
+    });
+    vault.files.delete("Room/A.md");
+    await engine.queueUnsentText(room, () => undefined);
+    expect(room.unsentCrdtTextPaths).toEqual(["A.md"]);
+    expect(room.pendingCrdtTextPaths).toEqual(["B.md"]);
   });
 });
 

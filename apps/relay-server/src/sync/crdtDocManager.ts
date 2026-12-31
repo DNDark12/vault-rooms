@@ -326,7 +326,7 @@ export class CrdtDocManager {
       // at all has nothing to land, and must not empty the file.
       const rebuilt = cached ? undefined : this.reconstruct(file.id, file.crdt_epoch);
       if (rebuilt && !rebuilt.hasDurableState) continue;
-      const text = (cached ?? rebuilt!.cached).doc.getText(CRDT_TEXT_KEY).toString();
+      const text = (cached ?? rebuilt!.cached).doc.getText(CRDT_TEXT_KEY).toJSON();
       if (sha256Text(text) === file.sha256) continue;
       const updatedBy =
         cached?.lastUpdatedBy ?? (file.updated_by_user_id ? { userId: file.updated_by_user_id, displayName: "" } : fallbackActor);
@@ -338,11 +338,11 @@ export class CrdtDocManager {
   documentSha256(fileId: string, epoch: number): string | undefined {
     const cached = this.cache.get(this.key(fileId, epoch));
     if (cached && (cached.lastSeq > 0 || this.repo.getLatestCrdtSnapshot(fileId, epoch))) {
-      return sha256Text(cached.doc.getText(CRDT_TEXT_KEY).toString());
+      return sha256Text(cached.doc.getText(CRDT_TEXT_KEY).toJSON());
     }
     const rebuilt = this.reconstruct(fileId, epoch);
     try {
-      return rebuilt.hasDurableState ? sha256Text(rebuilt.cached.doc.getText(CRDT_TEXT_KEY).toString()) : undefined;
+      return rebuilt.hasDurableState ? sha256Text(rebuilt.cached.doc.getText(CRDT_TEXT_KEY).toJSON()) : undefined;
     } finally {
       rebuilt.cached.doc.destroy();
     }
@@ -439,7 +439,7 @@ export class CrdtDocManager {
   async materializeNow(input: { fileId: string; epoch: number; materializedContent: string | null; fallbackActor: CrdtUpdatedBy }): Promise<void> {
     if (this.disposed) return;
     const cached = this.load(input.fileId, input.epoch);
-    const text = cached.doc.getText(CRDT_TEXT_KEY).toString();
+    const text = cached.doc.getText(CRDT_TEXT_KEY).toJSON();
     // Nothing to do when the durable whole-file content already equals the document's text - the common
     // case for a room whose files are all current, so a subscribe costs one string comparison per file.
     // The caller supplies that content because this class's repository port is deliberately narrow.
@@ -515,7 +515,7 @@ export class CrdtDocManager {
     }
     const updatedBy = cached.lastUpdatedBy;
     if (!updatedBy) return;
-    await this.landText(cached.fileId, cached.epoch, cached.doc.getText(CRDT_TEXT_KEY).toString(), updatedBy);
+    await this.landText(cached.fileId, cached.epoch, cached.doc.getText(CRDT_TEXT_KEY).toJSON(), updatedBy);
   }
 
   /** Writes `text` as the file's whole-file content and announces it, unless the repository declines

@@ -754,6 +754,25 @@ describe("RoomSyncSocket room_mode_changed", () => {
     socket.disconnect();
   });
 
+  it("asks for the room again when the change of mode fails", async () => {
+    const sockets = stubControllableWebSockets();
+    vi.mocked(requestUrl).mockResolvedValue({ status: 200 } as Awaited<ReturnType<typeof requestUrl>>);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const onRoomModeChanged = vi.fn().mockRejectedValueOnce(new Error("EBUSY"));
+    const socket = new RoomSyncSocket(createServer(), { ...createDeps(), onRoomModeChanged });
+    socket.subscribe("room_1");
+    socket.connect();
+    await flushAsyncWork();
+    sockets[0]?.emit("open");
+    sockets[0]?.emit("message", { data: JSON.stringify({ type: "hello_ok", requestId: "hello_1" }) });
+    await flushAsyncWork();
+    const subscribes = () => sockets[0]?.sent.filter((raw) => JSON.parse(raw).type === "subscribe_room").length ?? 0;
+    const before = subscribes();
+    sockets[0]?.emit("message", { data: JSON.stringify({ type: "room_mode_changed", roomId: "room_1", crdtEnabled: false }) });
+    await vi.waitFor(() => expect(subscribes()).toBe(before + 1), 3_000);
+    socket.disconnect();
+  });
+
   it("does not throw when onRoomModeChanged is not provided (optional dep)", async () => {
     const socket = new RoomSyncSocket(createServer(), createDeps());
     const handleMessage = (socket as unknown as { handleMessage: (raw: string) => Promise<void> }).handleMessage.bind(socket);

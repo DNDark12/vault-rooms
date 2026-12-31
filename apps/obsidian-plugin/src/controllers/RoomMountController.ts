@@ -486,7 +486,11 @@ export class RoomMountController {
         return false;
       });
       // Text typed without a connection exists only in the note's document, which is kept for the next mount.
-      const queued = await this.deps.getSyncEngine().queueUnsentText(roomState);
+      const copied: string[] = [];
+      const queued = await this.deps.getSyncEngine().queueUnsentText(roomState, (path) => copied.push(path));
+      if (copied.length > 0) {
+        new Notice(`Vault Rooms: another program is using ${copied.map((path) => `"${path}"`).join(", ")}. Your changes that were not shared yet were kept as conflict copies.`, 15000);
+      }
       if (changed || queued) await this.deps.saveSettings();
     }
     // Contract 1.12: leaving/unmounting a room deletes its persisted CRDT documents - a later

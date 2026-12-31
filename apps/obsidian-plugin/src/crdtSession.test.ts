@@ -2422,6 +2422,126 @@ describe("CrdtSessionManager - rename ordering (sixth hardware-testing round, 20
       expect(isUnproven()).toBe(!named);
     });
 
+    it.each([
+      ["cannot be read", true], ["keeps changing", true], ["cannot be read", false]
+    ])("tries again to give way to another note when its file %s (synced before: %s)", async (failure, syncedBefore) => {
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      let failing = false;
+      const disk = () => harness.disk;
+      const { harness, saved, answer, preserveRecoveredText } = await withSavedNote({
+        readDiskText: async (roomId, path) => {
+          if (failing && failure === "cannot be read") throw new Error("EBUSY");
+          return disk().get(`${roomId}/${path}`) ?? null;
+        },
+        writeDiskTextIfUnchanged: async (roomId, path, expected, text) => {
+          if ((failing && failure === "keeps changing") || disk().get(`${roomId}/${path}`) !== expected) return false;
+          disk().set(`${roomId}/${path}`, text);
+          return true;
+        }
+      });
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(syncedBefore));
+      await harness.manager.ensureSession("room_1", "note.md");
+      if (syncedBefore) {
+        await answer(saved);
+        harness.manager.onDisconnected();
+        await harness.manager.handleRoomSnapshot("room_1", snapshotOf(false));
+        harness.manager.onRoomVerified("room_1", []);
+      }
+      const requests = () => harness.sent.filter((message) => message.type === "crdt_sync_step1").length;
+      const asked = requests();
+      failing = true;
+      await answer(stateOf("another note"));
+      expect(harness.disk.get("room_1/note.md")).toBe("mine");
+      failing = false;
+      await vi.waitFor(() => expect(requests()).toBe(asked + 1), 5_000);
+      await answer(stateOf("another note"));
+      expect(harness.disk.get("room_1/note.md")).toBe("another note");
+      expect(preserveRecoveredText).toHaveBeenCalledWith("room_1", "note.md", "mine", null);
+    }, 10_000);
+
+    it("copies a file that is written all the time only once it is left alone", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      let writes = 0;
+      let busy = true;
+      const disk = () => harness.disk;
+      const copies = new Set<string>();
+      const { harness, answer } = await withSavedNote({
+        readDiskText: async (roomId, path) => {
+          if (busy) disk().set(`${roomId}/${path}`, `line ${++writes}`);
+          return disk().get(`${roomId}/${path}`) ?? null;
+        },
+        writeDiskTextIfUnchanged: async (roomId, path, _expected, text) => {
+          if (busy) return false;
+          disk().set(`${roomId}/${path}`, text);
+          return true;
+        },
+        preserveRecoveredText: async (_roomId, _path, text) => { copies.add(text); }
+      });
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(false));
+      await harness.manager.ensureSession("room_1", "note.md");
+      const asked = () => harness.sent.filter((message) => message.type === "crdt_sync_step1").length;
+      const retry = async () => {
+        const before = asked();
+        await answer(stateOf("another note"));
+        await vi.waitFor(() => expect(asked()).toBe(before + 1), 15_000);
+      };
+      await retry();
+      const afterFirst = copies.size;
+      await retry();
+      expect(copies.size).toBe(afterFirst);
+      busy = false;
+      await answer(stateOf("another note"));
+      expect(harness.disk.get("room_1/note.md")).toBe("another note");
+      expect(copies).toContain(`line ${writes}`);
+    }, 40_000);
+
+    it("does not copy what is typed at every try while the file of another note's name is held", async () => {
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      let held = true;
+      let copyFails = true;
+      const mineSha256 = createHash("sha256").update("mine").digest("hex");
+      const disk = () => harness.disk;
+      const copies: string[] = [];
+      const { harness, answer } = await withSavedNote({
+        // The program lets others read the file.
+        writeDiskTextIfUnchanged: async (roomId, path, expected, text) => {
+          if (held) throw new Error("EBUSY");
+          if (disk().get(`${roomId}/${path}`) !== expected) return false;
+          disk().set(`${roomId}/${path}`, text);
+          return true;
+        },
+        diskBaselineHash: () => mineSha256,
+        preserveRecoveredText: async (_roomId, _path, text) => {
+          if (copyFails) { copyFails = false; throw new Error("ENOSPC"); }
+          if (!copies.includes(text)) copies.push(text);
+        }
+      });
+      await harness.manager.handleRoomSnapshot("room_1", snapshotOf(false));
+      const session = await harness.manager.ensureSession("room_1", "note.md");
+      for (const typed of ["a", "b", "c"]) {
+        session.doc.transact(() => session.ytext.insert(session.ytext.length, typed), "typing");
+        const { length } = harness.sent.filter((message) => message.type === "crdt_sync_step1");
+        await answer(stateOf("another note"));
+        // The first copy fails. The next one is there before the file is touched, and no try adds another.
+        expect(copies).toEqual(typed === "a" ? [] : ["mineab"]);
+        copyFails = typed === "c";
+        if (typed !== "c") await vi.waitFor(() => expect(harness.sent.filter((message) => message.type === "crdt_sync_step1").length).toBe(length + 1), 9_000);
+        else held = false;
+      }
+      const asked = () => harness.sent.filter((message) => message.type === "crdt_sync_step1").length;
+      let before = asked();
+      await vi.waitFor(() => expect(asked()).toBe(before + 1), 15_000);
+      before = asked();
+      await answer(stateOf("another note"));
+      expect(harness.disk.get("room_1/note.md")).toBe("another note");
+      // The tab was loaded from the file again before the copy could be written.
+      session.doc.transact(() => { session.ytext.delete(0, session.ytext.length); session.ytext.insert(0, "another note"); }, "reload");
+      await vi.waitFor(() => expect(asked()).toBe(before + 1), 30_000);
+      await answer(stateOf("another note"));
+      expect(copies).toEqual(["mineab", "mineabc"]);
+      expect(harness.disk.get("room_1/note.md")).toBe("another note");
+    }, 60_000);
+
     it("waits for proof when the tracking learned the name's note only after the connection was lost", async () => {
       let tracked: typeof NOTE | undefined;
       const { harness, saved, answer, isUnproven } = await withSavedNote({ noteIdentity: () => tracked, unidentifiedNote: () => !tracked });

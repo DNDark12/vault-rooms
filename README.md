@@ -208,6 +208,9 @@ changes it. The newer text that a computer still has is kept there as a conflict
 An edit that could not be sent because the network failed or another program held the file is tried again by itself for
 about five minutes, and then with the next connection.
 
+If another program holds a live note when you unmount its room, text that was not shared yet is also kept as a conflict
+copy, with a notice.
+
 A new version of a file that another program keeps locked is tried again after 1, 2, 4 seconds and so on, up to every
 17 minutes. A download that takes longer than ten seconds goes on by itself while the other files sync.
 

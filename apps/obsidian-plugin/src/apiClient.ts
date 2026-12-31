@@ -1,5 +1,5 @@
 import { requestUrl, type RequestUrlParam } from "obsidian";
-import type { FileIdentity, ListFilesResponse, SecurityUpgradeInfo } from "@vault-rooms/protocol";
+import type { ListFilesResponse, SecurityUpgradeInfo } from "@vault-rooms/protocol";
 import type { RawBinaryCapability } from "./rawBinaryCapability.js";
 import { pinnedRawRequest, pinnedRequest, type PinnedServerInfo } from "./pinnedTransport.js";
 import type { FileDeleteGuard, RawBinaryFileApi, RelayFileApi, RemoteFileContent } from "./syncClient.js";
